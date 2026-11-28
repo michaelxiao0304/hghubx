@@ -1,4 +1,8 @@
-//! Image cache and AES-128-CBC cover decryption.
+//! Image cache and optional plugin-declared AES-128-CBC cover decryption.
+//!
+//! No site-specific decryption key is embedded in the shell; when an imported
+//! source declares `manifest.media.imageDecrypt`, `/img` uses that source's
+//! parameters to decrypt encrypted covers. Plain JPEG/PNG/GIF/WebP pass through.
 
 use crate::net::fetch_bytes;
 use aes::cipher::{BlockDecrypt, KeyInit};
@@ -7,11 +11,8 @@ use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Weak};
 
-const IMG_KEY: &[u8] = b"f5d965df75336270";
-const IMG_IV: &[u8] = b"97b60394abc2fbe1";
-
-static IMG_CACHE: Lazy<Mutex<HashMap<String, Arc<Vec<u8>>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static IMG_CACHE: Lazy<Mutex<crate::cache::LruCache<Arc<Vec<u8>>>>> =
+    Lazy::new(|| Mutex::new(crate::cache::LruCache::new(IMG_CACHE_MAX, IMG_CACHE_MAX_BYTES)));
 type ImageResult = Result<(String, Arc<Vec<u8>>), String>;
 type ImageLoad = tokio::sync::OnceCell<ImageResult>;
 // 背景、视频 poster 和详情可能同时请求同一张图，共享下载和解密。
@@ -20,16 +21,16 @@ static IMG_LOADING: Lazy<Mutex<HashMap<(u64, String), Weak<ImageLoad>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static IMG_GENERATION: AtomicU64 = AtomicU64::new(0);
 const IMG_CACHE_MAX: usize = 240;
+const IMG_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 
 /* ───────────────────────── AES ───────────────────────── */
 
-fn aes_cbc_decrypt(data: &[u8]) -> Option<Vec<u8>> {
+fn aes_cbc_decrypt(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Option<Vec<u8>> {
     if data.is_empty() || data.len() % 16 != 0 {
         return None;
     }
-    let cipher = Aes128::new_from_slice(IMG_KEY).ok()?;
-    let mut prev = [0u8; 16];
-    prev.copy_from_slice(IMG_IV);
+    let cipher = Aes128::new_from_slice(key).ok()?;
+    let mut prev = *iv;
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(16) {
         let mut ct = [0u8; 16];
@@ -78,7 +79,7 @@ pub async fn load_image(url: &str, prefer_webp: bool) -> ImageResult {
     let req_scope = crate::net::request_scope();
     let generation = IMG_GENERATION.load(Ordering::Acquire);
     let cache_key = format!("{}:{}:{generation}:{prefer_webp}:{url}", u8::from(req_scope.strict), req_scope.generation);
-    if let Some(hit) = IMG_CACHE.lock().unwrap().get(&cache_key).cloned() {
+    if let Some(hit) = IMG_CACHE.lock().unwrap().get(&cache_key) {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
@@ -99,7 +100,7 @@ pub async fn load_image(url: &str, prefer_webp: bool) -> ImageResult {
 
 async fn download_image(url: &str, cache_key: &str, req_scope: crate::net::RequestScope, generation: u64, prefer_webp: bool) -> ImageResult {
     // 缓存检查与领取任务之间，另一请求可能已完成。
-    if let Some(hit) = IMG_CACHE.lock().unwrap().get(cache_key).cloned() {
+    if let Some(hit) = IMG_CACHE.lock().unwrap().get(cache_key) {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
@@ -110,10 +111,7 @@ async fn download_image(url: &str, cache_key: &str, req_scope: crate::net::Reque
     let mut cache = IMG_CACHE.lock().unwrap();
     // 清缓存或切换配置代次后，旧下载可完成当前显示，但不再把结果写回新一代缓存。
     if IMG_GENERATION.load(Ordering::Acquire) == generation && crate::net::request_scope() == req_scope {
-        if cache.len() >= IMG_CACHE_MAX {
-            if let Some(key) = cache.keys().next().cloned() { cache.remove(&key); }
-        }
-        cache.insert(cache_key.to_string(), arc.clone());
+        cache.insert(cache_key.to_string(), arc.clone(), arc.len());
     }
     Ok((kind, arc))
 }
@@ -122,7 +120,8 @@ pub(crate) fn decode_cover(bytes: Vec<u8>) -> ImageResult {
     let plain = if image_kind(&bytes).is_some() {
         bytes
     } else {
-        let dec = aes_cbc_decrypt(&bytes).ok_or_else(|| "封面解密失败".to_string())?;
+        let (key, iv) = crate::source::active_image_decrypt().ok_or("当前视频源未声明加密封面参数")?;
+        let dec = aes_cbc_decrypt(&bytes, &key, &iv).ok_or_else(|| "封面解密失败".to_string())?;
         strip_padding(dec)
     };
     let kind = image_kind(&plain).ok_or_else(|| "封面格式无效".to_string())?.to_string();
@@ -134,6 +133,14 @@ pub(super) fn clear_cache() {
         IMG_GENERATION.fetch_add(1, Ordering::AcqRel);
         g.clear();
     }
+}
+
+pub(super) fn stats() -> (usize, usize, usize) {
+    IMG_CACHE.lock().map(|g| g.stats()).unwrap_or((0, 0, IMG_CACHE_MAX_BYTES))
+}
+
+pub(super) fn set_limits(items: Option<usize>, bytes: Option<usize>) {
+    if let Ok(mut g) = IMG_CACHE.lock() { g.set_limits(items, bytes); }
 }
 
 #[cfg(test)]
@@ -151,9 +158,10 @@ mod tests {
         let pad = 16 - plain.len() % 16;
         buf.extend(std::iter::repeat_n(pad as u8, pad));
 
-        let cipher = Aes128::new_from_slice(IMG_KEY).expect("key");
-        let mut prev = [0u8; 16];
-        prev.copy_from_slice(IMG_IV);
+        let test_key: [u8; 16] = *b"0123456789abcdef";
+        let test_iv: [u8; 16] = *b"fedcba9876543210";
+        let cipher = Aes128::new_from_slice(&test_key).expect("key");
+        let mut prev = test_iv;
         let mut encrypted = Vec::with_capacity(buf.len());
         for chunk in buf.chunks(16) {
             let mut block = [0u8; 16];
@@ -167,7 +175,7 @@ mod tests {
             prev = out_block;
         }
 
-        let decrypted = aes_cbc_decrypt(&encrypted).expect("decrypt");
+        let decrypted = aes_cbc_decrypt(&encrypted, &test_key, &test_iv).expect("decrypt");
         let stripped = strip_padding(decrypted);
         assert_eq!(stripped, plain);
         assert_eq!(image_kind(&stripped), Some("image/jpeg"));

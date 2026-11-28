@@ -27,8 +27,11 @@ pub async fn verify_relogin_origins(saved: &str, expected: &str) -> Result<(), S
     if saved == expected {
         return Ok(());
     }
-    crate::lines::verify_published_origin(saved).await?;
-    crate::lines::verify_published_origin(expected).await
+    if crate::lines::verify_published_origin(saved).await? && crate::lines::verify_published_origin(expected).await? {
+        Ok(())
+    } else {
+        Err("视频源未确认两条线路属于同一账号体系".into())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -57,19 +60,19 @@ mod tests {
     fn credentials_are_bound_to_origin() {
         let store = SessionStore::new();
         store.set(
-            "https://huangguoai.com",
+            "https://primary.example",
             "secret-token".into(),
             json!({"id": 1}),
         );
         assert_eq!(
-            store.token("https://huangguoai.com").as_deref(),
+            store.token("https://primary.example").as_deref(),
             Some("secret-token")
         );
-        assert_eq!(store.token("https://huangguoai.ai"), None);
+        assert_eq!(store.token("https://landing.example"), None);
         assert_eq!(store.token("https://evil.example"), None);
         assert!(store.user("https://evil.example").is_null());
         store.clear();
-        assert_eq!(store.token("https://huangguoai.com"), None);
+        assert_eq!(store.token("https://primary.example"), None);
     }
 
     #[test]
@@ -91,8 +94,8 @@ mod tests {
         let store = SessionStore::new();
         *store.current.lock().unwrap() =
             serde_json::from_str(r#"{"token":"legacy","user":{"id":1}}"#).unwrap();
-        assert_eq!(store.token("https://huangguoai.com"), None);
-        assert!(store.user("https://huangguoai.com").is_null());
+        assert_eq!(store.token("https://primary.example"), None);
+        assert!(store.user("https://primary.example").is_null());
     }
 
     #[test]
@@ -143,13 +146,13 @@ mod tests {
     // callers inject `lines::is_fixed || lines::is_trusted_mirror`), so they do
     // not depend on which fixed lines exist or on the process-global mirror set.
     fn trusted_pair(origin: &str) -> bool {
-        matches!(origin, "https://huangguoai.com" | "https://mirror-a.example")
+        matches!(origin, "https://primary.example" | "https://mirror-a.example")
     }
 
     #[test]
     fn trusted_rebase_moves_session_and_bumps_revision() {
         let store = SessionStore::new();
-        let old_origin = "https://huangguoai.com";
+        let old_origin = "https://primary.example";
         let new_origin = "https://mirror-a.example";
         store.set(old_origin, "secret-token".into(), json!({"id": 1}));
         let before = store.snapshot(old_origin).unwrap();
@@ -177,7 +180,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = SessionStore::new();
         store.bind(dir.clone());
-        store.set("https://huangguoai.com", "secret-token".into(), json!({"id": 1}));
+        store.set("https://primary.example", "secret-token".into(), json!({"id": 1}));
         assert!(store.rebase_if_trusted("https://mirror-a.example", trusted_pair));
         let on_disk: Session =
             serde_json::from_str(&std::fs::read_to_string(dir.join("session.json")).unwrap())
@@ -191,9 +194,9 @@ mod tests {
     fn rebase_refuses_untrusted_endpoints_in_both_directions() {
         for (old_origin, new_origin) in [
             // Trusted -> custom/untrusted must not hand the token over.
-            ("https://huangguoai.com", "https://custom.example"),
+            ("https://primary.example", "https://custom.example"),
             // Custom/untrusted -> trusted must not smuggle credentials in either.
-            ("https://custom.example", "https://huangguoai.com"),
+            ("https://custom.example", "https://primary.example"),
             // Unknown mirror -> trusted mirror.
             ("https://unpublished.example", "https://mirror-a.example"),
         ] {
@@ -220,14 +223,14 @@ mod tests {
         *store.current.lock().unwrap() =
             serde_json::from_str(r#"{"token":"legacy","user":{"id":1}}"#).unwrap();
         assert_eq!(store.stored_origin(), None);
-        assert!(!store.rebase_if_trusted("https://huangguoai.com", trusted_pair));
-        assert_eq!(store.token("https://huangguoai.com"), None);
+        assert!(!store.rebase_if_trusted("https://primary.example", trusted_pair));
+        assert_eq!(store.token("https://primary.example"), None);
     }
 
     #[test]
     fn rebase_to_the_same_origin_keeps_the_revision() {
         let store = SessionStore::new();
-        let origin = "https://huangguoai.com";
+        let origin = "https://primary.example";
         store.set(origin, "secret-token".into(), json!({"id": 1}));
         let before = store.snapshot(origin).unwrap();
         assert!(store.rebase_if_trusted(origin, trusted_pair));
@@ -238,7 +241,7 @@ mod tests {
     #[test]
     fn line_change_keeps_trusted_and_drops_custom() {
         let store = SessionStore::new();
-        store.set("https://huangguoai.com", "secret-token".into(), json!({"id": 1}));
+        store.set("https://primary.example", "secret-token".into(), json!({"id": 1}));
         store.line_changed("https://mirror-a.example", false, trusted_pair);
         assert_eq!(store.token("https://mirror-a.example").as_deref(), Some("secret-token"));
         // Untrusted target: the session is dropped, never handed over.
@@ -259,7 +262,7 @@ mod tests {
         let store = SessionStore::new();
         store.bind(dir.clone());
         let before_switch = store.snapshot("https://mirror-a.example").unwrap();
-        let main = "https://huangguoai.com";
+        let main = "https://primary.example";
         store.line_changed(main, false, |origin| origin == main);
         assert_eq!(store.stored_origin().as_deref(), Some("https://mirror-a.example"));
         assert!(store.token(main).is_none());
@@ -276,14 +279,14 @@ mod tests {
         let published = std::sync::Mutex::new(Vec::<String>::new());
         store
             .reconcile_with(
-                "https://huangguoai.com",
-                || "https://huangguoai.com".to_string(),
+                "https://primary.example",
+                || "https://primary.example".to_string(),
                 |origin| {
-                    origin == "https://huangguoai.com"
+                    origin == "https://primary.example"
                         || published.lock().unwrap().iter().any(|item| item == origin)
                 },
                 |origin| {
-                    if origin != "https://huangguoai.com" {
+                    if origin != "https://primary.example" {
                         published.lock().unwrap().push("https://mirror-a.example".into());
                     }
                     std::future::ready(())
@@ -291,7 +294,7 @@ mod tests {
             )
             .await;
         assert_eq!(
-            store.token("https://huangguoai.com").as_deref(),
+            store.token("https://primary.example").as_deref(),
             Some("secret-token")
         );
         let active = store.boot_session(main, true, false);

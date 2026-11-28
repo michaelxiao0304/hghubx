@@ -98,6 +98,9 @@ export async function pickLine(reason: string, force = false): Promise<boolean> 
       const candidates = result.pick.candidates
         .map((candidate) => `${candidate.tier}:${candidate.ok ? "ok" : candidate.reachable ? "reachable" : "down"}/${candidate.ms}ms`)
         .join(",");
+      if (result.pick.reason === "no-source") {
+        return false;
+      }
       if (result.pick.reason === "all-down") {
         down = true;
         logLine(`[line] auto(${reason}) all-down, keep ${hostOf(result.base)} | ${candidates}`);
@@ -165,7 +168,9 @@ async function runCheck(reason: string): Promise<void> {
     const health = await api.lineHealth(reconnect);
     if (!autoLineEnabled()) return;
     if (!health) { schedule(HEALTH_STEPS[step]); return; }
-    const onMain = hostOf(health.base) === "huangguoai.com";
+    if (!health.base) return;
+    const line = await api.lineState().catch(() => null);
+    const onMain = !!line?.default && health.base === line.default;
     if (reconnect && !health.sessionBound && !(onMain && health.ok)) {
       await pickLine(reason, reason === "online");
       return;
@@ -226,6 +231,14 @@ function attach() {
     step = 0;
     lastPickAt = null;
     schedule(RECHECK_MS);
+  });
+  window.addEventListener("hg:source-changed", () => {
+    if (!autoLineEnabled()) return;
+    failStreak = 0;
+    downStreak = 0;
+    step = 0;
+    lastPickAt = null;
+    void pickLine("source-changed", true);
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") stopTimer();

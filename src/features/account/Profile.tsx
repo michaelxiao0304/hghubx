@@ -12,9 +12,11 @@ import { Avatar, Empty, Modal } from "../../shared/ui/ui";
 import { MediaCard } from "../../shared/ui/cards";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { CollectionLink, CollectionLinks } from "../../shared/ui/CollectionLink";
-import { IChevR, IClock, IHeart, ILogout, ISettings, IStar, IUser, IUserF, IFilter } from "../../shared/ui/icons";
+import { IChevR, IClock, IHeart, ILogout, IRefresh, IScan, ISettings, IStar, IUser, IUserF, IFilter } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
+import { triggerHaptic } from "../../shared/lib/haptics";
 import { useTabSwipe } from "../../shared/ui/hooks/useTabSwipe";
+import TvQrSyncModal from "../settings/TvQrSyncModal";
 
 /* Account changes discard cached details synchronously, before another account can paint. */
 export default function Profile({ wide, active = true }: { wide: boolean; active?: boolean }) {
@@ -28,8 +30,10 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     user, authExpired, setLoginOpen, logout, history, favs, postFavs, favEpCounts,
     seedFavoriteEpisodes, ackFavoriteEpisodes, setCollected, toast,
     clearHistory, removeHistory, push, accountSync, syncAccount, accountGeneration,
+    capabilities, setTab: setAppTab,
   } = useStore();
   const [tab, setTab] = useState<"fav" | "history">("fav");
+  const [scanOpen, setScanOpen] = useState(false);
   const [favKind, setFavKind] = useState<"video" | "post">("video");
   const [favFilter, setFavFilter] = useState<FavoriteWatchFilter>("all");
   const [favSeriesFilter, setFavSeriesFilter] = useState<FavoriteSeriesFilter>("all");
@@ -49,6 +53,9 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   const [failedIds, setFailedIds] = useState<number[]>([]);
   const [reload, setReload] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [pullDistance, setPullDistance] = useState(0);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const pullRefreshingRef = useRef(false);
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState("");
@@ -89,6 +96,96 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     };
   }, []);
 
+  const favsRef = useRef(favs);
+  favsRef.current = favs;
+  const postFavsRef = useRef(postFavs);
+  postFavsRef.current = postFavs;
+  const userRef = useRef(user);
+  userRef.current = user;
+  const showingPostsRef = useRef(false);
+  showingPostsRef.current = capabilities.posts && tab === "fav" && favKind === "post";
+
+  const refreshFavoritesForUpdates = async () => {
+    if (pullRefreshingRef.current) return;
+    const generation = accountGeneration();
+    const revision = actionRevision.current;
+    const current = () => mounted.current && accountGeneration() === generation && actionRevision.current === revision;
+    pullRefreshingRef.current = true;
+    setPullRefreshing(true);
+    setFailedIds([]);
+    try {
+      const beforeCounts = new Map<number, number>();
+      for (const id of favsRef.current) {
+        const prevDetail = videoCacheRef.current[id];
+        if (prevDetail) beforeCounts.set(id, detailEpisodeCount(prevDetail));
+      }
+      if (userRef.current) {
+        await syncAccount({ manual: true }).catch(() => {});
+        if (!current()) return;
+      }
+      refreshedFavorites.current.clear();
+      if (showingPostsRef.current) {
+        const targets = [...postFavsRef.current];
+        const loaded: Record<number, Post> = {};
+        const failedList: number[] = [];
+        for (let offset = 0; offset < targets.length; offset += 6) {
+          const batch = targets.slice(offset, offset + 6);
+          const results = await Promise.allSettled(batch.map((id) => api.post(id)));
+          if (!current()) return;
+          results.forEach((result, index) => {
+            const id = batch[index];
+            if (result.status === "fulfilled" && result.value) loaded[id] = result.value;
+            else failedList.push(id);
+          });
+        }
+        setPostCache((previous) => ({ ...previous, ...loaded }));
+        setFailedIds(failedList);
+        toast(tr("收藏已刷新"), "ok");
+      } else {
+        const targets = [...favsRef.current];
+        let updatedShows = 0;
+        let addedEpisodes = 0;
+        const failedList: number[] = [];
+        for (let offset = 0; offset < targets.length; offset += 6) {
+          const batch = targets.slice(offset, offset + 6);
+          const results = await Promise.allSettled(batch.map((id) => api.video(id)));
+          if (!current()) return;
+          const loaded: Record<number, Detail> = {};
+          results.forEach((result, index) => {
+            const id = batch[index];
+            if (result.status === "fulfilled" && result.value) {
+              loaded[id] = result.value;
+              refreshedFavorites.current.add(id);
+              const before = beforeCounts.get(id) ?? 0;
+              const after = detailEpisodeCount(result.value);
+              if (before > 0 && after > before) {
+                updatedShows += 1;
+                addedEpisodes += after - before;
+              }
+            } else if (!videoCacheRef.current[id]) {
+              failedList.push(id);
+            }
+          });
+          setVideoCache((previous) => ({ ...previous, ...loaded }));
+        }
+        setFailedIds(failedList);
+        if (updatedShows > 0) {
+          triggerHaptic("tap");
+          toast(tr("发现 {0} 部收藏更新，新增 {1} 集", updatedShows, addedEpisodes), "ok");
+        } else if (targets.length > 0) {
+          toast(tr("收藏已刷新，暂无新集更新"), "info");
+        } else {
+          toast(tr("收藏已刷新"), "ok");
+        }
+      }
+    } finally {
+      pullRefreshingRef.current = false;
+      if (mounted.current) setPullRefreshing(false);
+    }
+  };
+  const refreshFavoritesRef = useRef(refreshFavoritesForUpdates);
+  refreshFavoritesRef.current = refreshFavoritesForUpdates;
+
   useEffect(() => {
     if (!filterMenuOpen) return;
     const frame = requestAnimationFrame(() => {
@@ -104,17 +201,108 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     const closeOnOutsidePress = (event: PointerEvent) => {
       if (!filterMenuRef.current?.contains(event.target as Node)) setFilterMenuOpen(false);
     };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setFilterMenuOpen(false);
+      filterButtonRef.current?.focus();
+    };
     document.addEventListener("pointerdown", closeOnOutsidePress, true);
-    return () => document.removeEventListener("pointerdown", closeOnOutsidePress, true);
+    document.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePress, true);
+      document.removeEventListener("keydown", closeOnEscape, true);
+    };
   }, [filterMenuOpen]);
 
   useEffect(() => {
     setFilterMenuOpen(false);
   }, [tab, favKind]);
 
-  const showingPosts = tab === "fav" && favKind === "post";
+  useEffect(() => {
+    if (!capabilities.posts && favKind === "post") setFavKind("video");
+  }, [capabilities.posts, favKind]);
+
+  const showingPosts = capabilities.posts && tab === "fav" && favKind === "post";
   const refreshFavorites = tab === "fav" && !showingPosts;
   const selectionMode = selectedIds.length > 0;
+
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller || !active || tab !== "fav" || selectionMode) {
+      setPullDistance(0);
+      return;
+    }
+    let tracking = false;
+    let startX = 0;
+    let startY = 0;
+    let currentPull = 0;
+    let armedHaptic = false;
+
+    const onStart = (event: TouchEvent) => {
+      if (pullRefreshingRef.current || event.touches.length !== 1 || scroller.scrollTop > 1) {
+        tracking = false;
+        return;
+      }
+      const touch = event.touches[0];
+      tracking = true;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      currentPull = 0;
+      armedHaptic = false;
+    };
+
+    const onMove = (event: TouchEvent) => {
+      if (!tracking || event.touches.length !== 1) return;
+      const touch = event.touches[0];
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+      if (dy <= 0 || Math.abs(dx) > Math.abs(dy)) {
+        if (currentPull === 0) tracking = false;
+        return;
+      }
+      if (scroller.scrollTop > 1) {
+        tracking = false;
+        currentPull = 0;
+        setPullDistance(0);
+        return;
+      }
+      if (dy > 8) {
+        if (event.cancelable) event.preventDefault();
+        currentPull = Math.min(84, (dy - 8) * 0.48);
+        setPullDistance(currentPull);
+        if (currentPull >= 54 && !armedHaptic) {
+          armedHaptic = true;
+          triggerHaptic("tap");
+        } else if (currentPull < 54) {
+          armedHaptic = false;
+        }
+      }
+    };
+
+    const onEnd = () => {
+      if (!tracking) return;
+      tracking = false;
+      const shouldRefresh = currentPull >= 54 && !pullRefreshingRef.current;
+      currentPull = 0;
+      setPullDistance(0);
+      if (shouldRefresh) {
+        void refreshFavoritesRef.current();
+      }
+    };
+
+    scroller.addEventListener("touchstart", onStart, { passive: true });
+    scroller.addEventListener("touchmove", onMove, { passive: false });
+    scroller.addEventListener("touchend", onEnd, { passive: true });
+    scroller.addEventListener("touchcancel", onEnd, { passive: true });
+    return () => {
+      scroller.removeEventListener("touchstart", onStart);
+      scroller.removeEventListener("touchmove", onMove);
+      scroller.removeEventListener("touchend", onEnd);
+      scroller.removeEventListener("touchcancel", onEnd);
+    };
+  }, [active, selectionMode, tab]);
   const limitKey = tab === "history" ? "history" : showingPosts ? "favPost" : "favVideo";
   const favoriteUnwatchedCount = (id: number, detail: Detail) =>
     unwatchedEpisodeCount(detail, history.find(h => h.id === id));
@@ -145,7 +333,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     }
     return { watchCounts, seriesCounts };
   }, [favs, videoCache, history, favEpCounts, favFilter, favSeriesFilter]);
-  const activeFavoriteFilterLabel = favFilter === "watching" ? tr("在追剧")
+  const activeFavoriteFilterLabel = favFilter === "watching" ? tr("未看完")
     : favFilter === "watched" ? tr("已看完") : "";
   const activeFavoriteFilterCount = favFilter === "watching" ? favoriteFilterData.watchCounts.watching
     : favFilter === "watched" ? favoriteFilterData.watchCounts.watched : 0;
@@ -351,15 +539,30 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       <div className="ios-page-heading shrink-0 flex items-center">
         <h1 className="ios-page-title text-on">{tr("我的")}</h1>
         {isMobile && (
-          <Button onClick={() => push({ kind: "settings" })} aria-label={tr("设置")}
-            className="ios-icon-button ml-auto">
-            <ISettings size={17} strokeWidth={1.7} />
-          </Button>
+          <div className="ml-auto flex items-center gap-2">
+            <Button onClick={() => setScanOpen(true)} aria-label={tr("扫一扫")}
+              className="ios-icon-button">
+              <IScan size={17} strokeWidth={1.7} />
+            </Button>
+            <Button onClick={() => push({ kind: "settings" })} aria-label={tr("设置")}
+              className="ios-icon-button">
+              <ISettings size={17} strokeWidth={1.7} />
+            </Button>
+          </div>
         )}
       </div>
 
       <div ref={scrollRef} {...tabSwipe} style={{ touchAction: "pan-y" }}
         className="ios-page-body flex-1 scroll-y pt-2 pb-24">
+        {tab === "fav" && (pullRefreshing || pullDistance > 0) && (
+          <div role="status" className="flex items-center justify-center gap-2 text-[12px] text-mut overflow-hidden"
+            style={{ height: pullRefreshing ? 38 : Math.round(pullDistance) }}>
+            {pullRefreshing
+              ? <Loader className="w-4 h-4 spinner" />
+              : <IRefresh size={14} className={pullDistance >= 54 ? "text-primary rotate-180 transition-transform" : "transition-transform"} />}
+            <span>{pullRefreshing ? tr("正在检查收藏更新…") : pullDistance >= 54 ? tr("松开检查更新") : tr("下拉检查收藏更新")}</span>
+          </div>
+        )}
         {/* 资料卡：已登录 / 未登录（点开登录抽屉） */}
         {user ? (
           <Surface className="ios-account-card flex flex-col gap-3 a-rise">
@@ -384,7 +587,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
               <span className="whitespace-nowrap">{tr("关注")}{" "}<b className="text-on">{fmt(user.counts?.following)}</b></span>
             </div>
           </Surface>
-        ) : (
+        ) : capabilities.account ? (
           <Button onClick={() => setLoginOpen(true)}
             className="ios-account-card w-full text-left flex items-center gap-3.5 pressable a-rise">
             <Avatar size={56} icon={<IUser size={26} />} hue={220} ring />
@@ -399,6 +602,18 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             <span className="inline-flex items-center gap-0.5 h-9 pl-3.5 pr-2.5 rounded-full bg-primary text-on-primary text-[13px] font-semibold shrink-0">{tr("登录")}<IChevR size={14} />
             </span>
           </Button>
+        ) : (
+          <Surface className="ios-account-card w-full text-left flex items-center gap-3.5 a-rise">
+            <Avatar size={56} icon={<IUser size={26} />} hue={220} ring />
+            <div className="flex-1 min-w-0">
+              <div className="text-[16px] font-bold text-on">{tr("本机片库")}</div>
+              <div className="text-[12px] text-mut mt-0.5">{tr("当前视频源仅支持本地收藏与观看记录")}</div>
+              <div className="flex flex-wrap gap-x-3 gap-y-1 mt-2 text-[12px] text-mut">
+                <span className="whitespace-nowrap">{tr("收藏")}{" "}<b className="text-on">{favs.length + postFavs.length}</b></span>
+                <span className="whitespace-nowrap">{tr("观看")}{" "}<b className="text-on">{history.length}</b></span>
+              </div>
+            </div>
+          </Surface>
         )}
 
         {user && accountSync.error && <div role={authExpired ? undefined : "alert"} className="mt-3 rounded-(--r-sm) bg-s3 px-3.5 py-3 text-[13px] flex flex-wrap items-center justify-between gap-2">
@@ -414,7 +629,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         </div>}
 
         {/* 关注 / 我的主页 */}
-        {user && (
+        {user && capabilities.account && (
           <CollectionLinks className="ios-profile-links mt-4">
             <CollectionLink icon={<IHeart size={18} />} title={tr("我的关注")}
               onClick={() => push({ kind: "following" })} />
@@ -430,17 +645,28 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
           ))}
         </SegmentedControl>
 
-        {tab === "fav" && !favoriteStateUnknown && (favs.length > 0 || postFavs.length > 0 || favKind === "post") && (
+        {tab === "fav" && !favoriteStateUnknown && (favs.length > 0 || (capabilities.posts && (postFavs.length > 0 || favKind === "post"))) && (
           <div className="mt-2.5 flex items-center gap-2" role="group" aria-label={tr("收藏内容类型")}>
             <div className="flex items-center gap-2">
               <Button aria-pressed={favKind === "video"} onClick={() => { setFavKind("video"); setSelectedIds([]); }} className="inline-flex min-h-9 items-center gap-1.5 px-1.5 text-left pressable">
-                <span className="text-[15px] font-bold text-on">{tr("短剧")}</span>
+                <span className="text-[15px] font-bold text-on">{tr("视频")}</span>
                 <span data-favorite-short-total className="text-[12px] text-mut tabular-nums">{favoriteFilterData.seriesCounts.all}</span>
               </Button>
-              <Button aria-pressed={favKind === "post"} onClick={() => { setFavKind("post"); setFavFilter("all"); setFavSeriesFilter("all"); setSelectedIds([]); }} className="ios-filter-pill">{tr("帖子{0}", postFavs.length ? ` ${postFavs.length}` : "")}</Button>
+              {capabilities.posts && (
+                <Button aria-pressed={favKind === "post"} onClick={() => { setFavKind("post"); setFavFilter("all"); setFavSeriesFilter("all"); setSelectedIds([]); }} className="ios-filter-pill">{tr("帖子{0}", postFavs.length ? ` ${postFavs.length}` : "")}</Button>
+              )}
             </div>
-            {favKind === "video" && favs.length > 0 && (
-              <div ref={filterMenuRef} className="relative ml-auto" role="group" aria-label={tr("收藏筛选")}>
+            <div className="ml-auto flex items-center gap-1.5">
+              <Button
+                aria-label={tr("刷新收藏")}
+                disabled={pullRefreshing || loading}
+                onClick={() => void refreshFavoritesForUpdates()}
+                className="ios-filter-pill is-icon"
+              >
+                <IRefresh size={17} strokeWidth={1.8} className={pullRefreshing ? "animate-spin" : ""} />
+              </Button>
+              {favKind === "video" && favs.length > 0 && (
+                <div ref={filterMenuRef} className="relative" role="group" aria-label={tr("收藏筛选")}>
                 <Button ref={filterButtonRef} data-favorite-filter-trigger
                   aria-label={activeFilterCount ? `${tr("收藏筛选")}: ${activeFilterSummary}` : tr("收藏筛选")}
                   aria-haspopup="menu" aria-expanded={filterMenuOpen} aria-pressed={activeFilterCount > 0}
@@ -468,7 +694,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
                     }
                   }}>
                     <div className="ios-filter-menu-section">
-                      <span className="ios-filter-menu-title">{tr("追剧状态")}</span>
+                      <span className="ios-filter-menu-title">{tr("观看状态")}</span>
                       <button type="button" data-favorite-watch-filter-option="all" role="menuitemradio" aria-checked={favFilter === "all"}
                         className="ios-filter-menu-any"
                         onClick={() => { setFavFilter("all"); setFailedIds([]); setSelectedIds([]); }}>
@@ -476,7 +702,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
                       </button>
                     </div>
                     {([
-                      ["watching", tr("在追剧"), favoriteFilterData.watchCounts.watching],
+                      ["watching", tr("未看完"), favoriteFilterData.watchCounts.watching],
                       ["watched", tr("已看完"), favoriteFilterData.watchCounts.watched],
                     ] as const).map(([key, label, count]) => (
                       <Button key={`watch-${key}`} data-favorite-watch-filter-option={key} role="menuitemradio" aria-checked={favFilter === key}
@@ -510,7 +736,8 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
                   </div>
                 )}
               </div>
-            )}
+              )}
+            </div>
           </div>
         )}
         {filteringHydrating && (
@@ -593,8 +820,8 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
               sub={tr("部分收藏未能加载，筛选结果可能不完整。")} action={tr("重试")} onAction={() => setReload(n => n + 1)} />
           ) : filterEmpty ? (
             <Empty icon={<IStar size={24} />}
-              title={favFilter === "watching" ? tr("没有在追的短剧")
-                : favFilter === "watched" ? tr("没有已看完的短剧")
+              title={favFilter === "watching" ? tr("没有未看完的收藏")
+                : favFilter === "watched" ? tr("没有已看完的收藏")
                   : favSeriesFilter === "finished" ? tr("没有已完结的收藏") : tr("没有连载中的收藏")}
               sub={tr("当前筛选条件下没有收藏。")}
               action={tr("查看全部收藏")} onAction={() => { setFavFilter("all"); setFavSeriesFilter("all"); }} />
@@ -604,13 +831,17 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
               sub={tr("记录仍在，重试后继续浏览。")} action={tr("重试")} onAction={() => setReload(n => n + 1)} />
           ) : showingPosts ? (
             <Empty icon={<IStar size={24} />} title={tr("还没有收藏帖子")}
-              sub={tr("在吃瓜页面点收藏，之后就能在这里找到")}
-              action={tr("去看吃瓜")} onAction={() => push({ kind: "posts" })} />
+              sub={tr("在帖子页面点收藏，之后就能在这里找到")}
+              action={tr("去看帖子")} onAction={() => push({ kind: "posts" })} />
           ) : (
             <Empty icon={tab === "fav" ? <IStar size={24} /> : <IClock size={24} />}
               title={tab === "fav" ? tr("还没有收藏") : tr("还没有观看记录")}
-              sub={tab === "fav" ? tr("在剧集页点收藏，之后就能在这里找到") : tr("看过的剧集会出现在这里")}
-              action={tr("去逛逛")} onAction={() => push({ kind: "ranks" })} />
+              sub={tab === "fav" ? tr("在视频页面点收藏，之后就能在这里找到") : tr("看过的视频会出现在这里")}
+              action={capabilities.catalog.rankings || capabilities.home || capabilities.search ? tr("去逛逛") : undefined}
+              onAction={capabilities.catalog.rankings ? () => push({ kind: "ranks" })
+                : capabilities.home ? () => setAppTab("home")
+                : capabilities.search ? () => setAppTab("search")
+                : undefined} />
           )}
           {cardsCount > 0 && (filterFailedIds.length > 0 || failed.length > 0) && <div role="status" className="mt-3 flex flex-wrap items-center gap-2 text-[13px] text-mut">
             <span>{filterFailedIds.length > 0
@@ -684,6 +915,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
           </div>
         </div>
       </Modal>
+      {isMobile && <TvQrSyncModal open={scanOpen} initialView="scan" onClose={() => setScanOpen(false)} />}
     </div>
   );
 }

@@ -37,9 +37,9 @@
   `SessionStore`、`bind()`、`token()`、`snapshot()`、`stored_origin()`、`boot_session()`、
   `line_changed()`、`reconcile_on_boot()`、
   `set_if_revision()`、`is_current()`、`update_user_if_current()`、`clear_if_current()`、`persist()`。
-- 清缓存：[`src-tauri/src/api/platform.rs`](../../src-tauri/src/api/platform.rs) 的
-  `cache_clear`；[`src-tauri/src/cache.rs`](../../src-tauri/src/cache.rs) 的
-  `CacheClearReport`、`clear_web_cache()`、`safe_cache_types()`。
+- 清缓存与缓存统计：[`src-tauri/src/api/platform.rs`](../../src-tauri/src/api/platform.rs) 的
+  `cache_stats`、`cache_clear`、`cache_set_limit`；[`src-tauri/src/cache.rs`](../../src-tauri/src/cache.rs) 的
+  `LruCache`、`CacheStatsReport`、`CacheClearReport`、`bind()`、`set_limit_mb()`、`cache_stats()`、`clear_all()`、`safe_cache_types()`。
 - 账号同步与批量收藏回归：[`scripts/test-account-sync-empty-state.mjs`](../../scripts/test-account-sync-empty-state.mjs)，
   由 `scripts/test-smoke.mjs` 的最后一项 `account-sync` 调用；界面未知态见
   [`src/features/account/Profile.tsx`](../../src/features/account/Profile.tsx) 的 `favoriteStateUnknown`。
@@ -54,6 +54,7 @@
 | `hghubx_swipe_ep_v2` | `hghub_swipe_ep_v2` | 上下划切集的一次性迁移标记 |
 | `hghubx_theme` | `hghub_theme` | `light`/`dark`/`system` |
 | `hghubx_locale` | — | 界面语言偏好（`zh-CN`/`zh-TW`/`en`，默认 `zh-CN`） |
+| `hghubx_haptic_v1` | — | 移动端按键与手势震动反馈强度（`off`/`light`/`medium`/`strong`，默认 `medium`） |
 | `hghubx_auto_line` | `hg.autoLine` | 自动选线开关 |
 | `hghubx_usage_agreement` | — | 使用协议版本与签署时间 |
 | `hghubx_mobile_hold_guide_v1` | — | 移动端首次长按倍速教程已读标记 |
@@ -65,7 +66,7 @@
 | `CREDENTIAL_KEY`（`hghubx_credential_v1`） | — | 上游旧版明文键，启动时直接删除 |
 
 应用数据目录还保存 `session.json`（会话）、`line.json`（v2 线路）、`proxy.json`（代理）、
-`security.json`（严格模式）和可选的 `playback-diagnostics.json`（诊断开关）；它们由 Rust
+`security.json`（严格模式）、`cache.json`（缓存上限档位，默认 `128` MB，`0` 表示无上限）和可选的 `playback-diagnostics.json`（诊断开关）；它们由 Rust
 对应的 `bind()`/`set()` 管理，不经过 `localStorage`。
 
 1. `readStorage(key)` 先读新键。新键存在时尝试删除对应旧键；删除失败只留到下次启动重试，不影响
@@ -98,10 +99,7 @@
 7. `SessionStore` 把 `origin`、`token`、`user` 和可选的原片库地址 `library_origin` 写入应用数据目录的 `session.json`。
    旧版本没有 `origin`，反序列化后 `token()`/`snapshot()` 不会把它分配给当前线路，升级后必须
    重新登录。`revision` 是进程内代次，不落盘；同 token 重新登录也会推进 revision。登录或退出需原子写盘成功后才确认，写入失败会提示重试。
-8. `cache_clear` 先清 `media::clear_caches()`（封面、播放列表、Key、分片内存缓存），再由
-   `clear_web_cache()` 清平台 WebView 缓存。Linux 只清 `MEMORY_CACHE`、`DISK_CACHE`、
-   `OFFLINE_APPLICATION_CACHE`，明确排除 cookies、localStorage、sessionStorage、IndexedDB、
-   service worker 和 HSTS；其他平台没有选择性 API，只清应用内内存缓存，`webCache=false`。
+8. 媒体内存缓存与磁盘缓存上限由 [`src-tauri/src/cache.rs`](../../src-tauri/src/cache.rs) 的 `cache.json`（可选档位 `128 MB`/`256 MB`/`512 MB`/`1 GB`/`无上限`，默认 `128 MB`；`limitMb=0` 时 `LruCache` 不按字节或条数自动淘汰）控制，调低上限时立即按 LRU 淘汰多余条目。`cache_stats` 返回真实内存缓存与各平台纯缓存目录占用（Windows 仅统计 `updates/` 及 `EBWebView/Default/{Cache/Cache_Data,Code Cache,GPUCache}`，不计入也不触碰同目录下的 `Local Storage`、`Cookies` 等）。`cache_clear` 先清空 `media::clear_caches()` 与 `CacheStorage`（及 Android `WebView.clearCache(true)` 原生桥），再按平台选择性清理磁盘与系统 HTTP/媒体缓存（Linux 为 WebKitGTK `MEMORY_CACHE | DISK_CACHE | OFFLINE_APPLICATION_CACHE`，macOS/iOS 为 `NSURLCache` 与 `Library/Caches`，Windows 仅清 WebView2 `Cache_Data`/`Code Cache`/`GPUCache`，Android 跳过实时 `WebView/` 目录交由原生 `clearCache(true)` 处理），返回真实 `freedBytes` 与 `remainingBytes`。视频源剪贴板粘贴经 [`src/shared/lib/clipboard.ts`](../../src/shared/lib/clipboard.ts) 的 `pasteText()` 优先调用 `clipboard-manager:allow-read-text`。每次启动及返回前台（60 秒冷却）时由 [`src/shared/model/sourceAutoUpdate.ts`](../../src/shared/model/sourceAutoUpdate.ts) 静默检查并应用带 `updateUrls` 视频源的新版本。标准版与 TV 端默认开启自动选线与优先高清（`preferHevc: true` / `quality: "hevc"`）。
 
 ## 状态转换
 
@@ -157,7 +155,7 @@
   服务端对当前会话明确返回 401 时仍提示重新登录。显式退出清除已保存的登录，包括等待验证的会话。
   无 origin 的旧凭据无法恢复。
 - 清缓存不能调用 `clear_all_browsing_data`；它会连 cookies/localStorage 一起删，导致登录和
-  偏好丢失。非 Linux 平台宁可只清内存缓存，也不做全量清理。
+  偏好丢失。各平台仅清理已知纯缓存类或子目录（Windows 尤其不可清空整个 `%LOCALAPPDATA%` 根目录）。
 - 本地写入失败要可见（偏好提示、账号 `sync.error`），不能静默显示“已保存”。
 - 日志和错误提示不输出 token、账号 ID、收藏内容或完整存储值。
 - 登录密码仅在本次运行的内存中用于一次同步恢复。退出、确认失效或关闭应用会释放这份凭据。重启使用原生会话，表单保留系统密码自动填充。密码仅经登录或注册接口发送，

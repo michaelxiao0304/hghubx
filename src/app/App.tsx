@@ -1,21 +1,24 @@
 import { LiquidIndicator, Loader } from "../shared/ui/ios/effects";
 import { Button } from "../shared/ui/ios/controls";
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useStore, type Page, type Tab } from "../shared/model/store";
 import { PageCoveredContext } from "../shared/model/pageVisibility";
 import { isMobile, selfTest } from "../shared/api/api";
 import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { runBack } from "../shared/lib/back";
 import { exitDocumentFullscreen, getFullscreenElement } from "../shared/lib/fullscreen";
+import { initMobileHaptics, triggerHaptic } from "../shared/lib/haptics";
 import Home from "../features/feed/Home";
 import LoginModal from "../features/account/LoginModal";
-import { ToastHost } from "../shared/ui/ui";
+import { Empty, ToastHost } from "../shared/ui/ui";
 import { DesktopRail, DesktopTitleBar } from "./shell/DesktopChrome";
 import ResizeHandles from "./shell/ResizeHandles";
 import { tracePlayback } from "../shared/diagnostics/playbackDiagnostics";
 import { IGrid, IGridF, IHome, IHomeF, ISearch, IUser, IUserF } from "../shared/ui/icons";
 import SessionNotice from "../features/account/SessionNotice";
 import { tr, useLocale } from "../shared/i18n";
+import DemoSourceBanner from "./DemoSourceBanner";
+import { isDemoOfflineSource } from "../shared/lib/demoSource";
 
 // Local chunks load on first visit; visited tabs stay mounted as before.
 // Feed (+ hls.js) is separated from the initial shell so cold start mounts chrome and
@@ -44,34 +47,144 @@ function PageLoading() {
 const SELECTABLE_TEXT = 'input, textarea, [contenteditable="true"], .select-text, .article-body';
 const isSelectableText = (target: EventTarget | null) => target instanceof Element && !!target.closest(SELECTABLE_TEXT);
 
+function useAvailableTabs(): readonly Tab[] {
+  const { capabilities, activeSource } = useStore();
+  const canCategory = capabilities.catalog.categories || capabilities.catalog.tags || capabilities.catalog.rankings || capabilities.catalog.authors || capabilities.posts || Boolean(activeSource?.catalog?.channels?.some((c) => (c.kind === "post" ? capabilities.posts : capabilities.catalog.categories)));
+  const tabs: Tab[] = [];
+  if (capabilities.home) tabs.push("home");
+  if (capabilities.search) tabs.push("search");
+  if (canCategory) tabs.push("category");
+  tabs.push("profile");
+  return tabs;
+}
+
 function TabBar() {
   const { tab, setTab } = useStore();
-  const items = [
+  const availableTabs = useAvailableTabs();
+  const allItems = [
     { key: "home", label: tr("首页"), Icon: IHome, Active: IHomeF },
     { key: "search", label: tr("搜索"), Icon: ISearch, Active: ISearch },
     { key: "category", label: tr("分类"), Icon: IGrid, Active: IGridF },
     { key: "profile", label: tr("我的"), Icon: IUser, Active: IUserF },
   ] as const;
-  const index = items.findIndex(item => item.key === tab);
+  const items = allItems.filter(item => availableTabs.includes(item.key));
+  const index = Math.max(0, items.findIndex(item => item.key === tab));
+  const glassRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startIndex: number;
+    width: number;
+    dragging: boolean;
+    lastSlot: number;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+  const suppressTimerRef = useRef(0);
+  const [dragPos, setDragPos] = useState<number | null>(null);
+
+  useEffect(() => () => window.clearTimeout(suppressTimerRef.current), []);
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    suppressClickRef.current = false;
+    window.clearTimeout(suppressTimerRef.current);
+    if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
+    const rect = glassRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startIndex: index,
+      width: rect.width,
+      dragging: false,
+      lastSlot: index,
+    };
+  };
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.dragging) {
+      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.1) return;
+      drag.dragging = true;
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    }
+    const slotWidth = drag.width / items.length;
+    const pos = Math.max(0, Math.min(items.length - 1, drag.startIndex + dx / slotWidth));
+    setDragPos(pos);
+    const slot = Math.round(pos);
+    if (slot !== drag.lastSlot) {
+      drag.lastSlot = slot;
+      triggerHaptic("tick");
+    }
+  };
+
+  const finishDrag = (e: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (drag.dragging) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch { /* ignore */ }
+      suppressClickRef.current = true;
+      window.clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = window.setTimeout(() => { suppressClickRef.current = false; }, 80);
+      if (!cancelled) {
+        const dx = e.clientX - drag.startX;
+        const slotWidth = drag.width / items.length;
+        let target = Math.round(Math.max(0, Math.min(items.length - 1, drag.startIndex + dx / slotWidth)));
+        if (target === drag.startIndex && Math.abs(dx) >= 24) {
+          target = Math.max(0, Math.min(items.length - 1, drag.startIndex + (dx > 0 ? 1 : -1)));
+        }
+        if (target !== drag.startIndex) setTab(items[target].key);
+      }
+    }
+    setDragPos(null);
+  };
+
+  const onClickCapture = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!suppressClickRef.current) return;
+    suppressClickRef.current = false;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  const activePos = dragPos ?? index;
+  const previewIndex = dragPos !== null ? Math.round(dragPos) : index;
+
   return <nav className="hg-tabbar ios-mobile-nav" aria-label={tr("主导航")} data-over-video={tab === "home"}>
-      <div className="hg-glass">
-      <div className="hg-drop" aria-hidden="true" style={{ transform: `translateX(${index * 100}%)` }}><LiquidIndicator /></div>
+      <div ref={glassRef} className="hg-glass" data-dragging={dragPos !== null ? "true" : undefined}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={(e) => finishDrag(e, false)}
+        onPointerCancel={(e) => finishDrag(e, true)}
+        onClickCapture={onClickCapture}>
+      <div className={`hg-drop${dragPos !== null ? " is-dragging" : ""}`} aria-hidden="true" style={{ transform: `translateX(${activePos * 100}%)` }}><LiquidIndicator /></div>
       <div className="ios-mobile-nav-items">
-        {items.map(({ key, label, Icon, Active }) => {
-          const Glyph = tab === key ? Active : Icon;
-          return <Button key={key} className="ios-mobile-nav-item" onClick={() => {
-            /* Re-tapping the active Search tab returns to the search landing state;
-               the input clear button is hard to reach on tall screens. */
-            if (key === "search" && tab === "search") {
-              window.dispatchEvent(new Event("hg:search-reset"));
-              return;
-            }
-            if (key === "profile" && tab === "profile") {
-              window.dispatchEvent(new Event("hg:profile-reset"));
-              return;
-            }
-            setTab(key);
-          }}
+        {items.map(({ key, label, Icon, Active }, i) => {
+          const isHighlighted = previewIndex === i;
+          const Glyph = isHighlighted ? Active : Icon;
+          return <Button key={key} className="ios-mobile-nav-item"
+            data-preview={dragPos !== null && isHighlighted ? "true" : undefined}
+            onClick={() => {
+              /* Re-tapping the active Search tab returns to the search landing state;
+                 the input clear button is hard to reach on tall screens. */
+              if (key === "search" && tab === "search") {
+                window.dispatchEvent(new Event("hg:search-reset"));
+                return;
+              }
+              if (key === "profile" && tab === "profile") {
+                window.dispatchEvent(new Event("hg:profile-reset"));
+                return;
+              }
+              setTab(key);
+            }}
             aria-current={tab === key ? "page" : undefined}>
             <Glyph size={22} /><span>{label}</span>
           </Button>;
@@ -89,6 +202,8 @@ function StackPage(props: Parameters<typeof StackPageContent>[0]) {
 function StackPageContent({ page, onBack, wide, top, bottomInset, loginOpen }: {
   page: Page; onBack: () => void; wide: boolean; top: boolean; bottomInset: number; loginOpen: boolean;
 }) {
+  const { capabilities } = useStore();
+  const unsupported = <Empty icon={<IGrid size={26} />} title={tr("当前视频源不支持该功能")} action={tr("返回")} onAction={onBack} />;
   if (page.kind === "feed") {
     return (
       <Feed videoIds={page.videoIds} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
@@ -97,17 +212,17 @@ function StackPageContent({ page, onBack, wide, top, bottomInset, loginOpen }: {
     );
   }
   if (page.kind === "channel") return <ChannelPage cate={page.cate} name={page.name} onBack={onBack} wide={wide} />;
-  if (page.kind === "ranks") return <RankPage onBack={onBack} wide={wide} />;
+  if (page.kind === "ranks") return capabilities.catalog.rankings ? <RankPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "settings") return <SettingsPage onBack={onBack} wide={wide} initialSection={page.section} />;
-  if (page.kind === "posts") return <PostsPage onBack={onBack} wide={wide} />;
-  if (page.kind === "post") return <PostDetail id={page.id} onBack={onBack} active={top && !loginOpen} />;
-  if (page.kind === "topics") return <TopicsPage onBack={onBack} wide={wide} />;
-  if (page.kind === "topic") return <TopicPage slug={page.slug} name={page.name} onBack={onBack} wide={wide} />;
-  if (page.kind === "tags") return <TagsPage onBack={onBack} wide={wide} />;
-  if (page.kind === "tag") return <TagPage tag={page.tag} name={page.name} onBack={onBack} wide={wide} />;
-  if (page.kind === "authors") return <AuthorsPage onBack={onBack} wide={wide} />;
-  if (page.kind === "following") return <FollowingPage onBack={onBack} wide={wide} />;
-  if (page.kind === "user") return <UserPage id={page.id} name={page.name} onBack={onBack} wide={wide} />;
+  if (page.kind === "posts") return capabilities.posts ? <PostsPage onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "post") return capabilities.posts ? <PostDetail id={page.id} onBack={onBack} active={top && !loginOpen} /> : unsupported;
+  if (page.kind === "topics") return capabilities.catalog.categories ? <TopicsPage onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "topic") return capabilities.catalog.categories ? <TopicPage slug={page.slug} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "tags") return capabilities.catalog.tags ? <TagsPage onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "tag") return capabilities.catalog.tags ? <TagPage tag={page.tag} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "authors") return capabilities.catalog.authors ? <AuthorsPage onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "following") return capabilities.account ? <FollowingPage onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "user") return capabilities.catalog.authors || capabilities.account ? <UserPage id={page.id} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
   return null;
 }
 
@@ -202,36 +317,44 @@ function LayerBox({
 
 /* ============ 应用主体 ============ */
 function MainTabs({ wide, pageActive, covered, bottomInset }: { wide: boolean; pageActive: boolean; covered: boolean; bottomInset: number }) {
-  const { tab } = useStore();
+  const { tab, activeSource } = useStore();
+  const sourceScope = activeSource?.id ?? "";
+  const availableTabs = useAvailableTabs();
   const [visited, setVisited] = useState<ReadonlySet<Tab>>(() => new Set());
   useEffect(() => {
-    if (pageActive) setVisited(previous => previous.has(tab) ? previous : new Set([...previous, tab]));
-  }, [tab, pageActive]);
-  const mounted = (key: Tab) => visited.has(key) || (pageActive && tab === key);
+    if (pageActive && availableTabs.includes(tab)) setVisited(previous => previous.has(tab) ? previous : new Set([...previous, tab]));
+  }, [tab, pageActive, availableTabs]);
+  const mounted = (key: Tab) => availableTabs.includes(key) && (visited.has(key) || (pageActive && tab === key));
   const visible = (key: Tab) => tab === key ? `absolute inset-0 ${key === "home" ? "" : "ios-tab-active"}` : "absolute inset-0 hidden pointer-events-none";
   // First visits mount on demand; subsequent switches preserve queries, scroll and playback state.
   // DialogFrame's syncBackground() owns modal inertness so portals inside fullscreenElement never inherit ancestor inert.
   return (
     <LayerBox hidden={covered} inert={covered} ariaHidden={covered} className="absolute inset-0">
-      <div className={visible("home")} inert={covered || tab !== "home"} aria-hidden={!pageActive || tab !== "home"}>{mounted("home") && <Home active={pageActive && tab === "home"} bottomInset={bottomInset} />}</div>
-      <div className={visible("search")} inert={covered || tab !== "search"} aria-hidden={!pageActive || tab !== "search"}>{mounted("search") && <Suspense fallback={<PageLoading />}><Search active={pageActive && tab === "search"} wide={wide} /></Suspense>}</div>
-      <div className={visible("category")} inert={covered || tab !== "category"} aria-hidden={!pageActive || tab !== "category"}>{mounted("category") && <Suspense fallback={<PageLoading />}><Category wide={wide} active={pageActive && tab === "category"} /></Suspense>}</div>
+      <div className={visible("home")} inert={covered || tab !== "home"} aria-hidden={!pageActive || tab !== "home"}>{mounted("home") && <Home key={sourceScope} active={pageActive && tab === "home"} bottomInset={bottomInset} />}</div>
+      <div className={visible("search")} inert={covered || tab !== "search"} aria-hidden={!pageActive || tab !== "search"}>{mounted("search") && <Suspense fallback={<PageLoading />}><Search key={sourceScope} active={pageActive && tab === "search"} wide={wide} /></Suspense>}</div>
+      <div className={visible("category")} inert={covered || tab !== "category"} aria-hidden={!pageActive || tab !== "category"}>{mounted("category") && <Suspense fallback={<PageLoading />}><Category key={sourceScope} wide={wide} active={pageActive && tab === "category"} /></Suspense>}</div>
       <div className={visible("profile")} inert={covered || tab !== "profile"} aria-hidden={!pageActive || tab !== "profile"}>{mounted("profile") && <Suspense fallback={<PageLoading />}><Profile wide={wide} active={pageActive && tab === "profile"} /></Suspense>}</div>
     </LayerBox>
   );
 }
 
 function AppBody() {
-  const { platform, tab, setTab, stack, pop, loginOpen, setLoginOpen, fs, setFs, clean, locked } = useStore();
+  const { platform, tab, setTab, stack, pop, loginOpen, setLoginOpen, fs, setFs, clean, locked, activeSource } = useStore();
+  const availableTabs = useAvailableTabs();
   const mainRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(false);
+  const [shortLandscape, setShortLandscape] = useState(false);
 
   useLayoutEffect(() => {
     const el = mainRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setWide(el.clientWidth > 640));
+    const sync = () => {
+      setWide(el.clientWidth > 640);
+      setShortLandscape(el.clientWidth > el.clientHeight && el.clientHeight <= 500);
+    };
+    const ro = new ResizeObserver(sync);
     ro.observe(el);
-    setWide(el.clientWidth > 640);
+    sync();
     return () => ro.disconnect();
   }, []);
 
@@ -246,40 +369,45 @@ function AppBody() {
       if (loginOpen) { if (e.key === "Escape") setLoginOpen(false); return; }
       if (e.key === "Escape") { if (runBack()) return; if (fs) { setFs(false); return; } if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; } if (stack.length) pop(); return; }
       if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
-      if (e.key === "/") { e.preventDefault(); setTab("search"); return; }
+      if (e.key === "/" && availableTabs.includes("search")) { e.preventDefault(); setTab("search"); return; }
       if (["1", "2", "3", "4"].includes(e.key) && !e.repeat) {
-        setTab((["home", "search", "category", "profile"] as Tab[])[Number(e.key) - 1]);
+        const next = availableTabs[Number(e.key) - 1];
+        if (next) setTab(next);
       }
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
-  }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs]);
+  }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs, availableTabs]);
 
   const pageActive = stack.length === 0 && !loginOpen;
-  const bottomInset = fs || clean || locked ? 0 : 78;
+  const bottomInset = fs || clean || locked ? 0 : (shortLandscape ? 56 : 78);
   /* 栈页（从搜索/分类/我的进入的播放页、图文页）没有底栏，
      底部只让出安全区。之前多留了 20px，视频底边会露出一条
      「底栏」似的窄缝（底部的压暗渐变到不了屏幕最底）。 */
   const stackInset = 0;
+  const showDemoBanner = isDemoOfflineSource(activeSource) && !fs && !clean && !locked;
 
   return (
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
-      <div ref={mainRef} className="relative flex-1 min-w-0 overflow-hidden win-main">
-        <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={bottomInset} />
+      <div ref={mainRef} className="relative flex-1 min-w-0 overflow-hidden win-main flex flex-col">
+        {showDemoBanner && <DemoSourceBanner />}
+        <div className="relative flex-1 min-h-0 overflow-hidden" style={showDemoBanner ? ({ "--sat": "0px" } as CSSProperties) : undefined}>
+          <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={bottomInset} />
 
-        {stack.map((p, i) => {
-          const top = i === stack.length - 1;
-          return (
-            <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
-              className="absolute inset-0 bg-bg isolate"
-              enterClass={platform === "android" && p.kind === "feed" ? undefined : "a-page-in"}
-              style={{ zIndex: 30 + i }}>
-              <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={stackInset} loginOpen={loginOpen} />
-            </LayerBox>
-          );
-        })}
+          {stack.map((p, i) => {
+            const top = i === stack.length - 1;
+            return (
+              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
+                className="absolute inset-0 bg-bg isolate"
+                enterClass={platform === "android" && p.kind === "feed" ? undefined : "a-page-in"}
+                style={{ zIndex: 30 + i }}>
+                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={stackInset} loginOpen={loginOpen} />
+              </LayerBox>
+            );
+          })}
 
-        {!fs && !clean && !locked && stack.length === 0 && <TabBar />}
+          {!fs && !clean && !locked && stack.length === 0 && <TabBar />}
+        </div>
       </div>
     </div>
   );
@@ -308,7 +436,8 @@ function DesktopShell() {
 }
 
 function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boolean }) {
-  const { stack, pop, loginOpen, setLoginOpen, tab, setTab, platform, fs, setFs, setTheater } = useStore();
+  const { stack, pop, loginOpen, setLoginOpen, tab, setTab, platform, fs, setFs, setTheater, clean, locked, activeSource } = useStore();
+  const availableTabs = useAvailableTabs();
   const mainRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(true);
 
@@ -338,32 +467,37 @@ function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boole
         return;
       }
       if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
-      if (e.key === "/") { e.preventDefault(); setTab("search"); return; }
+      if (e.key === "/" && availableTabs.includes("search")) { e.preventDefault(); setTab("search"); return; }
       if (["1", "2", "3", "4"].includes(e.key) && !e.repeat) {
-        setTab((["home", "search", "category", "profile"] as Tab[])[Number(e.key) - 1]);
+        const next = availableTabs[Number(e.key) - 1];
+        if (next) setTab(next);
       }
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
-  }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs, theater, setTheater]);
+  }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs, theater, setTheater, availableTabs]);
 
   const pageActive = stack.length === 0 && !loginOpen;
+  const showDemoBanner = isDemoOfflineSource(activeSource) && !fs && !clean && !locked;
 
   return (
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
       {!theater && <DesktopRail collapsed={collapsed} />}
-      <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main ${theater ? "is-theater-main" : ""}`}>
-        <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={14} />
-        {stack.map((p, i) => {
-          const top = i === stack.length - 1;
-          return (
-            <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
-              className="absolute inset-0 bg-bg isolate" enterClass="win-page-in"
-              style={{ zIndex: 30 + i }}>
-              <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} loginOpen={loginOpen} />
-            </LayerBox>
-          );
-        })}
+      <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main flex flex-col ${theater ? "is-theater-main" : ""}`}>
+        {showDemoBanner && <DemoSourceBanner />}
+        <div className="relative flex-1 min-h-0 overflow-hidden">
+          <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={14} />
+          {stack.map((p, i) => {
+            const top = i === stack.length - 1;
+            return (
+              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
+                className="absolute inset-0 bg-bg isolate" enterClass="win-page-in"
+                style={{ zIndex: 30 + i }}>
+                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} loginOpen={loginOpen} />
+              </LayerBox>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
@@ -401,7 +535,12 @@ function MobileShell() {
 /* ============ 入口 ============ */
 export default function App() {
   useLocale();
-  const { platform, loginOpen, setLoginOpen, tab, setTab, stack, pop, fs, setFs } = useStore();
+  const { platform, loginOpen, setLoginOpen, tab, setTab, stack, pop, fs, setFs, capabilities, sourceStateStatus, activeSource } = useStore();
+  const availableTabs = useAvailableTabs();
+  const defaultTab = availableTabs[0] ?? "profile";
+  useEffect(() => {
+    if (!availableTabs.includes(tab)) setTab(defaultTab);
+  }, [availableTabs, tab, defaultTab, setTab]);
   useEffect(() => {
     tracePlayback("navigation.change", { tab, stack: stack.map(p => ({ page: p.kind, key: p.key })), login_open: loginOpen });
   }, [tab, stack, loginOpen]);
@@ -444,7 +583,7 @@ export default function App() {
     if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; }
     if (loginOpen) { setLoginOpen(false); return; }
     if (stack.length) { pop(); return; }
-    if (tab !== "home") { setTab("home"); return; }
+    if (tab !== defaultTab) { setTab(defaultTab); return; }
     invoke("plugin:app|exit", { code: 0 }).catch(() => {});
   };
 
@@ -467,19 +606,21 @@ export default function App() {
     return () => document.removeEventListener("contextmenu", prevent);
   }, []);
 
+  useEffect(() => initMobileHaptics(), []);
+
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!import.meta.env.DEV || sourceStateStatus !== "ready" || !activeSource?.capabilities.home) return;
     const t = window.setTimeout(() => {
       selfTest().then((r) => { invoke("debug_log", { msg: r }).catch(() => {}); }).catch(() => {});
     }, 2500);
     return () => window.clearTimeout(t);
-  }, []);
+  }, [sourceStateStatus, activeSource]);
 
   return (
     <>
       {isMobile ? <MobileShell /> : <DesktopShell />}
-      <SessionNotice />
-      <LoginModal />
+      {capabilities.account && <SessionNotice />}
+      {capabilities.account && <LoginModal />}
       <ToastHost />
     </>
   );

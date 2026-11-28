@@ -1,10 +1,12 @@
 import { Button, SegmentedControl, Surface, TextArea } from "../../shared/ui/ios/controls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, APP_VERSION, hostOf, isMobile, logLine, platform, type UpdateInfo } from "../../shared/api/api";
+import { api, APP_VERSION, hostOf, isMobile, logLine, platform, type CacheStatsReport, type UpdateInfo } from "../../shared/api/api";
 import { useStore } from "../../shared/model/store";
 import { Modal, Toggle } from "../../shared/ui/ui";
 import LinePicker from "./LinePicker";
 import ProxySettings from "./ProxySettings";
+import SourceManager from "./SourceManager";
+import TvQrSyncModal from "./TvQrSyncModal";
 import ContentPreferencesSettings from "./ContentPreferencesSettings";
 import SettingsSection from "./SettingsSection";
 import { UsageAgreementText } from "../../shared/ui/UsageAgreement";
@@ -13,28 +15,45 @@ import { autoLineEnabled, setAutoLine } from "../../shared/network/autoLine";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, tracePlayback, usePlaybackLog } from "../../shared/diagnostics/playbackDiagnostics";
 import { formatNetDiag, shortVerdict } from "../../shared/diagnostics/netDiagReport";
 import { copyText } from "../../shared/lib/clipboard";
+import { HAPTIC_LEVELS, setHapticLevel, triggerHaptic, useHapticLevel, type HapticLevel } from "../../shared/lib/haptics";
 import { Loader } from "../../shared/ui/ios/effects";
 import { isBalanceVolumeSupported } from "../playback/balanceVolume";
-import { IBack, IBoltF, IBroom, IChevR, ICompress, IGlobe, IHeart, IHome, IInfo, ILink, ILockF, IMoon, IRefresh, ISun, IVol, IVolMute } from "../../shared/ui/icons";
+import { IBack, IBoltF, IBroom, IChevR, ICompress, IGlobe, IHeart, IHome, IInfo, ILink, ILockF, IMoon, IRefresh, IScan, ISun, IVol, IVolMute, Logo } from "../../shared/ui/icons";
 import { LOCALE_OPTIONS, N_, setLocale, tr, useLocale, type Locale } from "../../shared/i18n";
 
 const SETTING_GROUPS = [N_("外观"), N_("播放"), N_("内容偏好"), N_("本地数据"), N_("网络"), N_("播放诊断"), N_("其他")] as const;
 type SettingGroup = typeof SETTING_GROUPS[number];
+const CACHE_LIMIT_TIERS = [128, 256, 512, 1024, 0] as const;
 
 /* 独立设置页：线路 / 外观 / 播放 / 本地数据 / 清理缓存 / 网络诊断 / 关于
    入口：Windows 侧栏「设置」、Android「我的」右上角齿轮 */
 export default function Settings({ onBack, initialSection }: { onBack: () => void; wide: boolean; initialSection?: "内容偏好" | "网络" }) {
   const locale = useLocale();
+  const hapticLevel = useHapticLevel();
   const [localeBusy, setLocaleBusy] = useState(false);
-  const { theme, themePreference, setTheme, favs, history, muteOnStartup, setMuteOnStartup, preferHevc, setPreferHevc, balanceVolume, setBalanceVolume, fsIdleSecs, setFsIdleSecs, startupTab, setStartupTab, ambientGlow, setAmbientGlow, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity, toast } = useStore();
+  const { theme, themePreference, setTheme, favs, history, muteOnStartup, setMuteOnStartup, preferHevc, setPreferHevc, balanceVolume, setBalanceVolume, fsIdleSecs, setFsIdleSecs, startupTab, setStartupTab, ambientGlow, setAmbientGlow, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity, toast, capabilities, activeSource } = useStore();
+  const canCategory = capabilities.catalog.categories || capabilities.catalog.tags || capabilities.catalog.rankings || capabilities.catalog.authors || capabilities.posts || Boolean(activeSource?.catalog?.channels?.some((c) => (c.kind === "post" ? capabilities.posts : capabilities.catalog.categories)));
+  const startupTabs = ([
+    ...(capabilities.home ? [["home", tr("首页")] as const] : []),
+    ...(capabilities.search ? [["search", tr("搜索")] as const] : []),
+    ...(canCategory ? [["category", tr("分类")] as const] : []),
+    ["profile", tr("我的")] as const,
+  ]);
   const [about, setAbout] = useState(false);
   const [agreementOpen, setAgreementOpen] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [lineOpen, setLineOpen] = useState(false);
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
+  const [pairedCount, setPairedCount] = useState(0);
+  const [sourceHint, setSourceHint] = useState("");
   const [lineBase, setLineBase] = useState("");
+  const [lineLoaded, setLineLoaded] = useState(false);
   const [autoLineOn, setAutoLineOn] = useState(autoLineEnabled);
   const clearBusy = useRef(false);
   const [clearError, setClearError] = useState("");
+  const [cacheInfo, setCacheInfo] = useState<CacheStatsReport | null>(null);
+  const [cacheSavingLimit, setCacheSavingLimit] = useState(false);
   const [lineError, setLineError] = useState("");
   const [clearing, setClearing] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -66,17 +85,45 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
 
   useEffect(() => { void initPlaybackLog(); }, []);
 
-  const readLine = () => { api.lineState().then((state) => { setLineBase(state.base); setLineError(""); }).catch(() => setLineError(tr("线路读取失败，点击重新选择"))); };
+  const readLine = () => { api.lineState().then((state) => { setLineBase(state.base); setLineError(""); setLineLoaded(true); }).catch(() => setLineError(tr("线路读取失败，点击重新选择"))); };
+  const readSource = () => {
+    api.sourceState().then((s) => {
+      const active = s.sources.find((x) => x.active);
+      setSourceHint(active ? `${active.name} v${active.version}` : tr("未设置"));
+    }).catch(() => setSourceHint(""));
+  };
+  const refreshPeers = () => {
+    if (!isMobile) return;
+    void api.tvPeerList().then((list) => setPairedCount(list.length)).catch(() => {});
+  };
+  const readCache = () =>
+    api.cacheStats().then((s) => { if (s && typeof s.usedBytes === "number") setCacheInfo(s); }).catch(() => {});
+  const formatCacheBytes = (bytes: number) => {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 * 1024 ? 1 : 2).replace(/\.0+$/, "")} GB`;
+    }
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
+    if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+    return bytes > 0 ? "< 1 KB" : "0 KB";
+  };
+  const formatCacheLimitLabel = (mb: number) =>
+    mb === 0 ? tr("无上限") : mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`;
+  const cacheLimitMb = cacheInfo
+    ? (cacheInfo.unlimited || cacheInfo.limitMb === 0 ? 0 : (cacheInfo.limitMb ?? Math.round(cacheInfo.limitBytes / (1024 * 1024))))
+    : 128;
+  const cacheUnlimited = cacheLimitMb === 0;
   useEffect(() => {
-    const sync = () => { readLine(); setAutoLineOn(autoLineEnabled()); };
+    const sync = () => { if (capabilities.lines) readLine(); readSource(); refreshPeers(); void readCache(); setAutoLineOn(autoLineEnabled()); };
     sync();
     window.addEventListener("hg:line-changed", sync);
     window.addEventListener("hg:auto-line-changed", sync);
+    window.addEventListener("hg:source-changed", sync);
     return () => {
       window.removeEventListener("hg:line-changed", sync);
       window.removeEventListener("hg:auto-line-changed", sync);
+      window.removeEventListener("hg:source-changed", sync);
     };
-  }, []);
+  }, [capabilities.lines]);
 
   const checkUpdate = async () => {
     if (checking) return;
@@ -159,6 +206,24 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
                 ))}
               </SegmentedControl>
             </div>
+            {isMobile && <div className="ios-settings-row flex-wrap">
+              <span className="ios-setting-icon"><IBoltF size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("按键震动反馈")}</div>
+                <div className="text-[12px] text-mut">{tr("点击按键与手势操作时的触感反馈强度")}</div>
+              </div>
+              <SegmentedControl className="w-full" aria-label={tr("按键震动反馈")} activeIndex={HAPTIC_LEVELS.indexOf(hapticLevel)}>
+                {([["off", tr("关")], ["light", tr("轻")], ["medium", tr("中")], ["strong", tr("强")]] as readonly [HapticLevel, string][]).map(([level, label]) => (
+                  <Button key={level} type="button" data-no-haptic aria-pressed={hapticLevel === level}
+                    onClick={() => {
+                      setHapticLevel(level);
+                      if (level !== "off") triggerHaptic("tap", level);
+                    }}>
+                    {label}
+                  </Button>
+                ))}
+              </SegmentedControl>
+            </div>}
           </>)}
 
           {section(N_("播放"), <>
@@ -168,8 +233,8 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
                 <div className="text-[14px] text-on">{tr("启动时打开的页面")}</div>
                 <div className="text-[12px] text-mut">{tr("下次启动生效；选非首页可避免开机自动播放、打乱观看历史")}</div>
               </div>
-              <SegmentedControl className="w-full" aria-label={tr("启动时打开的页面")} activeIndex={(["home", "search", "category", "profile"] as const).indexOf(startupTab)}>
-                {([["home", tr("首页")], ["search", tr("搜索")], ["category", tr("分类")], ["profile", tr("我的")]] as const).map(([value, label]) => (
+              <SegmentedControl className="w-full" aria-label={tr("启动时打开的页面")} activeIndex={Math.max(0, startupTabs.findIndex(([value]) => value === startupTab))}>
+                {startupTabs.map(([value, label]) => (
                   <Button key={value} type="button" aria-pressed={startupTab === value} onClick={() => setStartupTab(value)}>{label}</Button>
                 ))}
               </SegmentedControl>
@@ -230,10 +295,47 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
                 <div className="text-[12px] text-mut">{tr("{0} 部收藏 · {1} 条观看记录", favs.length, history.length)}</div>
               </div>
             </div>
-            <Button onClick={() => { setClearError(""); setClearOpen(true); }} className="ios-settings-row text-left pressable">
+            <div className="ios-settings-row flex-wrap">
+              <span className="ios-setting-icon"><ICompress size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("缓存上限")}</div>
+                <div className="text-[12px] text-mut">{cacheUnlimited
+                  ? tr("当前不限制缓存大小，建议空间充足时使用")
+                  : tr("超出 {0} 后自动淘汰较早缓存", formatCacheLimitLabel(cacheLimitMb))}</div>
+              </div>
+              <SegmentedControl className="w-full" aria-label={tr("缓存上限")}
+                activeIndex={CACHE_LIMIT_TIERS.indexOf(cacheLimitMb as typeof CACHE_LIMIT_TIERS[number])}>
+                {CACHE_LIMIT_TIERS.map((mb) => (
+                  <Button key={mb} type="button" disabled={cacheSavingLimit} aria-pressed={cacheLimitMb === mb}
+                    onClick={() => {
+                      if (cacheSavingLimit || cacheLimitMb === mb) return;
+                      setCacheSavingLimit(true);
+                      void api.setCacheLimit(mb)
+                        .then((next) => {
+                          setCacheInfo(next);
+                          toast(mb === 0
+                            ? tr("缓存上限已设为无上限")
+                            : tr("缓存上限已设为 {0}", formatCacheLimitLabel(mb)), "ok");
+                        })
+                        .catch((e) => toast(e instanceof Error ? e.message : tr("保存失败，请重试"), "info"))
+                        .finally(() => setCacheSavingLimit(false));
+                    }}>
+                    {formatCacheLimitLabel(mb)}
+                  </Button>
+                ))}
+              </SegmentedControl>
+            </div>
+            <Button onClick={() => { setClearError(""); void readCache(); setClearOpen(true); }} className="ios-settings-row text-left pressable">
               <span className="ios-setting-icon"><IBroom size={16} /></span>
-              <div className="flex-1">
+              <div className="flex-1 min-w-0">
                 <div className="text-[14px] text-on">{tr("清理缓存")}</div>
+                <div className="text-[12px] text-mut">{cacheInfo && cacheInfo.usedBytes > 0
+                  ? (cacheUnlimited
+                      ? tr("当前已占用 {0} · 无上限", formatCacheBytes(cacheInfo.usedBytes))
+                      : tr("当前已占用 {0} / {1}", formatCacheBytes(cacheInfo.usedBytes), formatCacheLimitLabel(cacheLimitMb)))
+                  : (cacheUnlimited
+                      ? tr("当前无缓存占用 · 上限无上限")
+                      : tr("当前无缓存占用 · 上限 {0}", formatCacheLimitLabel(cacheLimitMb)))}</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </Button>
@@ -244,26 +346,48 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
             <p className="px-4 py-2 text-[13px] text-mut leading-relaxed">
               {tr("如果网络诊断正常，但视频一直转圈或封面加载失败，请在 VPN 客户端将路由模式从「规则分流」切换为「全局代理」，然后重试。")}
             </p>
-            <Button onClick={() => setLineOpen(true)} className="ios-settings-row text-left pressable">
-              <span className="ios-setting-icon"><IBoltF size={16} /></span>
+            {capabilities.lines && (
+              <Button onClick={() => setLineOpen(true)} className="ios-settings-row text-left pressable">
+                <span className="ios-setting-icon"><IBoltF size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[14px] text-on">{tr("播放源")}</div>
+                  <div className="text-[12px] text-mut truncate">{lineError || (lineBase ? hostOf(lineBase) : lineLoaded ? tr("未设置") : tr("读取中…"))}</div>
+                </div>
+                <IChevR size={15} className="text-mut" />
+              </Button>
+            )}
+            <Button onClick={() => setSourceOpen(true)} className="ios-settings-row text-left pressable">
+              <span className="ios-setting-icon"><ILink size={16} /></span>
               <div className="flex-1 min-w-0">
-                <div className="text-[14px] text-on">{tr("播放源")}</div>
-                <div className="text-[12px] text-mut truncate">{lineError || (lineBase ? hostOf(lineBase) : tr("读取中…"))}</div>
+                <div className="text-[14px] text-on">{tr("视频源")}</div>
+                <div className="text-[12px] text-mut truncate">{sourceHint || tr("未设置")}</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </Button>
-            <div className="ios-settings-row">
-              <span className="ios-setting-icon"><IRefresh size={15} /></span>
-              <div className="flex-1 min-w-0">
-                <div className="text-[14px] text-on">{tr("自动选择线路")}</div>
-                <div className="text-[12px] text-mut">{tr("主站不可用时检测已发布镜像；关闭后保留手动选择")}</div>
+            {isMobile && (
+              <Button onClick={() => setQrOpen(true)} className="ios-settings-row text-left pressable">
+                <span className="ios-setting-icon"><IScan size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[14px] text-on">{tr("连接 TV")}</div>
+                  {pairedCount > 0 && <div className="text-[12px] text-mut">{tr("已配对 {0} 台", pairedCount)}</div>}
+                </div>
+                <IChevR size={15} className="text-mut" />
+              </Button>
+            )}
+            {capabilities.lines && (
+              <div className="ios-settings-row">
+                <span className="ios-setting-icon"><IRefresh size={15} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[14px] text-on">{tr("自动选择线路")}</div>
+                  <div className="text-[12px] text-mut">{tr("默认线路不可用时检测备选线路；关闭后保留手动选择")}</div>
+                </div>
+                <Toggle desktop label={tr("自动选择线路")} on={autoLineOn} onChange={(on) => {
+                  void setAutoLine(on).catch(() => toast(tr("自动选线暂停失败，请重试"), "info"));
+                  setAutoLineOn(on);
+                  toast(on ? tr("已开启自动选择线路") : tr("已关闭自动选线，可手动选择播放源"), "info");
+                }} />
               </div>
-              <Toggle desktop label={tr("自动选择线路")} on={autoLineOn} onChange={(on) => {
-                void setAutoLine(on).catch(() => toast(tr("自动选线暂停失败，请重试"), "info"));
-                setAutoLineOn(on);
-                toast(on ? tr("已开启自动选择线路") : tr("已关闭自动选线，可手动选择播放源"), "info");
-              }} />
-            </div>
+            )}
             <div className="ios-settings-row">
               <span className="ios-setting-icon"><ILockF size={15} /></span>
               <div className="flex-1 min-w-0">
@@ -319,7 +443,7 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               <span className="ios-setting-icon"><ILink size={16} /></span>
               <div className="flex-1">
                 <div className="text-[14px] text-on">{diagnosing ? tr("正在诊断…") : tr("网络诊断")}</div>
-                <div className="text-[12px] text-mut">{tr("DNS / TCP / 系统代理 / 官网连通性，一键复制带结论的报告")}</div>
+                <div className="text-[12px] text-mut">{tr("DNS / TCP / 系统代理 / 源站连通性，一键复制带结论的报告")}</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </Button>
@@ -382,7 +506,9 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
         </div>
       </div>
 
-      <LinePicker open={lineOpen} onClose={() => { setLineOpen(false); readLine(); }} />
+      {capabilities.lines && <LinePicker open={lineOpen} onClose={() => { setLineOpen(false); readLine(); }} />}
+      <SourceManager open={sourceOpen} onClose={() => { setSourceOpen(false); readSource(); }} />
+      {isMobile && <TvQrSyncModal open={qrOpen} initialView={pairedCount > 0 ? "hub" : "scan"} onClose={() => { setQrOpen(false); readSource(); refreshPeers(); }} onSuccess={() => { readSource(); refreshPeers(); }} />}
 
       <Modal label={tr("使用条款与免责声明")} open={agreementOpen} onClose={() => setAgreementOpen(false)} width={680}>
         <div className="flex flex-col min-h-0 max-h-[78dvh]">
@@ -419,7 +545,7 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
       <Modal label={tr("关于 HGhubX")} open={about} onClose={() => setAbout(false)} width={392}>
         <div className="p-5">
           <div className="flex items-center gap-3">
-            <span className="w-11 h-11 rounded-(--r-sm) brand-grad glow-neon flex items-center justify-center text-on-primary text-[17px] font-black">H</span>
+            <Logo size={44} className="shrink-0 rounded-(--r-sm) glow-neon" />
             <div>
               <div className="text-[16px] font-bold text-on leading-tight">HGhubX</div>
               <div className="text-[12px] text-mut mt-0.5">{tr("HGhubX 客户端 v{0}", APP_VERSION)}</div>
@@ -437,12 +563,6 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               <span className="text-[13px] text-on/85">github.com/zxsos/HGhubX</span>
               <span className="ml-auto text-[12px] text-primary">{tr("打开")}</span>
             </Button>
-            <Button onClick={() => { copyText("https://huangguoai.com").then(() => toast(tr("站点地址已复制"), "ok")).catch(() => {}); }}
-              className="w-full flex items-center gap-2 py-2.5 text-left pressable">
-              <ILink size={15} className="text-mut" />
-              <span className="text-[13px] text-on/85">huangguoai.com</span>
-              <span className="ml-auto text-[12px] text-primary">{tr("复制")}</span>
-            </Button>
             <div className="flex items-center gap-2 py-2.5">
               <IInfo size={15} className="text-mut" />
               <span className="text-[13px] text-on/85">PolyForm Noncommercial 1.0.0</span>
@@ -457,7 +577,11 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
       <Modal label={tr("清理缓存")} open={clearOpen} onClose={() => { if (!clearBusy.current) setClearOpen(false); }} width={330}>
         <div className="p-5">
           <div className="text-[15px] font-bold text-on">{tr("清理缓存")}</div>
-          <p className="text-[13px] text-mut leading-relaxed mt-2">{tr("清除封面、播放列表、Key/分片缓存；Linux 桌面版还会选择性清理 WebKit HTTP/媒体磁盘缓存。登录、收藏、观看记录与本地设置都会保留。")}</p>
+          <p className="text-[13px] text-mut leading-relaxed mt-2">
+            {cacheUnlimited
+              ? tr("将彻底清理已缓存的图片、视频缓冲与网页媒体文件，释放占用空间。当前上限为无上限；登录状态、收藏、观看记录与设置均会保留。")
+              : tr("将彻底清理已缓存的图片、视频缓冲与网页媒体文件，释放占用空间。超出 {0} 时也会自动淘汰较早缓存；登录状态、收藏、观看记录与设置均会保留。", formatCacheLimitLabel(cacheLimitMb))}
+          </p>
           {clearError && <p role="alert" className="text-[13px] text-danger mt-3">{clearError}</p>}
           <div className="flex gap-2 mt-5">
             <Button disabled={clearing} onClick={() => setClearOpen(false)} className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[14px] text-on/80 pressable">{tr("取消")}</Button>
@@ -466,9 +590,15 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               clearBusy.current = true;
               setClearing(true); setClearError("");
               try {
-                const cleared = await api.clearCache();
+                const res = await api.clearCache();
+                await readCache();
                 setClearOpen(false);
-                toast(cleared.webCache ? tr("缓存已清理（含 WebKit 媒体缓存）") : tr("应用内缓存已清理"), "ok");
+                toast(
+                  res.freedBytes && res.freedBytes > 0
+                    ? tr("缓存已清理，释放 {0}", formatCacheBytes(res.freedBytes))
+                    : tr("缓存已清理"),
+                  "ok",
+                );
               } catch (error) {
                 setClearError(error instanceof Error ? error.message : String(error || tr("清理失败，请重试")));
               } finally { clearBusy.current = false; setClearing(false); }

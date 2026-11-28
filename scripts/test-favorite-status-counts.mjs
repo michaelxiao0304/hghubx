@@ -58,7 +58,6 @@ try {
   const postsButton = page.getByRole("button", { name: /帖子/ });
   const posterTitles = page.locator(".ios-poster-title");
   const posterBadges = page.locator(".ios-poster-badge");
-  const footer = page.locator('[role="status"]').filter({ hasText: "已显示" }).last();
   const normalize = async locator => (await locator.innerText()).replace(/\s+/g, " ").trim();
   const waitCards = count => page.waitForFunction(n => document.querySelectorAll(".ios-poster-title").length === n, count);
   const openFilter = async () => {
@@ -77,15 +76,12 @@ try {
 
   await waitCards(6);
   assert.equal(await normalize(shortTotal), "6");
-  assert.equal(await filterButton.getAttribute("aria-label"), "收藏筛选");
-  assert.equal(await filterSummary.count(), 0);
-  assert.equal(await footer.innerText(), "已显示 6 / 6 项本机记录");
   const postBoxBefore = await postsButton.boundingBox();
   await page.screenshot({ path: fileURLToPath(new URL("01-default.png", output)), animations: "disabled" });
 
   await openFilter();
   assert.equal(await normalize(filterOption("watch", "all")), "不限 6");
-  assert.equal(await normalize(filterOption("watch", "watching")), "在追剧 2");
+  assert.equal(await normalize(filterOption("watch", "watching")), "未看完 2");
   assert.equal(await normalize(filterOption("watch", "watched")), "已看完 4");
   assert.equal(await normalize(filterOption("series", "all")), "不限 6");
   assert.equal(await normalize(filterOption("series", "ongoing")), "连载中 3");
@@ -104,7 +100,7 @@ try {
   assert.deepEqual(await posterTitles.allInnerTexts(), ["更新一"]);
   assert.deepEqual(await posterBadges.allInnerTexts(), ["未看 9 集"]);
   assert.equal(await normalize(filterSummary), "筛选 2");
-  assert.match(await filterButton.getAttribute("aria-label"), /在追剧 1 · 连载中 1/);
+  assert.match(await filterButton.getAttribute("aria-label"), /未看完 1 · 连载中 1/);
   assert.equal(await normalize(filterOption("watch", "all")), "不限 3");
   assert.equal(await normalize(filterOption("series", "all")), "不限 2");
   await page.screenshot({ path: fileURLToPath(new URL("04-menu-intersection.png", output)), animations: "disabled" });
@@ -141,14 +137,14 @@ try {
   // Re-tapping 我的 resets content type and both filters.
   await resetAll();
   await page.getByRole("button", { name: /帖子/ }).click();
-  await page.getByRole("button", { name: /短剧/ }).click();
+  await page.getByRole("button", { name: /视频/ }).click();
   await waitCards(6);
   assert.equal(await filterButton.count(), 1);
 
   // A new episode moves a completed title back into watching.
   await resetAll();
   await openFilter();
-  assert.equal(await normalize(filterOption("watch", "watching")), "在追剧 2");
+  assert.equal(await normalize(filterOption("watch", "watching")), "未看完 2");
   assert.equal(await normalize(filterOption("watch", "watched")), "已看完 4");
   await page.evaluate(async () => {
     const detail = window.__fixtureDetails.find(item => item.id === 3);
@@ -159,7 +155,7 @@ try {
   await page.waitForTimeout(300);
   if (await filterMenu.count()) await closeFilter();
   await openFilter();
-  assert.equal(await normalize(filterOption("watch", "watching")), "在追剧 3");
+  assert.equal(await normalize(filterOption("watch", "watching")), "未看完 3");
   assert.equal(await normalize(filterOption("watch", "watched")), "已看完 3");
   await page.keyboard.press("Escape");
   await filterMenu.waitFor({ state: "detached" });

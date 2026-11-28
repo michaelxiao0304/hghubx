@@ -364,7 +364,7 @@ export function useFeedViewport({
     wake();
     keepAlive();
     if (!isDesktop) {
-      try { void invoke("set_orientation", { landscape }); } catch { /* ignore */ }
+      try { void invoke("set_orientation", { landscape }).catch(() => {}); } catch { /* ignore */ }
       if (landscape) {
         try {
           (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape")?.catch(() => {});
@@ -376,7 +376,9 @@ export function useFeedViewport({
   const exitFs = useCallback(() => {
     setClean(false);
     setFs(false);
-  }, [setClean, setFs]);
+    keepAlive();
+    wake();
+  }, [setClean, setFs, keepAlive, wake]);
 
   useFsOrientation(fs, isDesktop, keepAlive, active);
 
@@ -399,6 +401,23 @@ export function useFeedViewport({
       window.removeEventListener("orientationchange", onViewportChange);
     };
   }, [isDesktop, active, setFs, keepAlive, wake]);
+
+  /* 若用户在其他页面（如「我的」）横屏后再切回首页或点开视频，
+     vpLandscape 早已是 true，需要按当前视口方向同步一次全屏状态。 */
+  const prevActiveForLand = useRef(false);
+  useEffect(() => {
+    const wasActive = prevActiveForLand.current;
+    prevActiveForLand.current = active;
+    if (isDesktop || !active || wasActive) return;
+    const isLand = window.innerWidth > window.innerHeight;
+    viewportLandscape.current = isLand;
+    setVpLandscape(isLand);
+    if (isLand !== fs) {
+      setFs(isLand);
+      keepAlive();
+      wake();
+    }
+  }, [isDesktop, active, fs, setFs, keepAlive, wake]);
 
   useEffect(() => {
     mountedRef.current = true;

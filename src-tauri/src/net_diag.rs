@@ -4,8 +4,8 @@
 //! handling stay separate from settings-only diagnostic reporting.
 
 use crate::net::{
-    base, build_client, edge_redirect_target, env_proxy_set, get, gnome_proxy, proxy_active,
-    proxy_override, redact_proxy, system_proxy_enabled, ProxyRoute,
+    base, build_client, env_proxy_set, get, gnome_proxy, proxy_active, proxy_override,
+    redact_proxy, system_proxy_enabled, ProxyRoute,
 };
 use crate::network_policy;
 use serde_json::{json, Value};
@@ -258,23 +258,34 @@ fn verdict(dns: &Value, tcp: &Value, http: &Value) -> (&'static str, String, Vec
     }
     if !http_err.is_empty() {
         let lower = http_err.to_lowercase();
+        let plaintext_on_tls =
+            lower.contains("invalidcontenttype") || lower.contains("corrupt message");
         if proxy_configured {
             let direct_note = if tcp_ok == Some(false) {
                 "; 独立直连 TCP 探测也失败，但它绕过了应用 HTTP 代理"
             } else {
                 ""
             };
+            let suffix = if plaintext_on_tls {
+                "；TLS 握手收到明文响应（常见于本机代理协议误填 https://）"
+            } else {
+                ""
+            };
+            let mut advice = Vec::new();
+            if plaintext_on_tls {
+                advice.push("检查系统代理或自定义代理协议：本机 HTTP 代理通常应填 http://127.0.0.1:端口，勿填 https://".into());
+            }
+            advice.push("确认本机代理服务正在运行，并检查当前代理节点".into());
+            advice.push("关闭代理的 HTTPS 解密功能后重试，或切换代理节点".into());
             return (
                 "proxy_fail",
-                format!("应用 HTTP 请求经已配置代理失败：{http_err}{direct_note}"),
-                vec![
-                    "确认本机代理服务正在运行，并检查当前代理节点".into(),
-                    "关闭代理的 HTTPS 解密功能后重试，或切换代理节点".into(),
-                ],
+                format!("应用 HTTP 请求经已配置代理失败：{http_err}{direct_note}{suffix}"),
+                advice,
             );
         }
         let certificate = lower.contains("certificate");
-        let handshake = lower.contains("tls")
+        let handshake = plaintext_on_tls
+            || lower.contains("tls")
             || lower.contains("ssl")
             || lower.contains("handshake");
         return (
@@ -287,6 +298,8 @@ fn verdict(dns: &Value, tcp: &Value, http: &Value) -> (&'static str, String, Vec
             },
             if certificate {
                 format!("TLS 证书校验失败：{http_err}")
+            } else if plaintext_on_tls {
+                format!("HTTPS 请求收到非 TLS 明文响应（InvalidContentType）：{http_err}；常见于 DNS 污染、运营商/校园网明文劫持，或代理协议误配 https://")
             } else if handshake {
                 format!("HTTP TLS 握手失败：{http_err}；可能发生在代理、目标站点或中间网络，不能仅凭握手错误判定中间人拦截")
             } else if tcp_ok == Some(false) {
@@ -298,6 +311,11 @@ fn verdict(dns: &Value, tcp: &Value, http: &Value) -> (&'static str, String, Vec
                 vec![
                     "检查代理的 HTTPS 解密设置和系统时间".into(),
                     "换一个网络或代理节点对照".into(),
+                ]
+            } else if plaintext_on_tls {
+                vec![
+                    "若开启了本地代理，确认系统/环境变量中未把 http:// 误设为 https://".into(),
+                    "更换 DNS（如 223.5.5.5 / 1.1.1.1）、开启代理，或切换 Wi-Fi/蜂窝网络对照".into(),
                 ]
             } else if handshake {
                 vec![
@@ -338,7 +356,9 @@ fn verdict(dns: &Value, tcp: &Value, http: &Value) -> (&'static str, String, Vec
 /// Editable URL is returned only to the settings form; effective is always redacted.
 pub fn proxy_state() -> Value {
     let config = crate::proxy::snapshot();
-    let target = url::Url::parse(&base()).expect("validated base");
+    let current = base();
+    let target = url::Url::parse(&current)
+        .unwrap_or_else(|_| url::Url::parse("https://example.invalid").expect("static fallback url"));
     let route = ProxyRoute::for_config(&config, &target);
     let effective = if !route.active {
         None
@@ -357,17 +377,7 @@ pub fn proxy_state() -> Value {
     })
 }
 
-fn healthy_proxy_response(status: u16, body: &[u8]) -> bool {
-    if status != 200 {
-        return false;
-    }
-    serde_json::from_slice::<Value>(body).is_ok_and(|value| {
-        value.get("status").and_then(Value::as_i64) == Some(1)
-            && value.get("data").is_some_and(crate::lines::healthy_video_data)
-    })
-}
-
-/// Probe the same anonymous edge envelope as line health, using an unsaved route.
+/// Probe origin reachability via `GET {origin}/` using an unsaved proxy route.
 /// A draft never mutates app settings or cached clients. Bound the whole request,
 /// including DNS, redirects and body, and do not echo untrusted response text.
 pub async fn test_proxy(mode: &str, url: &str) -> Value {
@@ -376,6 +386,9 @@ pub async fn test_proxy(mode: &str, url: &str) -> Value {
         Err(error) => return json!({"ok": false, "ms": 0, "error": error}),
     };
     let origin = base();
+    if origin.is_empty() {
+        return json!({"ok": false, "ms": 0, "error": "尚未导入视频源，请先导入源后再测试代理连通性"});
+    }
     let started = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(8),
@@ -396,8 +409,7 @@ async fn probe_proxy_origin(
     config: &crate::proxy::Config,
     strict: bool,
 ) -> Result<Value, String> {
-    let mut next = network_policy::parse_target_with_mode(&format!("{origin}/api/public/request"), strict)?;
-    let envelope = json!({ "method": "GET", "path": "/api/videos?page=1&size=1", "body": "", "content_type": "" });
+    let mut next = network_policy::parse_target_with_mode(&format!("{origin}/"), strict)?;
     for hop in 0..=5 {
         let route = ProxyRoute::for_config(config, &next);
         let addresses = if strict && !route.active {
@@ -407,11 +419,8 @@ async fn probe_proxy_origin(
         };
         let client = build_client(next.host_str().ok_or("目标缺少主机名")?, &addresses, &route)?;
         let response = client
-            .post(next.clone())
-            .header("Accept", "application/json")
-            .header("X-HG-Public-JSON", "1")
-            .header("Referer", format!("{origin}/"))
-            .json(&envelope)
+            .get(next.clone())
+            .header("Accept", "*/*")
             .send()
             .await
             .map_err(proxy_probe_error)?;
@@ -425,25 +434,16 @@ async fn probe_proxy_origin(
                 .get(reqwest::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
                 .ok_or("重定向缺少有效 Location")?;
-            next = edge_redirect_target(&next, status, location, true)?;
+            if !matches!(status, 301 | 302 | 303) {
+                return Err("重定向已拒绝".into());
+            }
+            next = network_policy::redirect_target_with_mode(&next, location, strict)?;
             continue;
         }
-        if status != 200 {
-            return Ok(json!({"ok": false, "status": status, "via": route.label(), "error": "视频接口返回错误状态码"}));
-        }
-        let mut response = response;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(proxy_probe_error)? {
-            if body.len() + chunk.len() > 1024 * 1024 {
-                return Err("视频接口响应超过测试大小限制".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let ok = healthy_proxy_response(status, &body);
-        return Ok(if ok {
+        return Ok(if (200..400).contains(&status) {
             json!({"ok": true, "status": status, "via": route.label()})
         } else {
-            json!({"ok": false, "status": status, "via": route.label(), "error": "接口未返回有效视频列表数据"})
+            json!({"ok": false, "status": status, "via": route.label(), "error": "目标返回错误状态码"})
         });
     }
     Err("重定向次数超过限制".into())
@@ -452,16 +452,44 @@ async fn probe_proxy_origin(
 fn proxy_probe_error(error: reqwest::Error) -> String {
     // reqwest's nested transport errors can contain the configured proxy URL.
     // Report the useful category without copying a credential-bearing address.
+    let chain = crate::net::err_text(&error);
+    if chain.contains("InvalidContentType") || chain.contains("corrupt message") {
+        return "代理或目标 TLS 握手收到明文响应（若本机代理填了 https:// 请改为 http://）".into();
+    }
     if error.is_timeout() {
         "代理连通性测试超时"
     } else if error.is_connect() {
         "代理或目标连接失败，请检查地址、认证信息和网络"
     } else if error.is_body() || error.is_decode() {
-        "视频接口响应读取失败"
+        "代理连通性响应读取失败"
     } else {
         "代理连通性测试请求失败"
     }
     .into()
+}
+
+fn diag_env_json() -> Value {
+    json!({
+        "HTTP_PROXY": std::env::var("HTTP_PROXY").ok().map(|p| redact_proxy(&p)),
+        "HTTPS_PROXY": std::env::var("HTTPS_PROXY").ok().map(|p| redact_proxy(&p)),
+        "ALL_PROXY": std::env::var("ALL_PROXY").ok().map(|p| redact_proxy(&p)),
+        "NO_PROXY": std::env::var("NO_PROXY").ok().map(|_| "[已配置，列表已隐藏]"),
+        "HGHUBX_PROXY": proxy_override().map(|p| redact_proxy(&p)),
+        "GNOME_PROXY": gnome_proxy().map(|p| redact_proxy(&p)),
+        "system_proxy": system_proxy_enabled(),
+        "app_proxy_mode": crate::proxy::mode().as_str(),
+        "app_proxy": crate::proxy::custom_url().as_deref().map(redact_proxy),
+    })
+}
+
+fn diag_runtime_json() -> Value {
+    json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "ver": option_env!("HGHUBX_APP_VERSION")
+            .filter(|v| !v.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION")),
+    })
 }
 
 /// 网络自检：DNS / TCP / HTTP / 代理环境变量，用于远程定位「打不开」。
@@ -469,6 +497,20 @@ fn proxy_probe_error(error: reqwest::Error) -> String {
 /// 结论直接给在 `verdict` / `summary` / `advice` 里，用户复制出去就能看懂。
 pub async fn diagnose() -> Value {
     let cur = base();
+    if cur.is_empty() {
+        return json!({
+            "verdict": "no_source",
+            "summary": "尚未导入视频源，请先导入视频源后再做网络诊断",
+            "advice": ["在「设置 → 视频源」或启动引导页导入视频源后，再重新执行网络诊断"],
+            "base": "",
+            "host": "",
+            "dns": { "skipped": true, "reason": "尚未导入视频源" },
+            "tcp": { "skipped": true, "reason": "尚未导入视频源" },
+            "http": { "skipped": true, "reason": "尚未导入视频源", "proxy_configured": false },
+            "env": diag_env_json(),
+            "runtime": diag_runtime_json(),
+        });
+    }
     let host = url::Url::parse(&cur)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
@@ -538,24 +580,8 @@ pub async fn diagnose() -> Value {
         "dns": dns,
         "tcp": tcp,
         "http": http,
-        "env": {
-            "HTTP_PROXY": std::env::var("HTTP_PROXY").ok().map(|p| redact_proxy(&p)),
-            "HTTPS_PROXY": std::env::var("HTTPS_PROXY").ok().map(|p| redact_proxy(&p)),
-            "ALL_PROXY": std::env::var("ALL_PROXY").ok().map(|p| redact_proxy(&p)),
-            "NO_PROXY": std::env::var("NO_PROXY").ok().map(|_| "[已配置，列表已隐藏]"),
-            "HGHUBX_PROXY": proxy_override().map(|p| redact_proxy(&p)),
-            "GNOME_PROXY": gnome_proxy().map(|p| redact_proxy(&p)),
-            "system_proxy": system_proxy_enabled(),
-            "app_proxy_mode": crate::proxy::mode().as_str(),
-            "app_proxy": crate::proxy::custom_url().as_deref().map(redact_proxy),
-        },
-        "runtime": {
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "ver": option_env!("HGHUBX_APP_VERSION")
-                .filter(|v| !v.is_empty())
-                .unwrap_or(env!("CARGO_PKG_VERSION")),
-        },
+        "env": diag_env_json(),
+        "runtime": diag_runtime_json(),
     })
 }
 
@@ -563,23 +589,56 @@ pub async fn diagnose() -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn proxy_probe_checks_feed_envelope_instead_of_http_status_only() {
-        let valid = json!({"status": 1, "data": {"items": [{"id": 1, "title": "fixture"}], "pagination": {"page": 1, "size": 1, "pages": 1, "total": 1}}});
-        assert!(healthy_proxy_response(200, valid.to_string().as_bytes()));
-        assert!(!healthy_proxy_response(403, valid.to_string().as_bytes()));
-        for body in [
-            b"<html>homepage</html>".as_slice(),
-            br#"{"status":0,"data":{}}"#,
-            br#"{"status":1,"data":[]}"#,
-            br#"{"status":1,"data":{"items":[],"pagination":{}}}"#,
-        ] {
-            assert!(!healthy_proxy_response(200, body));
-        }
+    #[tokio::test]
+    async fn proxy_probe_checks_http_status_and_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = std::thread::spawn(move || {
+            for (idx, response) in [
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden",
+                "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                if idx == 2 {
+                    assert!(req_line.starts_with("GET http://unresolved.fixture.invalid/next HTTP/1.1"));
+                }
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let config = crate::proxy::Config::for_test("custom", &format!("http://{address}")).unwrap();
+        let denied = probe_proxy_origin("http://unresolved.fixture.invalid", &config, false)
+            .await
+            .unwrap();
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["status"], 403);
+        assert_eq!(denied["error"], "目标返回错误状态码");
+
+        let redirected = probe_proxy_origin("http://unresolved.fixture.invalid", &config, false)
+            .await
+            .unwrap();
+        assert_eq!(redirected["ok"], true);
+        assert_eq!(redirected["status"], 200);
+        serving.join().unwrap();
     }
 
     #[tokio::test]
-    async fn proxy_probe_uses_post_envelope_and_does_not_save_draft() {
+    async fn proxy_probe_uses_get_and_does_not_save_draft() {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -605,10 +664,12 @@ mod tests {
                 }
             }
             let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let data = json!({"status":1,"data":{"items":[],"pagination":{"page":1,"size":1,"pages":0,"total":0}}}).to_string();
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
-            (request, serde_json::from_slice::<Value>(&body).unwrap(), auth)
+            if length > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let data = "ok";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+            (request, auth)
         });
         let before = crate::proxy::snapshot();
         let config = crate::proxy::Config::for_test("custom", &format!("http://{address}")).unwrap();
@@ -617,12 +678,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["ok"], true);
-        let (request, body, auth) = serving.join().unwrap();
-        assert!(request.starts_with("POST http://unresolved.fixture.invalid/api/public/request HTTP/1.1"));
-        assert_eq!(
-            body,
-            json!({"method":"GET","path":"/api/videos?page=1&size=1","body":"","content_type":""})
-        );
+        let (request, auth) = serving.join().unwrap();
+        assert!(request.starts_with("GET http://unresolved.fixture.invalid/ HTTP/1.1"));
         assert!(!auth);
         assert!(crate::proxy::snapshot() == before);
     }

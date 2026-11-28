@@ -1,7 +1,7 @@
-//! WebP cover rules published as JSON by the active official site.
+//! Optional WebP rules supplied by the active source.
 use crate::net::{self, RequestScope};
 use crate::network_policy::parse_target_with_mode;
-use dom_query::Document;
+use serde_json::Value;
 use serde::Deserialize;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -9,7 +9,6 @@ use tokio::sync::Mutex;
 use url::Url;
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_HTML_BYTES: usize = 512 * 1024;
 
 #[derive(Deserialize)]
 struct Webp {
@@ -19,14 +18,8 @@ struct Webp {
 }
 
 impl Webp {
-    fn from_html(html: &str) -> Option<Self> {
-        let document = Document::from(html);
-        let config = document.select("script#crypto-image-config[type='application/json']");
-        if config.length() != 1 {
-            return None;
-        }
-        let data: serde_json::Value = serde_json::from_str(&config.text()).ok()?;
-        let mut rule: Self = serde_json::from_value(data.pointer("/cdn/webp")?.clone()).ok()?;
+    fn from_source(config: Value) -> Option<Self> {
+        let mut rule: Self = serde_json::from_value(config).ok()?;
         let base = parse_target_with_mode(&rule.base, true).ok()?;
         if !rule.enabled || rule.hosts.is_empty() || rule.hosts.len() > 64
             || base.scheme() != "https" || base.query().is_some() || base.fragment().is_some()
@@ -58,19 +51,13 @@ fn eligible_original(raw: &str) -> Option<Url> {
 }
 
 async fn published_rule(site: &str) -> Option<Webp> {
-    let mut response = net::get(site, CONFIG_TIMEOUT, Some("text/html"), None).await.ok()?;
-    if !response.status().is_success() || response.url().origin().ascii_serialization() != site
-        || response.content_length().is_some_and(|n| n > MAX_HTML_BYTES as u64) {
-        return None;
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len() + chunk.len() > MAX_HTML_BYTES {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Webp::from_html(std::str::from_utf8(&body).ok()?)
+    let pkg = crate::source::store_arc().active_package()?;
+    let config = crate::source::invoke_active("coverWebp", Value::Null, None, Some(site.to_owned())).await.ok()?;
+    let rule = Webp::from_source(config)?;
+    let origin = Url::parse(&rule.base).ok()?.origin();
+    pkg.manifest.network.media_origins.iter().any(|value| {
+        Url::parse(value).is_ok_and(|url| url.origin() == origin)
+    }).then_some(rule)
 }
 
 struct CachedRule {
@@ -118,14 +105,14 @@ mod tests {
     use std::cell::RefCell;
 
     fn webp_candidate(html: &str, site: &str, original: &str) -> Option<String> {
-        Webp::from_html(html)?.candidate(site, &eligible_original(original)?)
+        Webp::from_source(serde_json::from_str(html).ok()?)?.candidate(site, &eligible_original(original)?)
     }
 
     #[tokio::test]
     async fn serves_published_webp_or_retries_the_exact_original_without_sharing_its_signature() {
-        let html = r#"<script type="application/json" id="crypto-image-config">{"cdn":{"webp":{
+        let html = r#"{
             "enabled":true,"base":"https://webp.example/images/","hosts":["covers.example","site.example"]
-        }}}</script>"#;
+        }"#;
         let site = "https://site.example";
         let original = "https://covers.example/art/one%20cover.JPG?auth_key=test-only#fragment";
         let webp = "https://webp.example/images/art/one%20cover.JPG.webp";

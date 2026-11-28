@@ -48,8 +48,8 @@ try {
   await complete("api_tag_videos", "first-tag", []);
   await complete("api_post_tag", "标签甲", [101]);
   await page.getByRole("button", { name: "标签甲内容101", exact: true }).waitFor();
-  await page.getByRole("status").filter({ hasText: "短剧 0 · 吃瓜 1" }).waitFor();
-  assert.equal(await page.getByText("暂无内容", { exact: true }).count(), 0);
+  await page.getByRole("status").filter({ hasText: "视频 0 · 帖子 1" }).waitFor();
+  assert.equal(await page.getByText("该标签下暂无内容", { exact: true }).count(), 0);
   await page.getByRole("button", { name: "标签甲内容101", exact: true }).click();
   await page.waitForFunction(() => window.tagResultsStore.stack.at(-1)?.kind === "post" && window.tagResultsStore.stack.at(-1)?.id === 101);
   report.checks.push("post-only tag renders a post card, uses the tag name and opens its post detail");
@@ -62,7 +62,7 @@ try {
   await complete("api_post_tag", "旧标签", [202]);
   await complete("api_tag_videos", "new-tag", [301]);
   await complete("api_post_tag", "新标签", [], { error: "HTTP 404 Not Found" });
-  await page.getByText("吃瓜帖子加载失败", { exact: true }).waitFor();
+  await page.getByText("帖子加载失败", { exact: true }).waitFor();
   await page.getByRole("button", { name: "new-tag内容301", exact: true }).waitFor();
   assert.equal(await page.getByRole("button", { name: /旧标签内容|slow-tag内容/ }).count(), 0);
   await page.getByRole("button", { name: "重试", exact: true }).click();

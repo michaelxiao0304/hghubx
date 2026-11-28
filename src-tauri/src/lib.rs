@@ -2,9 +2,7 @@ mod api;
 mod apple_proxy;
 mod authors;
 mod cache;
-mod channel_page;
 mod cover_cdn;
-mod edge_crypto;
 mod env;
 #[cfg(target_os = "ios")]
 mod ios_layout;
@@ -25,10 +23,9 @@ mod net_diag;
 mod network_policy;
 mod playback_log;
 mod proxy;
-mod publish_parser;
-mod search_hot;
 mod session;
 mod source_migration;
+mod source;
 mod updater;
 
 use api::Api;
@@ -111,6 +108,10 @@ pub fn run() {
             let _ = (webview, payload);
         })
         .setup(|app| {
+            #[cfg(desktop)]
+            if let Some(link) = std::env::args().skip(1).find(|a| a.starts_with("hghubx://")) {
+                source::commands::set_pending_deep_link(link);
+            }
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&dir);
                 if let Err(error) = source_migration::migrate(&dir) {
@@ -118,7 +119,9 @@ pub fn run() {
                 }
                 // 上次选择的线路（设置 → 线路）在启动时恢复
                 net::bind_base(&dir);
+                cache::bind(&dir);
                 playback_log::bind(&dir);
+                source::bind(&dir);
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
             }
@@ -268,7 +271,9 @@ pub fn run() {
             api::feed::api_rank,
             api::feed::api_search,
             api::feed::api_search_hot,
+            api::platform::cache_stats,
             api::platform::cache_clear,
+            api::platform::cache_set_limit,
             api::feed::api_posts,
             api::feed::api_post,
             api::feed::api_post_playback,
@@ -290,6 +295,28 @@ pub fn run() {
             api::interact::api_like,
             api::interact::api_collect,
             api::interact::api_follow,
+            source::commands::source_state,
+            source::commands::source_import,
+            source::commands::source_activate,
+            source::commands::source_rollback,
+            source::commands::source_remove,
+            source::commands::source_set_allow_untrusted,
+            source::commands::source_export_share_code,
+            source::commands::source_check_update,
+            source::commands::source_test,
+            source::commands::source_take_deep_link,
+            source::lan_push::source_lan_push_start,
+            source::lan_push::source_lan_push_stop,
+            source::lan_push::source_lan_push_status,
+            source::lan_push::source_lan_push_to_tv,
+            source::lan_push::tv_peer_start,
+            source::lan_push::tv_peer_update_snapshot,
+            source::lan_push::tv_peer_discover,
+            source::lan_push::tv_peer_list,
+            source::lan_push::tv_peer_remove,
+            source::lan_push::tv_peer_pair_qr,
+            source::lan_push::tv_peer_pair_code,
+            source::lan_push::tv_peer_sync,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

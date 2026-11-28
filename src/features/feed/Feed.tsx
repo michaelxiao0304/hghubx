@@ -49,7 +49,7 @@ export default function Feed({
   const {
     isLiked, isFav, setLiked, setCollected, setFollowing, toggleFollowLocal, actionPending, accountScope,
     muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen,
-    swipeEp, setSwipeEp, preferHevc, setPreferHevc, ambientGlow,
+    swipeEp, setSwipeEp, preferHevc, setPreferHevc, ambientGlow, capabilities,
   } = store;
   const isDesktop = !isMobile;
   const holdGuide = useMobileHoldGuide();
@@ -159,8 +159,8 @@ export default function Feed({
     toast(tr("已锁定屏幕"), "info", "playback-hint");
   };
   const togglePlayback = useCallback(() => {
-    videoRef.current?.toggle();
-  }, []);
+    if (capabilities.playback.hls || capabilities.playback.mp4) videoRef.current?.toggle();
+  }, [capabilities.playback.hls, capabilities.playback.mp4]);
 
   const toggleSwipeEp = () => {
     const next = !swipeEp;
@@ -271,13 +271,13 @@ export default function Feed({
     progress.onDuration(d);
   };
 
-  /** 统一视图模型：短剧与吃瓜帖子共用同一套播放界面 */
+  /** 统一视图模型：视频与图文帖子共用同一套播放界面 */
   const meta: FeedMeta = kind === "post"
     ? {
         title: post?.title || "",
         cover: post?.cover || "",
         desc: post?.content || post?.desc || "",
-        author: post?.author?.name || tr("吃瓜"),
+        author: post?.author?.name || "",
         authorId: post?.author?.id || -1,
         tags: post?.tags || [],
         score: 0,
@@ -290,7 +290,7 @@ export default function Feed({
         title: detail?.title || "",
         cover: detail?.cover?.trim() || "",
         desc: detail?.description || "",
-        author: detail?.author?.name || "HGhubX",
+        author: detail?.author?.name || "",
         authorId: detail?.author?.id || -1,
         tags: detail?.tags || [],
         score: detail?.score || 0,
@@ -338,7 +338,7 @@ export default function Feed({
   /* 若用户在视频首帧宽高解析出来前已点进全屏，解析出横屏后自动补发横屏方向请求 */
   useEffect(() => {
     if (!active || isDesktop || !fs || !landscapeVideo) return;
-    try { void invoke("set_orientation", { landscape: true }); } catch { /* ignore */ }
+    try { void invoke("set_orientation", { landscape: true }).catch(() => {}); } catch { /* ignore */ }
     try {
       (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape")?.catch(() => {});
     } catch { /* ignore */ }
@@ -377,7 +377,7 @@ export default function Feed({
 
   /* 相关推荐只在用户打开详情时拉取，避免和首播抢占网络。 */
   useEffect(() => {
-    if (!active || !curId || kind !== "video" || !allowed || panel !== "detail" || relatedByVideo[relatedKey]) return;
+    if (!active || !curId || kind !== "video" || !allowed || !capabilities.detail.related || panel !== "detail" || relatedByVideo[relatedKey]) return;
     const id = curId;
     api.related(id).then((r) => {
       if (mounted.current) setRelatedByVideo(previous => ({ ...previous, [relatedKey]: r?.items || [] }));
@@ -387,7 +387,7 @@ export default function Feed({
 
   /* 拉播放地址 */
   useEffect(() => {
-    if (!active || !curId || !allowed) return;
+    if (!active || !curId || !allowed || (!capabilities.playback.hls && !capabilities.playback.mp4)) return;
     if (playUrls[playKey]) return;
     let alive = true;
     requestPlay(curId, curEp)
@@ -415,7 +415,7 @@ export default function Feed({
       .catch((e) => { if (alive && isCurrentPlayback()) { setWaiting(false); setErr((e as Error).message || tr("取播放地址失败")); } });
       return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, curId, curEp, proxyRetry, allowed, permissionKey, requestPlay]);
+  }, [active, curId, curEp, proxyRetry, allowed, permissionKey, requestPlay, capabilities.playback.hls, capabilities.playback.mp4]);
 
   /* 当前集拿到地址后再预取下一集，避免首帧加载期间争抢网络。 */
   useEffect(() => {
@@ -477,11 +477,11 @@ export default function Feed({
 
   /* 切换条目/集数时重置播放状态 */
   useEffect(() => {
-    setDuration(0); setLoadingStatus(""); setErr(""); setWaiting(true); setPaused(false);
+    setDuration(0); setLoadingStatus(""); setErr(""); setWaiting(capabilities.playback.hls || capabilities.playback.mp4); setPaused(false);
     setPlayingKey("");
     playbackClock.publish(0);
     setPortraitFit("contain");
-  }, [playKey, playbackClock, setPortraitFit]);
+  }, [playKey, playbackClock, setPortraitFit, capabilities.playback.hls, capabilities.playback.mp4]);
 
   /* 音量/静音同步 */
   useEffect(() => { videoRef.current?.mute(muted); }, [muted]);
@@ -517,8 +517,8 @@ export default function Feed({
         case "m": case "M": setMuted((v) => !v); break;
         case "l": case "L": void onLike(); break;
         case "s": case "S": void onFav(); break;
-        case "c": case "C": setPanel("comments"); break;
-        case "e": case "E": if (kind === "video") setPanel("episodes"); break;
+        case "c": case "C": if (capabilities.detail.comments) setPanel("comments"); break;
+        case "e": case "E": if (kind === "video" && capabilities.detail.episodes) setPanel("episodes"); break;
         default: break;
       }
     };
@@ -703,10 +703,10 @@ export default function Feed({
       <FeedMobileTopTools
         isDesktop={isDesktop} controlsLocked={controlsLocked} active={active && !searching} fs={fs} idle={idle}
         rotated={rotated} clean={clean} currentQuality={playUrl ? (preferHevc && hevcUrl && playUrl === hevcUrl ? "HD" : "SD") : null}
-        searchLabel={kind === "post" ? tr("搜吃瓜帖") : tr("搜短剧")}
-        onSearch={mode === "context" ? () => { closePanels(); setSearching(true); } : undefined}
+        searchLabel={kind === "post" ? tr("搜帖子") : tr("搜视频")}
+        onSearch={mode === "context" && capabilities.search ? () => { closePanels(); setSearching(true); } : undefined}
       />
-      {searching && mode === "context" && active && (
+      {searching && mode === "context" && active && capabilities.search && (
         <InplaceSearch kind={kind} wide={isDesktop} onClose={() => setSearching(false)}
           onOpenVideo={(v, list, kw) => store.push({ kind: "feed", videoIds: list.map(x => x.id), index: list.findIndex(x => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })}
           onOpenPost={(p) => store.push({ kind: "post", id: p.id })} />

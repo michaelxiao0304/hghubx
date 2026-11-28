@@ -1,8 +1,8 @@
 use crate::api::Api;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tauri::State;
 
-/// Author directory: `/api/users?sort=followers` for the search hot-author list and the all-authors page.
+/// Author directory via active source plugin (`popularAuthors`).
 #[tauri::command]
 pub async fn api_popular_authors(
     state: State<'_, Api>,
@@ -11,7 +11,16 @@ pub async fn api_popular_authors(
 ) -> Result<Value, String> {
     let page = page.max(1);
     let size = size.clamp(1, 100);
-    state
-        .get(&format!("/api/users?page={page}&size={size}&sort=followers"))
+    match state
+        .source_call("popularAuthors", json!({ "page": page, "size": size }))
         .await
+    {
+        Ok(v) => Ok(v),
+        Err(e) if e == "当前视频源未实现该方法：popularAuthors" => Ok(json!({
+            "items": [],
+            "pagination": { "page": page, "pages": 0, "size": size, "total": 0 },
+            "supported": false
+        })),
+        Err(e) => Err(e),
+    }
 }
