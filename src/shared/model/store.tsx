@@ -500,7 +500,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const loadSourceState = useCallback((bumpEpoch = false) => {
     if (bumpEpoch === true) pendingEpochBumpRef.current = true;
     const req = ++sourceReqRef.current;
-    void api.sourceState()
+    void api.sourceState(true)
       .then((snap) => {
         if (!mountedRef.current || req !== sourceReqRef.current) return;
         if (snap && typeof snap === "object" && Array.isArray(snap.sources)) {

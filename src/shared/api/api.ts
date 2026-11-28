@@ -271,7 +271,7 @@ export const api = {
   proxyTest: (mode: ProxyMode, url: string) => call<ProxyProbe>("proxy_test", { mode, url }),
 
   /* 视频源插件（QuickJS 沙箱 + 剪贴板口令 / JSON / 链接导入） */
-  sourceState: () => call<SourceStateSnapshot>("source_state"),
+  sourceState: (prepareDefault = false) => call<SourceStateSnapshot>("source_state", { prepareDefault }),
   sourceImport: (input: string, activate = false) =>
     call<InstalledSourceSummary>("source_import", { input, activate }),
   sourceActivate: (id: string | null) => call<SourceStateSnapshot>("source_activate", { id }),

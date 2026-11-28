@@ -171,8 +171,12 @@ impl SourceStore {
     }
 
     fn save_registry(inner: &Inner) -> Result<(), String> {
+        Self::write_registry(inner, &inner.registry)
+    }
+
+    fn write_registry(inner: &Inner, registry: &RegistryFile) -> Result<(), String> {
         let Some(root) = &inner.root else { return Ok(()) };
-        let bytes = serde_json::to_vec_pretty(&inner.registry)
+        let bytes = serde_json::to_vec_pretty(registry)
             .map_err(|e| format!("序列化注册表失败：{e}"))?;
         write_atomic(&root.join("registry.json"), &bytes)
     }
@@ -261,11 +265,41 @@ impl SourceStore {
         signature: SignatureInfo,
         activate_if_none: bool,
     ) -> Result<InstalledSourceSummary, String> {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        Self::install_locked(&mut g, pkg, signature, activate_if_none)
+    }
+
+    fn registry_is_new(g: &Inner) -> bool {
+        g.registry.records.is_empty()
+            && g.registry.active_source_id.is_none()
+            && g.root.as_ref().is_some_and(|root| {
+                matches!(fs::symlink_metadata(root.join("registry.json")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
+
+    pub fn needs_default_source(&self) -> bool {
+        Self::registry_is_new(&self.inner.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn install_default(&self, pkg: SourcePackage, signature: SignatureInfo) -> Result<bool, String> {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !Self::registry_is_new(&g) {
+            return Ok(false);
+        }
+        Self::install_locked(&mut g, pkg, signature, true)?;
+        Ok(true)
+    }
+
+    fn install_locked(
+        g: &mut Inner,
+        pkg: SourcePackage,
+        signature: SignatureInfo,
+        activate_if_none: bool,
+    ) -> Result<InstalledSourceSummary, String> {
         let id = pkg.manifest.id.clone();
         if !is_safe_id(&id) {
             return Err("视频源 id 非法".into());
         }
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let prev_ver = g.registry.records.get(&id).map(|old| {
             if old.version != pkg.manifest.version {
                 Some(old.version.clone())
@@ -275,7 +309,7 @@ impl SourceStore {
         }).flatten();
 
         // Write new release atomically BEFORE mutating registry so failed writes leave old version intact.
-        Self::save_package_file(&g, &pkg)?;
+        Self::save_package_file(g, &pkg)?;
 
         let rec = StoredRecord {
             id: id.clone(),
@@ -295,15 +329,16 @@ impl SourceStore {
             installed_at: unix_secs(),
         };
 
-        g.packages.insert((id.clone(), pkg.manifest.version.clone()), pkg);
-        g.registry.records.insert(id.clone(), rec.clone());
+        let mut registry = g.registry.clone();
+        registry.records.insert(id.clone(), rec.clone());
         if activate_if_none && g.registry.active_source_id.is_none() {
             // Keep active source unset until user explicitly activates, unless caller opts in.
-            g.registry.active_source_id = Some(id.clone());
+            registry.active_source_id = Some(id.clone());
         }
-        Self::save_registry(&g)?;
-        let active_id = g.registry.active_source_id.clone();
-        Ok(Self::summary_of(&rec, active_id.as_deref()))
+        Self::write_registry(g, &registry)?;
+        g.registry = registry;
+        g.packages.insert((id, pkg.manifest.version.clone()), pkg);
+        Ok(Self::summary_of(&rec, g.registry.active_source_id.as_deref()))
     }
 
     pub fn activate(&self, id: Option<String>) -> Result<SourceStateSnapshot, String> {

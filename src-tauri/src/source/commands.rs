@@ -132,17 +132,23 @@ async fn resolve_raw_input(input: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) async fn import_source_raw(
-    input: &str,
-    activate: bool,
-) -> Result<InstalledSourceSummary, String> {
-    let raw = resolve_raw_input(input).await?;
-    let pkg = decode_package_input(&raw)?;
+async fn prepare_package(raw: &str) -> Result<(super::manifest::SourcePackage, super::verify::SignatureInfo), String> {
+    let pkg = decode_package_input(raw)?;
     validate_package(&pkg)?;
     let store = store_arc();
     let sig_info = verify_package(&pkg, store.allow_untrusted())?;
     // Smoke-test loading & optional init() inside QuickJS before installing!
     invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6)).await?;
+    Ok((pkg, sig_info))
+}
+
+pub(crate) async fn import_source_raw(
+    input: &str,
+    activate: bool,
+) -> Result<InstalledSourceSummary, String> {
+    let raw = resolve_raw_input(input).await?;
+    let (pkg, sig_info) = prepare_package(&raw).await?;
+    let store = store_arc();
     let summary = store.install(pkg, sig_info, activate)?;
     if activate {
         let _ = store.activate(Some(summary.id.clone()));
@@ -154,8 +160,24 @@ pub(crate) async fn import_source_raw(
 }
 
 #[tauri::command]
-pub async fn source_state() -> Result<SourceStateSnapshot, String> {
-    Ok(store_arc().snapshot())
+pub async fn source_state(prepare_default: Option<bool>) -> Result<SourceStateSnapshot, String> {
+    const DEFAULT_PACKAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/default-source.json"));
+    static FIRST_LOAD: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    let store = store_arc();
+    if prepare_default == Some(true) && !DEFAULT_PACKAGE.is_empty() {
+        FIRST_LOAD.get_or_init(|| async {
+            if store.needs_default_source() {
+                let result = prepare_package(DEFAULT_PACKAGE).await
+                    .and_then(|(pkg, sig)| store.install_default(pkg, sig));
+                match result {
+                    Ok(true) => sync_active_source_side_effects(),
+                    Err(_) => eprintln!("默认视频源导入失败，可在设置中手动导入"),
+                    Ok(false) => {}
+                }
+            }
+        }).await;
+    }
+    Ok(store.snapshot())
 }
 
 #[tauri::command]

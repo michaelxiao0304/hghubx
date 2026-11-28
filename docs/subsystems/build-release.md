@@ -11,6 +11,8 @@ workflow。它不负责产品功能；发布是维护者/CI 的动作，agent �
 
 CI 签名密钥存于 GitHub Actions secrets；本地开发证书由用户的 Xcode/钥匙串管理。密钥、设备和团队身份不得进入仓库或诊断输出。
 
+本地构建标准版时，可用 `HGHUBX_DEFAULT_SOURCE_FILE` 指定要随包分发的视频源 JSON 文件。常规构建留空。用户接受使用协议后，客户端首次读取视频源时，仅在尚未创建源注册表的设备上校验、导入并启用随包源。设置页仍可切换、停用或删除视频源，后续启动保留该选择。导入失败时显示原有的手动导入入口。
+
 ## 事实来源
 
 - 前端脚本与版本：[`package.json`](../../package.json)、[`vite.config.ts`](../../vite.config.ts)、
