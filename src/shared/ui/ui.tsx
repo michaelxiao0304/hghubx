@@ -13,15 +13,17 @@ import { tr } from "../i18n";
 export function Avatar({ hue = 250, icon, name, size = 40, ring = false, className = "" }: {
   hue?: number; icon?: React.ReactNode; name?: string; size?: number; ring?: boolean; className?: string;
 }) {
+  const safeHue = Number.isFinite(hue) ? hue : 250;
+  const monogram = ((name || "").trim().replace(/^@+/, "")[0] || "H").toUpperCase();
   const inner = (
     <div className="w-full h-full rounded-full flex items-center justify-center overflow-hidden font-semibold"
-      style={{ background: `hsl(${hue} 22% 30%)`, color: `hsl(${hue} 70% 88%)` }}>
-      {icon ?? <span style={{ fontSize: size * 0.42 }} className="leading-none">{(name || "H").replace(/^@/, "")[0].toUpperCase()}</span>}
+      style={{ background: `hsl(${safeHue} 22% 30%)`, color: `hsl(${safeHue} 70% 88%)` }}>
+      {icon ?? <span style={{ fontSize: size * 0.42 }} className="leading-none">{monogram}</span>}
     </div>
   );
   return (
     <div className={`shrink-0 ${className}`} style={{ width: size, height: size }}>
-      {ring ? <div className="w-full h-full rounded-full p-[2px] bg-primary"><div className="w-full h-full rounded-full bg-bg p-[2px]">{inner}</div></div> : inner}
+      {ring ? <div className="w-full h-full rounded-full p-[2px]" style={{ background: "linear-gradient(135deg, var(--p-accent), color-mix(in srgb, var(--p-accent) 36%, var(--ios-edge)))" }}><div className="w-full h-full rounded-full bg-bg p-[2px]">{inner}</div></div> : inner}
     </div>
   );
 }

@@ -9,7 +9,47 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+use std::future::Future;
+
+/// Run one in-progress request per key. Every waiter clones the same result,
+/// including an error. Failed cells are removed immediately so a later request
+/// can retry instead of inheriting a short-lived failed flight.
+pub(crate) async fn coalesce<T, F, Fut>(
+    registry: &Mutex<HashMap<String, Weak<tokio::sync::OnceCell<Result<T, String>>>>>,
+    key: String,
+    fetch: F,
+) -> Result<T, String>
+where
+    T: Clone,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let load = {
+        let mut requests = registry.lock().unwrap();
+        requests.retain(|_, request| request.strong_count() > 0);
+        if let Some(load) = requests.get(&key).and_then(Weak::upgrade) {
+            load
+        } else {
+            let load = Arc::new(tokio::sync::OnceCell::new());
+            requests.insert(key.clone(), Arc::downgrade(&load));
+            load
+        }
+    };
+    let result = load.get_or_init(fetch).await.clone();
+    if result.is_err() {
+        if let Ok(mut requests) = registry.lock() {
+            if requests
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .is_some_and(|request| Arc::ptr_eq(&request, &load))
+            {
+                requests.remove(&key);
+            }
+        }
+    }
+    result
+}
 
 pub const DEFAULT_LIMIT_MB: u64 = 128;
 const MIN_FINITE_LIMIT_MB: u64 = 32;
@@ -369,7 +409,7 @@ pub async fn clear_all(webview: &tauri::Webview) -> Result<CacheClearReport, Str
         crate::updater::cleanup_tv_updates(&cache_dir);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     let web_cache = {
         linux::clear(webview).await?;
         if let Ok(cache_dir) = app.path().app_cache_dir() {
@@ -412,7 +452,7 @@ pub async fn clear_all(webview: &tauri::Webview) -> Result<CacheClearReport, Str
     };
 
     #[cfg(not(any(
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         target_os = "ios",
         target_os = "windows",
@@ -445,7 +485,7 @@ mod apple {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux {
     use std::time::Duration;
     use webkit2gtk::{WebViewExt, WebsiteDataManagerExtManual, WebsiteDataTypes};

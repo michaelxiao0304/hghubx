@@ -106,7 +106,9 @@ async fn download_image(url: &str, cache_key: &str, req_scope: crate::net::Reque
     }
     let webp = if prefer_webp { crate::cover_cdn::candidate(url, req_scope).await } else { None };
     let (kind, arc) = crate::cover_cdn::load_with_fallback(url, webp, |source| async move {
-        decode_cover(fetch_bytes(&source).await?.1)
+        let bytes = fetch_bytes(&source).await?.1;
+        if image_kind(&bytes).is_some() { return decode_cover(bytes); }
+        tokio::task::spawn_blocking(move || decode_cover(bytes)).await.map_err(|_| "封面解密失败".to_string())?
     }).await?;
     let mut cache = IMG_CACHE.lock().unwrap();
     // 清缓存或切换配置代次后，旧下载可完成当前显示，但不再把结果写回新一代缓存。
@@ -129,10 +131,7 @@ pub(crate) fn decode_cover(bytes: Vec<u8>) -> ImageResult {
 }
 
 pub(super) fn clear_cache() {
-    if let Ok(mut g) = IMG_CACHE.lock() {
-        IMG_GENERATION.fetch_add(1, Ordering::AcqRel);
-        g.clear();
-    }
+    if let Ok(mut g) = IMG_CACHE.lock() { IMG_GENERATION.fetch_add(1, Ordering::AcqRel); g.clear(); }
 }
 
 pub(super) fn stats() -> (usize, usize, usize) {

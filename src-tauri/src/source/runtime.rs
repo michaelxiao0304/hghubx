@@ -504,7 +504,9 @@ const HOST_SHIM_JS: &str = r#"
   function unwrap(jsonStr) {
     const res = JSON.parse(jsonStr);
     if (res && res.__hostError) {
-      throw new Error(String(res.__hostError));
+      const err = new Error(String(res.__hostError));
+      err.__isHostError = true;
+      throw err;
     }
     return res;
   }
@@ -579,8 +581,19 @@ pub async fn invoke_source_with_ctx(
         let ctx = Context::full(&rt).map_err(|e| format!("初始化 QuickJS 上下文失败：{e}"))?;
         let mut allowed_origins = pkg.manifest.network.origins.clone();
         allowed_origins.extend(pkg.manifest.network.publish_origins.clone());
-        allowed_origins.extend(crate::lines::trusted_mirrors_snapshot());
+        allowed_origins.extend(crate::lines::trusted_mirrors_snapshot(&pkg));
         let active_line = base_override.unwrap_or_else(crate::net::base);
+        let credentials = auth_token.is_some() || matches!(method_owned.as_str(), "login" | "register");
+        if credentials && (active_line.is_empty() || active_line != crate::net::base()
+            || store.active_package().as_ref() != Some(&pkg)) {
+            return Err("账号或线路已变化，请重试".into());
+        }
+        if credentials && crate::network_policy::strict_security()
+            && !pkg.manifest.network.origins.contains(&active_line)
+            && !crate::lines::trusted_mirrors_snapshot(&pkg).contains(&active_line)
+            && !crate::net::is_custom_line() {
+            return Err("当前线路仅供游客浏览，请先验证镜像或切换可信线路".into());
+        }
         if pkg.manifest.capabilities.lines && !active_line.is_empty() {
             if !allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(&active_line)) {
                 allowed_origins.push(active_line.clone());
@@ -592,6 +605,8 @@ pub async fn invoke_source_with_ctx(
                 .is_some_and(|u| origin_allowed(&u, &allowed_origins))
         {
             active_line
+        } else if credentials {
+            return Err("账号或线路已变化，请重试".into());
         } else {
             pkg.manifest
                 .network
@@ -777,7 +792,13 @@ pub async fn invoke_source_with_ctx(
                     if (/^HTTP \d{3}\b/.test(trimmed)) {
                       return JSON.stringify({ __httpError: trimmed });
                     }
-                    throw err;
+                    if (err && typeof err === "object" && err.__isHostError) {
+                      return JSON.stringify({ __hostError: trimmed });
+                    }
+                    const name = err && typeof err === "object" && "name" in err && err.name && err.name !== "Error"
+                      ? String(err.name) + ": "
+                      : "";
+                    return JSON.stringify({ __sourceError: (name + trimmed).trim() || "未知脚本异常" });
                   }
                 })()
             "#;
@@ -790,7 +811,8 @@ pub async fn invoke_source_with_ctx(
                     if msg.contains("interrupted") {
                         "视频源脚本执行超时，已强制中止".to_string()
                     } else {
-                        format!("视频源执行失败：{msg}")
+                        let first_line = msg.lines().next().unwrap_or(&msg).trim();
+                        format!("视频源执行失败：{first_line}")
                     }
                 })?;
 
@@ -801,6 +823,12 @@ pub async fn invoke_source_with_ctx(
             }
             if let Some(http_err) = parsed.get("__httpError").and_then(Value::as_str) {
                 return Err(http_err.to_string());
+            }
+            if let Some(host_err) = parsed.get("__hostError").and_then(Value::as_str) {
+                return Err(host_err.to_string());
+            }
+            if let Some(source_err) = parsed.get("__sourceError").and_then(Value::as_str) {
+                return Err(format!("视频源执行失败：{source_err}"));
             }
             if parsed.get("__unsupported").and_then(Value::as_bool) == Some(true) {
                 return Err(format!(

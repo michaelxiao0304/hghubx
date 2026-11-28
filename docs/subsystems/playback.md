@@ -35,7 +35,9 @@
   [`mediaTransport.ts`](../../src/features/playback/mediaTransport.ts)、
   [`mediaErrors.ts`](../../src/features/playback/mediaErrors.ts)、
   [`AmbientGlow.tsx`](../../src/features/playback/AmbientGlow.tsx)、
-  [`balanceVolume.ts`](../../src/features/playback/balanceVolume.ts)。
+  [`balanceVolume.ts`](../../src/features/playback/balanceVolume.ts)、
+  [`nextEpisodePreheat.ts`](../../src/features/playback/nextEpisodePreheat.ts)、
+  [`useNextEpisodePrefetch.ts`](../../src/features/feed/useNextEpisodePrefetch.ts)。
 - 后端传输：[`src-tauri/src/ios_media_http.rs`](../../src-tauri/src/ios_media_http.rs)、
   [`src-tauri/src/linux_http.rs`](../../src-tauri/src/linux_http.rs)、
   [`src-tauri/src/media/mod.rs`](../../src-tauri/src/media/mod.rs)、
@@ -45,8 +47,8 @@
 
 ## 主运行时路径
 
-1. Feed 通过 `api.play(id, ep)` 取得 `streams.main`、旧字段 `video_url`，或仅存在 HEVC 时的
-   `streams.hevc`/`video_url_hevc` 回退；`preferHevc` 且存在 `streams.hevc` 时优先 HEVC。播放器拿到的是上游 m3u8，
+1. Feed 与 TV `PlayerPage`（[`src/tv/PlayerPage.tsx`](../../src/tv/PlayerPage.tsx)）通过 `api.play(id, ep)` 取得 `streams.main`、旧字段 `video_url`，或仅存在 HEVC 时的
+   `streams.hevc`/`video_url_hevc` 回退；`preferHevc`（TV 端为 `quality === "hevc"`）且存在 `streams.hevc` 时优先 HEVC，当 HEVC 播放报错且存在不同的 `streams.main` 时自动回退到默认线路并将偏好持久化为非 HEVC，避免不支持 HEVC 解码的设备卡在报错页（#286）。播放器拿到的是上游 m3u8，
    通过 `playbackSource` 转成 `${LOCAL}/hls?u=...`；已经是 `/hls`、`/seg` 的本地地址
    不会被重复包裹。
 2. `VideoSurface` 在 `Hls.isSupported()` 且不是直通 `/seg` 时创建 hls.js；
@@ -56,13 +58,15 @@
 3. hls.js 使用 `autoStartLoad: false`，在 `MANIFEST_PARSED` 后按
    `startPosition`/`resume` 调 `startLoad`。`FRAG_BUFFERED` 清空 HLS 恢复计数，实际 `playing` 清空错误；
    `ERROR` 只把 fatal network/media 交给 `createHlsRecovery`。
-4. `usePlaybackActivity` 在页面失活时暂停并 `stopLoad()`（处于画中画 `pictureInPictureElement`
-   时保持播放，退出画中画且页面仍失活时再暂停），在重新激活时按 `wanted` 与 `startPosition`
-   恢复；`play()` 的 Promise 返回后会再次检查页面是否仍激活。被页面栈覆盖的底层播放页（经
+4. `usePlaybackActivity` 在页面失活或应用切至后台（`document.hidden`）时同步暂停并 `stopLoad()`
+   （处于画中画 `pictureInPictureElement` 时保持播放，退出画中画且页面仍失活/后台时再暂停），
+   并驱动 `hlsRecovery.activityChanged()` 取消后台重试计时；后台挂起不读取已被系统原生暂停的
+   `v.paused` 覆盖 `wanted`，在重新激活或回到前台时按 `wanted` 与 `startPosition` 恢复（保留用户
+   显式暂停意图）；`play()` 的 Promise 返回后会再次检查页面是否仍激活且处于前台。被页面栈覆盖的底层播放页（经
    [`src/shared/model/pageVisibility.ts`](../../src/shared/model/pageVisibility.ts) 的 `PageCoveredContext` 感知，
    且未处于画中画时），`VideoSurface` 通过 `useProxyPlaybackRecovery.stash()` 暂存当前进度、倍速与播放/暂停意图后
    销毁 `hls.js` 并清空 `<video>` 源以释放硬件解码器，返回顶层时按暂存状态自动续播或保持暂停；非活跃态同时卸载
-   `AmbientGlow` 与移动端 `blur-3xl` 氛围模糊层（微光开启或 Android 端不再渲染被遮盖的 `blur-3xl`）。在 Android WebView（`.plat-android`）上，播放页覆盖控件关闭压在硬件 `<video>` 上的 `backdrop-filter` 改用半透明深色底，未缩放时不套 `translate3d`，仅活跃 `<section>` 渲染 `FeedItemChrome` 且仅缩放态挂载还原胶囊，`AmbientGlow` 改用 `8×5` 画布按 250ms 采样并依靠 GPU 双线性放大替代全屏 `filter: blur(44px)`，避免 Skia/Viz 合成瓦片闪烁与错层（#240）。
+   `AmbientGlow` 与移动端 `blur-3xl` 氛围模糊层（微光开启或 Android 端不再渲染被遮盖的 `blur-3xl`）。在 Linux 桌面 WebKitGTK 宿主（`isLinuxWebKit`，即 `isLinux && !/Chrome|Chromium|Edg\//i.test(ua)`）上，`isAmbientGlowSupported()` 返回 `false`：跳过 `AmbientGlow` 渲染与 2D Canvas `drawImage(video)` 采样、`<video>` 保持 `bg-black` 并在设置页隐藏「微光效果」入口，避免 WebKitGTK + GStreamer（DMABUF / External OES 硬件解码）在首帧纹理回读时卡死渲染进程（#291）。在 Android WebView（`.plat-android`）上，播放页覆盖控件关闭压在硬件 `<video>` 上的 `backdrop-filter` 改用半透明深色底，未缩放时不套 `translate3d`，仅活跃 `<section>` 渲染 `FeedItemChrome` 且仅缩放态挂载还原胶囊，`AmbientGlow` 改用 `8×5` 画布按 250ms 采样并依靠 GPU 双线性放大替代全屏 `filter: blur(44px)`，避免 Skia/Viz 合成瓦片闪烁与错层（#240）。
 5. seek 有两种入口：桌面 `useSeekInput`/`PlayerControls`，移动端
    `useSeekInput`/进度条手势。指针移动只预览，松手提交一次；
    `VideoSurface.seek` 把目标夹到 `duration - 0.15`（避免 iOS 片尾卡死），
@@ -73,6 +77,13 @@
 7. `hg:proxy-changed` 会触发 `useProxyPlaybackRecovery.retry`：保存
    `src/time/playing/rate`，增加 revision，在同一 `video` 元素上重建 HLS/原生媒体连接；
    收到 metadata/data 后恢复位置、倍速与播放意图，期间用户显式暂停则保持暂停。
+8. 片尾预热下一集首片（[`nextEpisodePreheat.ts`](../../src/features/playback/nextEpisodePreheat.ts)）：
+   标准版 `Feed` 与 TV 版 `PlayerPage` 在当前集正常播放且剩余时间进入 `min(18s, duration * 0.5)` 窗口后，
+   取已预取的下一集播放地址并经本地路由 `/hls` 拉取清单（主清单最多跟 1 跳首变体），随后按序拉取首个非 `NONE`
+   `#EXT-X-KEY`、`#EXT-X-MAP` 与首个媒体分片，把字节提前写入 Rust 侧 `PL_CACHE` / `KEY_CACHE` / `SEG_CACHE`
+   （同 key 在途请求由 `segment.rs` 的 `coalesce` 共享，不额外创建第二个 `<video>` 解码器）。
+   仅请求 `${LOCAL}/hls?` 与 `${LOCAL}/seg?` 本地地址，跳过直通 `/seg` 的 MP4；按作用域+代次+URL 去重，
+   切集、失活、切线或改代理时通过 `AbortController` 取消在途预热，预热失败静默吞掉不影响当前播放。
 
 ## 旋转与断点续播
 
@@ -87,10 +98,10 @@
   manifest/metadata → `playing`、`paused` 或 `error`。
 - HLS 故障：fatal network/media → `pending` → 250ms × (attempt+1) 后尝试 →
   成功缓冲回到正常；第 4 次后交给 `onFatal`。非 network/media fatal 立即结束。
-- 页面失活：`active=false` → 暂停 + `stopLoad()`；被标签门/教程覆盖也走同一条
-  active 边界，不启动后台恢复。
-- 页面恢复：只有 `wanted=true` 才恢复；原生控件造成的暂停也要被记住，不能凭
-  “之前自动播放过”强行继续。
+- 页面失活/后台：`active=false` 或 `document.hidden=true`（非画中画）→ 同步暂停 + `stopLoad()`
+  并取消在途 HLS 恢复计时；被标签门/教程覆盖也走同一条 active 边界，不启动后台恢复。
+- 页面恢复：回到活跃且前台时恢复 HLS 加载，且只有 `wanted=true` 才续播；页内失活时原生控件造成的暂停
+  也要被记住，切后台时不因系统原生预暂停覆盖 `wanted`，也不能凭“之前自动播放过”强行打断用户显式暂停。
 - seek：preview → commit → `seeking` → `seeked`/`playing`；拖动取消、
   页面失活或换源不会提交旧目标。移动端画面横拖（`scrub`）与底栏直拖（`barPct`）统一在底部进度条上
   加粗高亮预览并展示「目标时间 / 总时长」胶囊，不在屏幕中央叠加进度条；全屏闲置隐藏期间横拖画面会
@@ -135,6 +146,7 @@
 - 错误提示可收起为“查看播放错误”，提供手动重试；Feed 还可直接进入网络设置。
   收起不清除错误、不重启自动恢复。手动重试走 `useProxyPlaybackRecovery`，
   保留同一媒体元素、秒数、倍速，显式点击重试恢复播放意图；不修改收藏/片库格式。
+- 原生与 HLS 错误同时显示统一媒体代号，HLS 诊断只保留类型、细节代号与 HTTP 状态。
 - 移动端「平衡音量」（`balanceVolume.ts`，`hghubx_app_v1.balanceVolume`，默认 `false`）：仅在支持 MSE + Web Audio 的移动端环境展示入口并启用；首次显式手势解锁 `AudioContext` 后挂接输入侧原始 RMS 分析、扣除 `video.volume` 偏移的慢速 AGC 与峰值限幅器；跨源无 CORS / 原生非 `blob:` 源不挂接 `MediaElementAudioSourceNode`（标记 `unsupported`），页面失活或暂停时停止采样定时器并在无在播元素时挂起 `AudioContext`。
 
 ## 约束与失败行为
@@ -174,3 +186,5 @@ iOS WKWebView、Android WebView、Linux GStreamer 的实机矩阵。`test:ios-na
 `tv` 场景入口是 `scripts/test-tv-remote.mjs`（mock Tauri IPC、真实 TV bootstrap）。视口 resize 后
 必须等焦点提交并断言 `activeElement` 命中目标控件（未命中重试一次），再读焦点派生样式；
 不得在与 resize 同一次 evaluate 里同步断言 `:focus` 样式。
+
+闲置解码器的释放计时只销毁已接入的媒体。iOS 等待本地媒体地址时可保留该请求，如超过闲置时限后才收到元数据，再释放解码器。

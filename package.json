@@ -1,7 +1,7 @@
 {
   "name": "hghubx",
   "private": true,
-  "version": "3.0.0",
+  "version": "3.1.2",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
@@ -20,6 +20,7 @@
     "test:network-settings": "node scripts/test-network-settings.mjs",
     "test:ui-feedback": "node scripts/test-ui-feedback.mjs",
     "test:favorite-status": "node scripts/test-favorite-status-counts.mjs",
+    "test:haptic-tap": "node scripts/test-haptic-tap.mjs",
     "test:home-controls": "node tests/test-home-controls.mjs",
     "test:post-flicker": "node scripts/test-post-flicker.mjs",
     "check:i18n": "node scripts/check-i18n.mjs",
@@ -34,7 +35,9 @@
     "android:dev": "tauri android dev",
     "android:build": "tauri android build",
     "android:tv:init": "node scripts/build-android-tv.mjs --android-init",
-    "android:tv:build": "node scripts/build-android-tv.mjs --android-build"
+    "android:tv:build": "node scripts/build-android-tv.mjs --android-build",
+    "test:posts-tabs": "node scripts/test-posts-tabs.mjs",
+    "test:category-hitbox": "node scripts/test-category-hitbox.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

@@ -7,14 +7,14 @@ use super::hls::rewrite_playlist;
 // Linux can selectively clear WebKit's durable cache, so proxied media must not
 // regrow it without bound. Other platforms lack that safe clearing path here;
 // keep the original WebKit disk-cache fallback for native HLS and seeks.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(super) const PROXIED_MEDIA_CACHE_CONTROL: &str = "no-store";
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
 pub(super) const PROXIED_MEDIA_CACHE_CONTROL: &str = "public, max-age=3600";
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(super) const PROXIED_IMAGE_CACHE_CONTROL: &str = "no-store";
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
 pub(super) const PROXIED_IMAGE_CACHE_CONTROL: &str = "public, max-age=86400";
 
 /* ───────────────────────── 协议响应 ───────────────────────── */
@@ -115,12 +115,10 @@ pub(super) fn segment_response(
 ) -> Response<Vec<u8>> {
     if is_playlist(ctype, &bytes) {
         return match std::str::from_utf8(&bytes) {
-            Ok(text) => respond(
-                200,
-                "application/vnd.apple.mpegurl",
-                rewrite_playlist(target, text, origin, refresh).into_bytes(),
-                if refresh { "no-store" } else { PROXIED_MEDIA_CACHE_CONTROL },
-            ),
+            Ok(text) => {
+                crate::media_prefetch::on_playlist(target, text);
+                respond(200, "application/vnd.apple.mpegurl", rewrite_playlist(target, text, origin, refresh).into_bytes(), if refresh { "no-store" } else { PROXIED_MEDIA_CACHE_CONTROL })
+            }
             Err(_) => respond(
                 502,
                 "text/plain",
@@ -281,12 +279,12 @@ mod tests {
 
     #[test]
     fn platform_cache_policy_matches_selective_clear_support() {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             assert_eq!(PROXIED_MEDIA_CACHE_CONTROL, "no-store");
             assert_eq!(PROXIED_IMAGE_CACHE_CONTROL, "no-store");
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         {
             assert_eq!(PROXIED_MEDIA_CACHE_CONTROL, "public, max-age=3600");
             assert_eq!(PROXIED_IMAGE_CACHE_CONTROL, "public, max-age=86400");

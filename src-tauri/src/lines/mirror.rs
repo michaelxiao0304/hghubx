@@ -1,5 +1,6 @@
 //! Plugin-driven line list and mirror discovery (zero hardcoded site origins).
 
+use crate::source::manifest::SourcePackage;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::RwLock;
@@ -8,12 +9,16 @@ pub(super) const MIRROR_MAX: usize = 20;
 const RECOMMENDED_MAX: usize = 20;
 
 /// Only origins actually returned by the active source's `discoverMirrors` enter this set.
-static TRUSTED_MIRRORS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static TRUSTED_MIRRORS: RwLock<Option<(SourcePackage, Vec<String>)>> = RwLock::new(None);
 
-fn remember_published(items: &[Value]) {
-    let mut known = TRUSTED_MIRRORS
+fn remember_published(pkg: SourcePackage, items: &[Value]) {
+    let mut entry = TRUSTED_MIRRORS
         .write()
         .unwrap_or_else(|error| error.into_inner());
+    if entry.as_ref().is_none_or(|(owner, _)| owner != &pkg) {
+        *entry = Some((pkg, Vec::new()));
+    }
+    let (_, known) = entry.as_mut().unwrap();
     for origin in items
         .iter()
         .filter_map(|item| item.get("url").and_then(Value::as_str))
@@ -28,17 +33,15 @@ fn remember_published(items: &[Value]) {
 }
 
 pub fn is_trusted_mirror(origin: &str) -> bool {
-    TRUSTED_MIRRORS
-        .read()
-        .map(|known| known.iter().any(|value| value == origin))
-        .unwrap_or(false)
+    crate::source::store_arc().active_package().is_some_and(|pkg| {
+        trusted_mirrors_snapshot(&pkg).iter().any(|known| known == origin)
+    })
 }
 
-pub fn trusted_mirrors_snapshot() -> Vec<String> {
-    TRUSTED_MIRRORS
-        .read()
-        .map(|known| known.clone())
-        .unwrap_or_default()
+pub fn trusted_mirrors_snapshot(pkg: &SourcePackage) -> Vec<String> {
+    TRUSTED_MIRRORS.read().ok().and_then(|entry| {
+        entry.as_ref().filter(|(owner, _)| owner == pkg).map(|(_, origins)| origins.clone())
+    }).unwrap_or_default()
 }
 
 pub fn fixed() -> Value {
@@ -58,7 +61,10 @@ pub fn is_fixed(url: &str) -> bool {
 
 /// Ask the active QuickJS source plugin to discover mirrors (if implemented).
 pub async fn mirrors() -> Result<Value, String> {
-    let raw = crate::source::invoke_active("discoverMirrors", json!({}), None, None).await?;
+    let store = crate::source::store_arc();
+    let pkg = store.active_package().ok_or("尚未导入视频源")?;
+    let raw = crate::source::runtime::invoke_source(store.clone(), pkg.clone(), "discoverMirrors", json!({}), None).await?;
+    if store.active_package().as_ref() != Some(&pkg) { return Err("视频源已变化，请重试".into()); }
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     if let Some(arr) = raw.get("items").and_then(Value::as_array) {
@@ -85,7 +91,7 @@ pub async fn mirrors() -> Result<Value, String> {
         }
     }
     if !items.is_empty() {
-        remember_published(&items);
+        remember_published(pkg, &items);
     }
     let mut recommended = Vec::new();
     let mut rec_seen = HashSet::new();

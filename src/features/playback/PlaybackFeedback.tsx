@@ -12,8 +12,8 @@ export function PlaybackFeedback({ error, waiting, status, onRetry, onLogin, onN
 }) {
   const [collapsed, setCollapsed] = useState(false);
   useEffect(() => { setCollapsed(false); }, [error]);
-  if (error) return <div className={`absolute z-30 flex justify-center pointer-events-none ${collapsed ? "inset-x-2 top-2" : "inset-0 items-center p-3"}`}>
-    <div className="relative max-w-sm rounded-xl bg-black/85 p-4 text-white text-center pointer-events-auto">
+  if (error) return <div className={`absolute z-30 flex justify-center pointer-events-none ${collapsed ? "inset-x-2 top-2" : "inset-0 items-center px-3 pb-[18%]"}`}>
+    <div className="relative max-w-sm rounded-[22px] border border-white/15 bg-[rgba(24,24,28,.82)] px-6 py-5 text-white text-center shadow-2xl backdrop-blur-md pointer-events-auto">
       {collapsed ? <Button className="min-h-11 px-3" onClick={() => setCollapsed(false)}>{tr("查看播放错误")}</Button> : <>
         <Button className="absolute right-0 top-0 min-h-11 min-w-11" aria-label={tr("关闭播放错误提示")} onClick={() => setCollapsed(true)}><IClose size={18} /></Button>
         <h2 className="px-8 text-[15px] font-bold">{tr("视频暂时无法加载")}</h2>

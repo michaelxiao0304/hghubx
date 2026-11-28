@@ -9,15 +9,16 @@ mod ios_layout;
 #[cfg(any(target_os = "ios", test))]
 mod ios_media_http;
 mod lines;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux_http;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux_webview;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
 mod media;
 mod media_dns;
+mod media_prefetch;
 mod net;
 mod net_diag;
 mod network_policy;
@@ -76,9 +77,54 @@ fn allowed_frontend_origin(origin: &str) -> bool {
         })
 }
 
+#[cfg(all(desktop, not(target_env = "ohos")))]
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(all(desktop, not(target_env = "ohos")))]
+fn deliver_desktop_deep_link(app: &tauri::AppHandle, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("hghubx://") {
+        return;
+    }
+    source::commands::set_pending_deep_link(trimmed.to_string());
+    focus_main_window(app);
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(quoted) = serde_json::to_string(trimmed) {
+            let script = format!(
+                "(function(){{if(window.__HG_DEEP_LINK_HANDLED__==={q})return;window.__HG_DEEP_LINK__={q};window.dispatchEvent(new CustomEvent('hg:deep-link',{{detail:{q}}}));}})();",
+                q = quoted
+            );
+            let _ = win.eval(&script);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg_attr(target_env = "ohos", tauri::ohos::entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    #[cfg(all(desktop, not(target_env = "ohos")))]
+    {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+                focus_main_window(app);
+                if let Some(link) = argv
+                    .iter()
+                    .skip(1)
+                    .find(|a| a.trim().to_ascii_lowercase().starts_with("hghubx://"))
+                {
+                    deliver_desktop_deep_link(app, link);
+                }
+            }))
+            .plugin(tauri_plugin_deep_link::init());
+    }
+    builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
             tauri_plugin_opener::Builder::new()
@@ -108,9 +154,38 @@ pub fn run() {
             let _ = (webview, payload);
         })
         .setup(|app| {
-            #[cfg(desktop)]
-            if let Some(link) = std::env::args().skip(1).find(|a| a.starts_with("hghubx://")) {
-                source::commands::set_pending_deep_link(link);
+            #[cfg(all(desktop, not(target_env = "ohos")))]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+
+                if let Some(link) = std::env::args()
+                    .skip(1)
+                    .find(|a| a.trim().to_ascii_lowercase().starts_with("hghubx://"))
+                {
+                    source::commands::set_pending_deep_link(link.trim().to_string());
+                } else if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    if let Some(url) = urls
+                        .into_iter()
+                        .find(|u| u.scheme().eq_ignore_ascii_case("hghubx"))
+                    {
+                        source::commands::set_pending_deep_link(url.to_string());
+                    }
+                }
+
+                #[cfg(any(target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
+                {
+                    let _ = app.deep_link().register_all();
+                }
+
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        if url.scheme().eq_ignore_ascii_case("hghubx") {
+                            deliver_desktop_deep_link(&handle, url.as_str());
+                            break;
+                        }
+                    }
+                });
             }
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&dir);
@@ -130,7 +205,7 @@ pub fn run() {
             }
             // Linux 的 <video> 由 GStreamer 播放，它只认常规 HTTP scheme；
             // 这里起一个 loopback 代理，前端与 m3u8 改写都指向它（见 linux_http.rs）
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             linux_http::start();
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
@@ -140,9 +215,9 @@ pub fn run() {
         .plugin(
             tauri::plugin::Builder::<_, ()>::new("navigation-guard")
                 .on_webview_ready(|webview| {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                     linux_webview::configure(&webview);
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
                     let _ = webview;
                 })
                 .on_navigation(|_webview, url| {

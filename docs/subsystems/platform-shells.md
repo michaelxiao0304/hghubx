@@ -96,6 +96,11 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
 3. 系统代理判断读 `HKCU\...\Internet Settings` 的 `ProxyEnable`/`ProxyServer`；真正的代理
    读取交给 reqwest 的 `system-proxy`。`system_proxy_fingerprint()` 把注册表值纳入媒体配置代次，
    代理软件开关后不会复用旧客户端。PAC 不支持。
+4. 桌面端（Windows / macOS / Linux）通过 `tauri.conf.json` 的 `plugins.deep-link.desktop.schemes`
+   声明 `hghubx` 协议，并在 [`src-tauri/src/lib.rs`](../../src-tauri/src/lib.rs) 仅对桌面目标接入
+   `tauri-plugin-single-instance`（`features = ["deep-link"]`）与 `tauri-plugin-deep-link`：
+   Windows 与 Linux 启动时调用 `register_all()` 自动注册协议（兼容便携包与解压版），已运行实例
+   收到二次启动或 macOS `OpenURL` 时聚焦主窗口并经 `hg:deep-link` / `source_take_deep_link` 弹出导入确认框。
 
 ### Android
 
@@ -113,8 +118,17 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
    已同意协议的老用户在动画期间就挂载 App（冷启动优化），此时返回只归动画（跳过动画）：
    `StartupGate` 在覆盖层分支持有 `holdBackForStartup()`，`runBack()` 见门直接消费不导航，
    覆盖层卸载时释放（引用计数 + 幂等释放，StrictMode 安全）。动画结束后只剩 App 监听，
-   顺序恢复为 面板/弹层 → 全屏 → 登录框 → 页面栈 → 回首页 → 退出。未同意首启不持门。
+   顺序恢复为 面板/弹层 → 全屏 → 登录框 → 页面栈 → 回首页 → 退至后台。未同意首启不持门。
    TV 版走 `registerBack`（remote.ts 的 scope 分发），不经 `runBack()`，门对 TV 无影响。
+   Android 端的根页返回、协议页退出及 TV 端 PIN/首页退出统一经
+   [`src/shared/lib/appLifecycle.ts`](../../src/shared/lib/appLifecycle.ts) 的 `exitApp()` 调用原生
+   WebView 桥接 `window.__HG_ANDROID__.moveToBackground()`（标准版由
+   [`scripts/patch-android-splash.mjs`](../../scripts/patch-android-splash.mjs) 写入 `AppBridge`，
+   TV 版由 [`src-tauri/tv/android/MainActivity.kt`](../../src-tauri/tv/android/MainActivity.kt) 提供
+   `TvAppBridge`，在 UI 线程执行 `moveTaskToBack(true)`），仅在非 Android 或无桥接时回退
+   `plugin:app|exit`；由此避免 Tauri `AppPlugin.exit` 调 `activity.finishAffinity()` 后，旧
+   `MainActivity` 延迟 `onDestroy()` 结束 `tao` 事件循环并触发 `std::process::exit(0)`，把用户紧接着
+   重新点开的新前台 `MainActivity` 一并杀掉。
 6. 老 WebView（Chromium 66 车机/电视、旧 iOS WKWebView）启动支持分三层：
    `index.html` 内嵌 ES5 启动看门狗（模块图之外的 error/unhandledrejection 监听 +
    15s 超时，失败渲染可复制诊断的 `#hg-startup-error` 面板）；`src/legacyRuntime.ts`
@@ -150,6 +164,12 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
    并在 `onResume` 返回后自动调起系统安装器。前端状态与交互见 [`src/tv/updater.ts`](../../src/tv/updater.ts)、
    [`src/tv/TvApp.tsx`](../../src/tv/TvApp.tsx) 与 [`src/tv/SettingsPage.tsx`](../../src/tv/SettingsPage.tsx)「关于」分组。
 
+### HarmonyOS（自签版）
+
+1. Rust 侧通过 `#[cfg(all(target_os = "linux", not(target_env = "ohos")))]` 排除桌面 WebKitGTK、GStreamer loopback、GNOME `gsettings` 代理与桌面深链/单实例依赖，通过 `#[cfg_attr(target_env = "ohos", tauri::ohos::entry_point)]` 注册入口并在 `api/update.rs` 的 `open_url` 中 `await` 异步 opener；媒体 `LOCAL_ORIGIN` 与前端 `LOCAL` 对齐为 `hg://localhost`，更新检查 `asset_rank` 匹配 `.hap`。
+2. 前端 `src/shared/api/api.ts` 按 `OpenHarmony|HarmonyOS|ArkWeb` 识别 `isHarmony` / `platform = "harmony"`，手持设备共用移动端触屏界面，且首启协议页隐藏退出按钮（与 iOS 一致）。
+3. 主线 `src-tauri/Cargo.toml` 与 `Cargo.lock` 保持官方 crates.io Tauri 2 稳定依赖；仅在 [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 的 `harmonyos` job 中由 [`scripts/patch-ohos-cargo.mjs`](../../scripts/patch-ohos-cargo.mjs) 临时切换 OpenHarmony Tauri 分支与锁定 `ohos-*` 绑定 crate，构建未签名 `HGhubX_<ver>_ohos_arm64_unsigned.hap` 随标准版 Release 一并发布（由用户自签侧载安装）。
+
 ### 共享页面壳几何
 
 `src/styles/ios.css` 的 `.ios-page` 标题栏内容与滚动体共用一条宽度规则：窄屏全宽，
@@ -157,7 +177,8 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
 子页的 `.ios-subpage-header` 外层底色与分隔线铺满页面面板。导航、榜单切换、分类筛选及页内搜索框
 仍与正文列对齐；普通标题和滚动体维持原来的限宽与安全区内边距。
 移动壳合并 Android 原生 inset 与 iOS WebView 的 CSS 安全区；标题、内容和浮动底栏按左、右
-分别留出内边距，底栏在原生手势区之上，同级滚动页继续留出最后一项的可见距离。
+分别留出内边距，底栏在原生手势区之上，同级滚动页继续留出最后一项的可见距离。移动端底栏
+（`TabBar`）横向拖动或轻弹时，通过直写 `MainTabs` 可见页签容器的 `translate3d` 与底栏胶囊同步跟手滑动（两端带轻微橡皮筋阻尼，预览页签保持 `active={false}` 与 `inert` 不抢跑加载或播放），松手后以 280ms 缓动落位并清零 `transform`、恢复非活跃页 `hidden`，静止态不常驻合成层。
 挂到移动壳外的模态框与半屏面板直接读取同一套原生变量和 `env()`，低高度横屏缩小外边距，
 内容过长时在安全区内滚动。老 WebView 用原生变量回退，无需新增布局依赖。
 `App.tsx` 的 `LayerBox` 对被压栈覆盖的 `MainTabs` 与非顶层栈页统一从合成器隐藏（常规用 `hidden pointer-events-none`，

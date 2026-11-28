@@ -3,7 +3,7 @@
 use crate::net::fetch_bytes;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::future::Future;
+use crate::cache::coalesce;
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Weak};
 
 /// AES Key / 分片：拖进度条时同一 key、同一片会被反复拉，缓存住省一次往返。
@@ -105,47 +105,15 @@ where
     true
 }
 
-/// Run one in-progress request per key. Every waiter clones the same result,
-/// including an error. Failed cells are removed immediately so a later request
-/// can retry instead of inheriting a short-lived failed flight.
-async fn coalesce<T, F, Fut>(
-    registry: &Mutex<HashMap<String, Weak<tokio::sync::OnceCell<Result<T, String>>>>>,
-    key: String,
-    fetch: F,
-) -> Result<T, String>
-where
-    T: Clone,
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T, String>>,
-{
-    let load = {
-        let mut requests = registry.lock().unwrap();
-        requests.retain(|_, request| request.strong_count() > 0);
-        if let Some(load) = requests.get(&key).and_then(Weak::upgrade) {
-            load
-        } else {
-            let load = Arc::new(tokio::sync::OnceCell::new());
-            requests.insert(key.clone(), Arc::downgrade(&load));
-            load
-        }
-    };
-    let result = load.get_or_init(fetch).await.clone();
-    if result.is_err() {
-        if let Ok(mut requests) = registry.lock() {
-            if requests
-                .get(&key)
-                .and_then(Weak::upgrade)
-                .is_some_and(|request| Arc::ptr_eq(&request, &load))
-            {
-                requests.remove(&key);
-            }
-        }
-    }
-    result
+pub(crate) fn is_cached_segment(url: &str) -> bool { cached_segment(segment_scope(), url, false).is_some() }
+
+/// 分片 / AES Key 带内存缓存：拖动进度条时避免重复拉取同一片造成卡顿；同时触发滑窗并发预读。
+pub async fn load_segment(url: &str, refresh: bool) -> SegmentResult {
+    crate::media_prefetch::on_segment_access(url);
+    load_segment_raw(url, refresh).await
 }
 
-/// 分片 / AES Key 带内存缓存：拖动进度条时避免重复拉取同一片造成卡顿。
-pub async fn load_segment(url: &str, refresh: bool) -> SegmentResult {
+pub(crate) async fn load_segment_raw(url: &str, refresh: bool) -> SegmentResult {
     let scope = segment_scope();
     if let Some((ctype, hit)) = cached_segment(scope, url, refresh) {
         return Ok((Some(ctype), hit));
@@ -186,15 +154,9 @@ async fn download_segment(url: &str, scope: SegmentScope) -> SegmentResult {
 
 pub(super) fn clear_cache() {
     SEG_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut g) = KEY_CACHE.lock() {
-        g.clear();
-    }
-    if let Ok(mut g) = SEG_CACHE.lock() {
-        g.clear();
-    }
-    if let Ok(mut g) = SEG_LOADING.lock() {
-        g.clear();
-    }
+    if let Ok(mut g) = KEY_CACHE.lock() { g.clear(); }
+    if let Ok(mut g) = SEG_CACHE.lock() { g.clear(); }
+    if let Ok(mut g) = SEG_LOADING.lock() { g.clear(); }
 }
 
 pub(super) fn stats() -> (usize, usize, usize) {

@@ -47,18 +47,12 @@ impl Api {
         Ok(())
     }
 
-    pub(crate) fn optional_token(&self) -> Option<String> {
-        let origin = base();
-        if origin.is_empty() {
-            return None;
-        }
-        self.session.token(&origin).filter(|_| {
-            !crate::network_policy::strict_security() || crate::net::trusted_auth_origin(&origin)
-        })
-    }
-
     pub(crate) async fn source_call(&self, method: &str, input: Value) -> Result<Value, String> {
-        crate::source::invoke_active(method, input, self.optional_token(), None).await
+        let origin = base();
+        let token = self.session.token(&origin).filter(|_| {
+            !origin.is_empty() && (!crate::network_policy::strict_security() || crate::net::trusted_auth_origin(&origin))
+        });
+        crate::source::invoke_active(method, input, token, Some(origin)).await
     }
 
     pub(crate) fn account_session(
