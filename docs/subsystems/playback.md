@@ -21,7 +21,7 @@
 - Feed 播放内核：[`src/features/playback/VideoSurface.tsx`](../../src/features/playback/VideoSurface.tsx)
   的 `VideoSurface`、`VideoHandle.seek`、`reportSize`、`handleVideoError`。
 - 内嵌播放器：[`src/features/playback/Player.tsx`](../../src/features/playback/Player.tsx)
-  的 `Player`，以及 `PlayerControls.tsx`、`PlaybackLock.tsx`、`PlaybackProgress.tsx`。
+  的 `Player`，以及 `PlayerControls.tsx`、`PlaybackLock.tsx`、`PlaybackProgress.tsx`、`BufferingIndicator.tsx`（仅在缓冲态按 500ms 采样 `media_rx_bytes` 展示实时网速，持续 0 速 2.5s 后置琥珀色提示停滞，TV 端 [`src/tv/PlayerPage.tsx`](../../src/tv/PlayerPage.tsx) 复用 `useMediaSpeed`/`formatNetSpeed`）。
 - 恢复与时钟：[`hlsRecovery.ts`](../../src/features/playback/hlsRecovery.ts) 的
   `createHlsRecovery`；[`playbackClock.ts`](../../src/features/playback/playbackClock.ts)
   的 `createPlaybackClock`；[`usePlaybackActivity.ts`](../../src/features/playback/usePlaybackActivity.ts)、
@@ -57,7 +57,7 @@
    `http://127.0.0.1:17650`，由 GStreamer 直接取 HLS。
 3. hls.js 使用 `autoStartLoad: false`，在 `MANIFEST_PARSED` 后按
    `startPosition`/`resume` 调 `startLoad`。`FRAG_BUFFERED` 清空 HLS 恢复计数，实际 `playing` 清空错误；
-   `ERROR` 只把 fatal network/media 交给 `createHlsRecovery`。
+   `ERROR` 只把 fatal network/media 交给 `createHlsRecovery`；后端媒体下载受 22 秒总墙钟上限约束（严格低于 Android wry 30 秒自定义协议通道超时），上游返回终止型 `403`/`404`/`410`/`451` 或超时（映射为 `504`）时，本地代理（`media/mod.rs`）原样透传状态码；其中 `403`/`451` 与清单 `504` 超时由 `createHlsRecovery` 立即快速失败并通过 `hlsErrorMessage` 给出地区/网络限制提示，`404`/`410` 仍按有上限 4 次恢复并在最终失败后提示资源失效。
 4. `usePlaybackActivity` 在页面失活或应用切至后台（`document.hidden`）时同步暂停并 `stopLoad()`
    （处于画中画 `pictureInPictureElement` 时保持播放，退出画中画且页面仍失活/后台时再暂停），
    并驱动 `hlsRecovery.activityChanged()` 取消后台重试计时；后台挂起不读取已被系统原生暂停的
@@ -125,21 +125,20 @@
   落到空白首屏或切到别的剧（#180、#270）。移动端 Feed 底部信息容器保持 `pointer-events: none`
   （仅对详情按钮与进度条显式开启命中），避免跨宽布局盒遮挡右侧操作栏（如「全屏」）与画面手势。CSS 旋转舞台（`.fs-landscape`）上
   的分区判定/横拖定位/上下划切集/长按换挡都先经 `getHoldPoint` 把屏幕坐标换算回
-  播放器坐标（rotate(90deg)：播放器 x=屏幕 dy、y=屏幕 -dx）。长按触发延迟 260ms，按播放器坐标
-  左右半屏切分：左半屏起手 0.5× 减速、右半屏（`x >= w * 0.5`）起手 2× 加速，两者共享同一条
-  连续加减速滑轨（`HOLD_SPEED_STEPS = [0.5, 0.75, 1.5, 2, 3, 4, 6]`，去掉中间 `1×` 停顿档，每 52px 换一档）；
-  从加速区一直向左拖跨过屏幕中线（`w * 0.5 - 12px` 迟滞带）即刻无感切入减速区（`0.75×`→`0.5×`），
-  反向从减速区一直向右拖跨过中线（`w * 0.5 + 12px`）即刻无感切入加速区（`1.5×`→`2×`→`3×`→`4×`→`6×`），
-  全程无需松手或停顿。长按期间顶部显示无 `backdrop-filter` 的只读倍速胶囊指示当前倍速与 7 档轨道
-  （慢放/加速两态平滑过渡色标与箭头方向）。长按加速/减速只临时改变倍速，松手恢复原速度；不提供拖动到顶部胶囊
+  播放器坐标（rotate(90deg)：播放器 x=屏幕 dy、y=屏幕 -dx）。长按触发延迟 260ms，默认（`holdSlowEnabled=false`）
+  全屏任意位置长按均起手 `2×` 加速并沿 `HOLD_FAST_STEPS = [1.5, 2, 3, 4, 6]`（每 52px 换一档）左右滑调速；
+  移动端「设置 → 播放 → 长按左半屏减速」（`holdSlowEnabled`，默认关闭）开启后恢复左右半屏切分：左半屏起手 `0.5×` 减速、
+  右半屏（`x >= w * 0.5`）起手 `2×` 加速，共享连续滑轨 `HOLD_SPEED_STEPS = [0.5, 0.75, 1.5, 2, 3, 4, 6]`
+  （去掉 `1×` 停顿档，跨中线 `±12px` 迟滞带无感切区）。长按期间顶部显示无 `backdrop-filter` 的只读倍速胶囊指示当前倍速与当前档位轨道
+  （开启减速时慢放/加速两态平滑过渡色标与箭头方向）。长按调速只临时改变倍速，松手恢复原速度；不提供拖动到顶部胶囊
   的持久锁定，持久倍速统一通过全屏倍速按钮或「更多」里的倍速选项设置。全屏 overlay 的 touch-action
-  固定为 none，避免原生 pan-y 把视觉横滑取消掉。
+  固定为 none，避免原生 pan-y 把视觉横滑取消掉。移动端/平板横屏全屏仅在播放页活跃期间由竖屏真实旋转至横屏时自动触发（横屏旋回竖屏自动退出；过滤输入法导致的纯高度收缩）；横屏冷启动、从其他页面切回首页或点开视频时仅同步视口方向基线而不默认进全屏，退出全屏时也仅在进入时曾主动旋转竖屏的情况下才恢复竖屏方向（`useFeedViewport.ts` / `useFsOrientation.ts`）。`useFeedViewport` 在横竖屏旋转、进出全屏与 `ResizeObserver` 监听到容器高度变化时，通过同步 `fsRef`、滚动抑制窗口与按 `idxRef.current * clientHeight`（全屏为 `0`）立即重锚 `scrollTop`，绝不在旋转回调中用 `scrollTop / clientHeight` 反算 `index`，防止非首条视频自动或手动切横屏时跳到其他视频（#337）。首次播放的长按倍速引导层（`MobileHoldGuide`）通过 `max-width: none` 全幅铺满宽屏/平板视口，仅在高度 `<= 520px` 时启用紧凑横排底部布局。
 - 媒体错误：HLS fatal 按 HTTP 状态与网络/解码类型显示固定中文提示，不展示原始响应、
   reason 或带签名的 URL。片源 401/403 表示媒体访问被拒绝，不直接判定账号失效；
   只有业务接口返回标准登录失效信息时，Feed 提示提供“重新登录”。
-- 持续加载：前台有播放意图且时钟没有前进时，8 秒提示加载较慢，20 秒重建同一视频连接；
+- 持续加载：前台有播放意图且时钟没有前进时，8 秒提示加载较慢，原生播放等待 20 秒、HLS 等待 26 秒后重建同一视频连接，让媒体代理先返回具体错误；
   最多重建 2 次，仍未前进则停止加载并显示可关闭的错误提示。原生网络错误（code 2）
-  使用同一重试预算，不必等待 20 秒；解码/不支持格式立即提示。实际播放时间前进才重置预算，
+  使用同一重试预算，不必等到对应的超时上限；解码/不支持格式立即提示。实际播放时间前进才重置预算，
   metadata/playing 事件本身不能刷新预算。暂停、失活、切后台和片尾不消耗超时等待时间。
 - 超时、手动重试或代理变更触发的连接重建会重新获取清单，以便使用上游更新的分片地址。
   加密流的密钥跟随分片由 HLS 控制器调度重试，退出播放器即停止发起后续重试。
@@ -148,6 +147,8 @@
   保留同一媒体元素、秒数、倍速，显式点击重试恢复播放意图；不修改收藏/片库格式。
 - 原生与 HLS 错误同时显示统一媒体代号，HLS 诊断只保留类型、细节代号与 HTTP 状态。
 - 移动端「平衡音量」（`balanceVolume.ts`，`hghubx_app_v1.balanceVolume`，默认 `false`）：仅在支持 MSE + Web Audio 的移动端环境展示入口并启用；首次显式手势解锁 `AudioContext` 后挂接输入侧原始 RMS 分析、扣除 `video.volume` 偏移的慢速 AGC 与峰值限幅器；跨源无 CORS / 原生非 `blob:` 源不挂接 `MediaElementAudioSourceNode`（标记 `unsupported`），页面失活或暂停时停止采样定时器并在无在播元素时挂起 `AudioContext`。
+- 自定义「跳过片头 / 跳过片尾」（仅在设置页 [`SkipIntroOutroSetting.tsx`](../../src/features/settings/SkipIntroOutroSetting.tsx) 与 TV 端 [`src/tv/SettingsPage.tsx`](../../src/tv/SettingsPage.tsx) 调整，分别持久化于 `hghubx_app_v1` 与 `hghubx_tv_playback_v1` 的 `skipIntroSecs` / `skipOutroSecs`，范围 `0–600` 秒、默认 `0`）：标准版 `Feed` 通过 `VideoSurface` 的 `skipTiming`（单集/末集 `"intro"`，有下一集 `"both"`）驱动，TV 端由 [`src/tv/PlayerPage.tsx`](../../src/tv/PlayerPage.tsx) 驱动；历史续播、代理/切页恢复或用户手动拖动优先于自动跳过，且仅在总时长至少比跳过区间多 15 秒时触发；无下一集时片尾跳过不提前中断播放（TV 端片尾跳过还需同时开启「作品内自动续集」`autoplayNext`）；到达片尾窗口时先展示 5 秒可取消倒计时提示（支持「取消」或「立即下一集」，TV 端按返回键也可直接取消；暂停、拖动或失活时自动取消倒计时），取消后本集不再重复触发。
+- 「OLED 防烧屏」（[`OledBurnInGuard.tsx`](../../src/shared/ui/OledBurnInGuard.tsx)，默认关闭，标准版存于 `hghubx_app_v1.oledGuard`、TV 端存于 `hghubx_tv_playback_v1.oledGuard`）：开启后提供三层防护——① 标准版正常播放视频且 15 秒无操作自动将非全屏静态 HUD/底栏降亮至约 38% 不透明度（任意交互立刻恢复）；② 每 60 秒对静态导航/操作栏做 `±2px` CSS `translate` 微像素位移（不作用于 `<video>` 本体，尊重 `prefers-reduced-motion`）；③ 仅在无活跃在播 `<video>`（暂停/播完或静止页）持续无操作 3 分钟（TV 端 2 分钟）时渐入纯黑暗屏遮罩与低亮度漂移唤醒提示，正常播放期间绝不黑屏，轻触或按任意键即刻唤醒并消费本次输入。
 
 ## 约束与失败行为
 

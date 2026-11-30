@@ -1,24 +1,26 @@
 //! Plugin-driven line list and mirror discovery (zero hardcoded site origins).
 
 use crate::source::manifest::SourcePackage;
+use once_cell::sync::Lazy;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 pub(super) const MIRROR_MAX: usize = 20;
 const RECOMMENDED_MAX: usize = 20;
 
-/// Only origins actually returned by the active source's `discoverMirrors` enter this set.
-static TRUSTED_MIRRORS: RwLock<Option<(SourcePackage, Vec<String>)>> = RwLock::new(None);
+/// Only the package that discovered these origins can trust them.
+type PublishedMirrors = HashMap<String, (SourcePackage, Vec<String>)>;
+static TRUSTED_MIRRORS: Lazy<RwLock<PublishedMirrors>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 fn remember_published(pkg: SourcePackage, items: &[Value]) {
-    let mut entry = TRUSTED_MIRRORS
-        .write()
-        .unwrap_or_else(|error| error.into_inner());
-    if entry.as_ref().is_none_or(|(owner, _)| owner != &pkg) {
-        *entry = Some((pkg, Vec::new()));
+    let mut all = TRUSTED_MIRRORS.write().unwrap_or_else(|error| error.into_inner());
+    let entry = all.entry(pkg.manifest.id.clone()).or_insert_with(|| (pkg.clone(), Vec::new()));
+    if entry.0 != pkg {
+        *entry = (pkg, Vec::new());
     }
-    let (_, known) = entry.as_mut().unwrap();
+    let known = &mut entry.1;
     for origin in items
         .iter()
         .filter_map(|item| item.get("url").and_then(Value::as_str))
@@ -40,7 +42,7 @@ pub fn is_trusted_mirror(origin: &str) -> bool {
 
 pub fn trusted_mirrors_snapshot(pkg: &SourcePackage) -> Vec<String> {
     TRUSTED_MIRRORS.read().ok().and_then(|entry| {
-        entry.as_ref().filter(|(owner, _)| owner == pkg).map(|(_, origins)| origins.clone())
+        entry.get(&pkg.manifest.id).filter(|(owner, _)| owner == pkg).map(|(_, origins)| origins.clone())
     }).unwrap_or_default()
 }
 

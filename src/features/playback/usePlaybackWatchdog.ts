@@ -4,7 +4,9 @@ import type Hls from "hls.js";
 
 type Activity = { isActive: () => boolean; isPlayWanted: () => boolean };
 type Recovery = { revision: number; retry: (source?: string, playWanted?: boolean) => void };
-const TIMEOUT_MS = 20_000;
+const NATIVE_TIMEOUT_MS = 20_000;
+// Allow the media proxy (22s) and HLS loader (24s) to report the reason first.
+const HLS_TIMEOUT_MS = 26_000;
 const MAX_RETRIES = 2;
 
 /** Bound silent stalls independently of engine error events. Only real clock progress resets the budget. */
@@ -66,7 +68,7 @@ export function usePlaybackWatchdog(videoRef: RefObject<HTMLVideoElement | null>
         return;
       }
       elapsed += delta;
-      if (elapsed < TIMEOUT_MS && !cycle.networkError) {
+      if (elapsed < (hlsRef.current ? HLS_TIMEOUT_MS : NATIVE_TIMEOUT_MS) && !cycle.networkError) {
         if (elapsed >= 8_000 && cycle.attempts === 0) setStatus(tr("加载较慢，正在等待视频数据…"));
         return;
       }
@@ -89,7 +91,7 @@ export function usePlaybackWatchdog(videoRef: RefObject<HTMLVideoElement | null>
       document.removeEventListener("visibilitychange", visibility);
       video.removeEventListener("seeked", seeked);
     };
-  }, [src, recovery.revision, fail, videoRef]);
+  }, [src, recovery.revision, fail, videoRef, hlsRef]);
 
   return { status, fail, retry, networkError, isStopped };
 }

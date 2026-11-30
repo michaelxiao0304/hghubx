@@ -84,7 +84,12 @@ export function useFeedViewport({
   const [vpLandscape, setVpLandscape] = useState(
     () => typeof window !== "undefined" && window.innerWidth > window.innerHeight,
   );
-  const viewportLandscape = useRef(vpLandscape);
+  const viewportRef = useRef({
+    w: typeof window !== "undefined" ? window.innerWidth : 0,
+    h: typeof window !== "undefined" ? window.innerHeight : 0,
+    isLand: typeof window !== "undefined" && window.innerWidth > window.innerHeight,
+  });
+  const forcedOrientationRef = useRef(false);
   /* 进出全屏过渡期多次续播，防止 iOS 把播放打断 */
   const keepAliveTimers = useRef<number[]>([]);
   /* 竖屏下看横屏视频：contain = 完整显示，cover = 放大铺满 */
@@ -106,35 +111,63 @@ export function useFeedViewport({
   const idxRef = useRef(index);
   idxRef.current = index;
   const anchoredScroll = useRef<number | null>(null);
+  const fsRef = useRef(fs);
+  fsRef.current = fs;
+  const lastBoxWidthRef = useRef(0);
+  const lastBoxHeightRef = useRef(0);
+  const suppressScrollUntilRef = useRef(0);
   /* 桌面原生/回退全屏由 fullscreen 跟踪，不经过 store.fs；滚动判定与重锚都要认它，
      否则全屏改变容器高度后 onScroll 会按旧像素偏移算出别的条目（#180-3）。 */
   const fullscreenRef = useRef(fullscreen);
   fullscreenRef.current = fullscreen;
   const swipeTimer = useRef(0);
-  const scrollGeometry = useRef({ width: 0, height: 0 });
-  const alignScroll = useCallback(() => {
+  const suppressScroll = useCallback((ms = 450) => {
     window.clearTimeout(swipeTimer.current);
-    const box = boxRef.current;
-    if (!box) return;
-    scrollGeometry.current = { width: box.clientWidth, height: box.clientHeight };
-    const top = fs || fullscreen ? 0 : Math.max(0, index) * box.clientHeight;
-    anchoredScroll.current = top;
-    box.scrollTop = top;
-  }, [fs, fullscreen, index]);
+    suppressScrollUntilRef.current = Math.max(suppressScrollUntilRef.current, performance.now() + ms);
+  }, []);
   useLayoutEffect(() => {
     const id = effectiveVideoIds[index];
     if (id !== undefined && (position.id !== id || position.index !== index)) {
       setPosition({ id, index }); setRenderIndex(index);
     }
-    alignScroll();
-    const box = boxRef.current;
-    if (!box) return;
-    const observer = new ResizeObserver(() => {
-      if (box.clientHeight !== scrollGeometry.current.height || box.clientWidth !== scrollGeometry.current.width) alignScroll();
+    // The scroll container is recreated after the tag gate/one-time prompt.
+    // Anchor by content ID before paint, including a nonzero starting position.
+    if (boxRef.current) {
+      const h = boxRef.current.clientHeight || 1;
+      lastBoxWidthRef.current = boxRef.current.clientWidth;
+      if (boxRef.current.clientHeight > 0) lastBoxHeightRef.current = boxRef.current.clientHeight;
+      const top = (fs || fullscreen) ? 0 : index * h;
+      if (Math.abs(boxRef.current.scrollTop - top) > 1) {
+        anchoredScroll.current = top;
+        boxRef.current.scrollTop = top;
+      }
+    }
+  }, [boxRef, effectiveVideoIds, index, position.id, position.index, allowed, active, fs, fullscreen]);
+
+  /* 容器高度变化（横竖屏旋转、进出全屏、地址栏/分屏缩放）时立刻按当前 index 重锚 scrollTop，
+     防止浏览器在布局重排期间派发的 scroll 事件拿旧 scrollTop / 新 clientHeight 错切视频（#337）。 */
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    lastBoxWidthRef.current = el.clientWidth;
+    if (el.clientHeight > 0) lastBoxHeightRef.current = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      const box = boxRef.current;
+      if (!box || box.clientHeight <= 0) return;
+      const h = box.clientHeight;
+      if (lastBoxHeightRef.current > 0 && Math.abs(h - lastBoxHeightRef.current) <= 1 && box.clientWidth === lastBoxWidthRef.current) return;
+      lastBoxWidthRef.current = box.clientWidth;
+      lastBoxHeightRef.current = h;
+      suppressScroll(350);
+      const top = (fsRef.current || fullscreenRef.current) ? 0 : idxRef.current * h;
+      if (Math.abs(box.scrollTop - top) > 1) {
+        anchoredScroll.current = top;
+        box.scrollTop = top;
+      }
     });
-    observer.observe(box);
-    return () => { observer.disconnect(); window.clearTimeout(swipeTimer.current); };
-  }, [effectiveVideoIds, index, position.id, position.index, allowed, active, alignScroll]);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [boxRef, suppressScroll, allowed, active]);
 
   const resolveSwipe = useCallback((target: number) => {
     const prev = idxRef.current;
@@ -145,18 +178,33 @@ export function useFeedViewport({
 
   /* 滚动定位 */
   const onScroll = useCallback(() => {
-    if (fs || fullscreenRef.current || pinchRef.current) return;
+    if (fsRef.current || fullscreenRef.current || pinchRef.current) return;
     const el = boxRef.current;
     if (!el) return;
-    if (el.clientHeight !== scrollGeometry.current.height || el.clientWidth !== scrollGeometry.current.width) {
-      alignScroll(); return;
+    const h = el.clientHeight || 1;
+    if (performance.now() < suppressScrollUntilRef.current) {
+      const top = idxRef.current * h;
+      if (Math.abs(el.scrollTop - top) > 1) {
+        anchoredScroll.current = top;
+        el.scrollTop = top;
+      }
+      return;
     }
+    if (lastBoxHeightRef.current > 0 && (Math.abs(h - lastBoxHeightRef.current) > 1 || el.clientWidth !== lastBoxWidthRef.current)) {
+      lastBoxWidthRef.current = el.clientWidth;
+      lastBoxHeightRef.current = h;
+      suppressScroll(350);
+      const top = idxRef.current * h;
+      anchoredScroll.current = top;
+      el.scrollTop = top;
+      return;
+    }
+    lastBoxHeightRef.current = h;
     if (anchoredScroll.current !== null) {
       const top = anchoredScroll.current;
       anchoredScroll.current = null;
       if (Math.abs(el.scrollTop - top) <= 1) return;
     }
-    const h = el.clientHeight || 1;
     const i = Math.max(0, Math.min(effectiveVideoIds.length - 1, Math.round(el.scrollTop / h)));
     if (renderIndex !== i) setRenderIndex(i);
     if (onNearEnd && mode === "home" && i >= effectiveVideoIds.length - 3) onNearEnd();
@@ -165,7 +213,7 @@ export function useFeedViewport({
     swipeTimer.current = window.setTimeout(() => {
       if (el.clientHeight === h && el.clientWidth === width && Math.round(el.scrollTop / h) === i) resolveSwipe(i);
     }, 150);
-  }, [effectiveVideoIds.length, onNearEnd, resolveSwipe, fs, mode, renderIndex, alignScroll]);
+  }, [boxRef, pinchRef, effectiveVideoIds.length, onNearEnd, resolveSwipe, suppressScroll, mode, renderIndex]);
 
   const go = useCallback((delta: number) => {
     if (!effectiveVideoIds.length) return;
@@ -348,51 +396,82 @@ export function useFeedViewport({
     })();
   }, [playerRootRef, boxRef, closeFallbackFs, keepAlive, wake, isDesktop]);
 
+  const requestLandscapeOrientation = useCallback(() => {
+    if (isDesktop || viewportRef.current.isLand) return;
+    forcedOrientationRef.current = true;
+    try { void invoke("set_orientation", { landscape: true }).catch(() => {}); } catch { /* ignore */ }
+    try {
+      (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape")?.catch(() => {});
+    } catch { /* ignore */ }
+  }, [isDesktop]);
+
   const enterFs = useCallback((landscape: boolean) => {
-    /* 先把当前可见项锁定下来，再收起滚动容器：
-       否则进入全屏后 scrollTop 归零，若此前滚动后的 index 还在 150ms 防抖里，
-       会被 resolveSwipe(0) 改回第一屏，出现「全屏后变成另一个视频」。 */
+    /* 先在高度未变的前提下提交仍在 150ms 防抖内的有效滚动，再立刻锁死 fsRef 与滚动抑制窗口，
+       避免进入全屏归零 scrollTop 或随后系统横屏旋转把 index 误改回 0（#337）。 */
     const el = boxRef.current;
-    if (el && !isDesktop) {
-      window.clearTimeout(swipeTimer.current);
+    if (el && !isDesktop && !fsRef.current) {
       const h = el.clientHeight || 1;
-      const i = Math.max(0, Math.min(effectiveVideoIds.length - 1, Math.round(el.scrollTop / h)));
-      if (i !== idxRef.current) resolveSwipe(i);
+      const heightStable = lastBoxHeightRef.current <= 0 || (Math.abs(h - lastBoxHeightRef.current) <= 1 && el.clientWidth === lastBoxWidthRef.current);
+      if (heightStable && performance.now() >= suppressScrollUntilRef.current) {
+        const i = Math.max(0, Math.min(effectiveVideoIds.length - 1, Math.round(el.scrollTop / h)));
+        if (i !== idxRef.current) resolveSwipe(i);
+      }
     }
+    fsRef.current = true;
+    suppressScroll(500);
     setClean(false);
     setFs(true);
     wake();
     keepAlive();
-    if (!isDesktop) {
-      try { void invoke("set_orientation", { landscape }).catch(() => {}); } catch { /* ignore */ }
-      if (landscape) {
-        try {
-          (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape")?.catch(() => {});
-        } catch { /* ignore */ }
-      }
-    }
-  }, [boxRef, isDesktop, keepAlive, resolveSwipe, effectiveVideoIds.length, setClean, setFs, wake]);
+    if (!isDesktop && landscape) requestLandscapeOrientation();
+  }, [boxRef, isDesktop, keepAlive, resolveSwipe, suppressScroll, effectiveVideoIds.length, setClean, setFs, wake, requestLandscapeOrientation]);
 
   const exitFs = useCallback(() => {
+    fsRef.current = false;
+    suppressScroll(500);
     setClean(false);
     setFs(false);
     keepAlive();
     wake();
-  }, [setClean, setFs, keepAlive, wake]);
+  }, [setClean, setFs, keepAlive, suppressScroll, wake]);
 
-  useFsOrientation(fs, isDesktop, keepAlive, active);
+  useFsOrientation(fs, isDesktop, keepAlive, active, forcedOrientationRef);
 
-  /* 系统真旋转了（iOS 原生请求成功后），CSS 就不再转 90°；
-     物理横置手机时自动进入全屏，竖回时自动退出全屏（对齐 LNPANDY 版）。 */
+  /* 仅在播放页处于活跃态且使用过程中发生真实旋转时同步全屏：
+     - 竖屏旋转至横屏 → 自动进入全屏；横屏旋转回竖屏 → 自动退出全屏；
+     - 横屏平板冷启动、从其他页面切回首页或点开视频时不主动全屏；
+     - 过滤输入法弹出导致的纯高度变化（width 未变或聚焦输入框），避免误触全屏；
+     - 旋转回调发生时容器高度往往已变化（或手动全屏已将 scrollTop 归零），绝不用 scrollTop/clientHeight
+       反算 index，只清掉待定防抖并锁住滚动抑制窗口（#337）。 */
   useEffect(() => {
     if (isDesktop) return undefined;
-    const onViewportChange = () => {
-      window.clearTimeout(swipeTimer.current);
-      const isLand = window.innerWidth > window.innerHeight;
-      const changed = viewportLandscape.current !== isLand;
-      viewportLandscape.current = isLand;
+    const onViewportChange = (ev?: Event) => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      if (w <= 0 || h <= 0) return;
+      const isLand = w > h;
+      const prev = viewportRef.current;
+      const widthChanged = Math.abs(w - prev.w) > 1;
+      const heightChanged = Math.abs(h - prev.h) > 1;
+      const orientationFlipped = prev.isLand !== isLand;
+      const el = document.activeElement as HTMLElement | null;
+      const editing = !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+      const isOrientationEvent = ev?.type === "orientationchange";
+      viewportRef.current = { w, h, isLand };
+      if (orientationFlipped || heightChanged) suppressScroll(500);
       setVpLandscape(isLand);
-      if (changed && active) { setFs(isLand); keepAlive(); wake(); }
+      if (!orientationFlipped || !active) return;
+      if (isLand && !isOrientationEvent && (!widthChanged || editing)) return;
+      if (isLand) {
+        fsRef.current = true;
+        setClean(false);
+        setFs(true);
+      } else {
+        fsRef.current = false;
+        setFs(false);
+      }
+      keepAlive();
+      wake();
     };
     window.addEventListener("resize", onViewportChange);
     window.addEventListener("orientationchange", onViewportChange);
@@ -400,24 +479,58 @@ export function useFeedViewport({
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("orientationchange", onViewportChange);
     };
-  }, [isDesktop, active, setFs, keepAlive, wake]);
+  }, [isDesktop, active, suppressScroll, setClean, setFs, keepAlive, wake]);
 
-  /* 若用户在其他页面（如「我的」）横屏后再切回首页或点开视频，
-     vpLandscape 早已是 true，需要按当前视口方向同步一次全屏状态。 */
+  /* 页面重新变为活跃时仅同步视口方向基线，不自动切换全屏，
+     确保横屏进入或从其他页面切回首页时保持常规界面，同时为后续旋转提供准确基线。 */
   const prevActiveForLand = useRef(false);
   useEffect(() => {
     const wasActive = prevActiveForLand.current;
     prevActiveForLand.current = active;
     if (isDesktop || !active || wasActive) return;
-    const isLand = window.innerWidth > window.innerHeight;
-    viewportLandscape.current = isLand;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (w <= 0 || h <= 0) return;
+    const isLand = w > h;
+    viewportRef.current = { w, h, isLand };
     setVpLandscape(isLand);
-    if (isLand !== fs) {
-      setFs(isLand);
-      keepAlive();
-      wake();
+  }, [isDesktop, active]);
+
+  const lastLayout = useRef({ fs, fullscreen, vpLandscape });
+  /* 全屏切换或视口旋转后校准滚动容器 scrollTop：
+     - 进入全屏时非当前项已隐藏，当前项位于顶部 scrollTop = 0；
+     - 退出全屏回到竖屏列表时，立即把 scrollTop 对齐到 index * clientHeight，
+       防止错位到其它视频封面（「横屏播放变成别的剧集」的根因）。 */
+  useEffect(() => {
+    const el = boxRef.current;
+    const prev = lastLayout.current;
+    lastLayout.current = { fs, fullscreen, vpLandscape };
+    if (!el || !active || (prev.fs === fs && prev.fullscreen === fullscreen && prev.vpLandscape === vpLandscape)) return undefined;
+    if (fs || fullscreen) {
+      anchoredScroll.current = 0;
+      el.scrollTop = 0;
+      return undefined;
     }
-  }, [isDesktop, active, fs, setFs, keepAlive, wake]);
+    suppressScroll(400);
+    const syncScroll = () => {
+      const box = boxRef.current;
+      if (!box || !active || fsRef.current || fullscreenRef.current || box.clientHeight <= 0) return;
+      lastBoxHeightRef.current = box.clientHeight;
+      lastBoxWidthRef.current = box.clientWidth;
+      const top = idxRef.current * box.clientHeight;
+      anchoredScroll.current = top;
+      box.scrollTop = top;
+    };
+    syncScroll();
+    const raf = requestAnimationFrame(syncScroll);
+    const t1 = window.setTimeout(syncScroll, 120);
+    const t2 = window.setTimeout(syncScroll, 350);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [boxRef, active, fs, fullscreen, vpLandscape, suppressScroll]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -444,5 +557,6 @@ export function useFeedViewport({
     toggleFull,
     enterFs,
     exitFs,
+    requestLandscapeOrientation,
   };
 }

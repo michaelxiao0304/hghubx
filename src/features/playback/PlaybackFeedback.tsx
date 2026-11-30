@@ -2,7 +2,7 @@ import { tr } from "../../shared/i18n";
 import { useEffect, useState } from "react";
 import { AUTH_EXPIRED_MESSAGE } from "../../shared/api/authFailure";
 import { Button } from "../../shared/ui/ios/controls";
-import { Loader } from "../../shared/ui/ios/effects";
+import { BufferingIndicator } from "./BufferingIndicator";
 import { IClose } from "../../shared/ui/icons";
 
 /** A dismissible player notice, leaving navigation and video selection available. */
@@ -29,7 +29,7 @@ export function PlaybackFeedback({ error, waiting, status, onRetry, onLogin, onN
   if (!waiting) return null;
   return <div className="absolute inset-0 z-10 flex flex-col gap-3 items-center justify-center pointer-events-none text-white">
     <progress className="sr-only" aria-label={status || tr("正在加载视频")} />
-    <Loader aria-hidden="true" className="w-9 h-9 spinner motion-reduce:animate-none" />
+    <BufferingIndicator />
     {status && <p className="rounded-lg bg-black/70 px-3 py-2 text-[13px] text-center">{status}</p>}
   </div>;
 }

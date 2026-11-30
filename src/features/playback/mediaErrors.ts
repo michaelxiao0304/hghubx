@@ -5,6 +5,14 @@ import Hls, { type ErrorData } from "hls.js";
 
 /** Media/CDN authorization is not the account API's authentication state. Never expire a login here. */
 export function hlsErrorMessage(data: ErrorData): string {
+  const status = data.response?.code;
+  if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+    if (status === 451) return formatErrorWithCode(tr("视频源拒绝访问，可能存在地区或防盗链限制，请切换网络或视频源"), "HTTP_451");
+    if (status === 504 || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT) {
+      return formatErrorWithCode(tr("视频源连接超时，可能存在地区或网络限制，请切换网络或视频源"), status === 504 ? "HTTP_504" : "MEDIA_TIMEOUT");
+    }
+    if (status === 403 || status === 404 || status === 410) return formatErrorWithCode(hlsErrorReason(data), `HTTP_${status}`);
+  }
   const mediaCode = data.type === Hls.ErrorTypes.NETWORK_ERROR ? "MEDIA_NET"
     : data.type === Hls.ErrorTypes.MEDIA_ERROR ? "MEDIA_DECODE" : "MEDIA_ERR";
   return formatErrorWithCode(hlsErrorReason(data), mediaCode);

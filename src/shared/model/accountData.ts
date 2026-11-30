@@ -7,6 +7,7 @@ import { favoriteChanges, historyRemovals, syncedFavorites, type FavoriteChanges
 import { credentialFor, forgetCredential } from "./sessionCredential";
 import type { WatchProgress } from "./store";
 import { autoLineEnabled, pickLine, waitForPendingLinePick } from "../network/autoLine";
+import { STORAGE_KEYS } from "../storage/storage";
 import { N_, tr } from "../i18n";
 
 type Kind = "video" | "post";
@@ -36,7 +37,12 @@ export type AccountData = GuestData & {
 type SyncState = { busy: boolean; error: string; authError: boolean; lastSynced: number; favoritesKnown: boolean };
 const ACCOUNT_KEY = "hghubx_accounts_v1";
 const PENDING_LINE = N_("登录信息已保留，正在等待验证线路。恢复连接后会自动同步。");
+const SOURCE_LIBRARY_KEY = STORAGE_KEYS.sourceLibrary;
 const empty = (): AccountData => ({ likes: [], favs: [], follows: [], history: [], postLikes: [], postFavs: [], dirtyHistory: {}, localHistory: [] });
+const hasGuestData = (data: GuestData): boolean =>
+  data.likes.length > 0 || data.favs.length > 0 || data.follows.length > 0 || data.history.length > 0
+  || (data.postLikes?.length ?? 0) > 0 || (data.postFavs?.length ?? 0) > 0;
+const guestKeyFor = (sourceId: string | null): string => (sourceId ? `guest:${sourceId}` : "guest");
 const ids = (value: unknown): number[] => Array.isArray(value)
   ? [...new Set(value.filter((id): id is number => Number.isSafeInteger(id) && id > 0))] : [];
 const validProgress = (value: unknown): value is WatchProgress => {
@@ -96,6 +102,9 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   const state = useRef<{ user: User | null; origin: string; key: string; generation: number; authExpired: boolean; awaitingTrust: boolean; data: AccountData; sync: SyncState } | null>(null);
   const accounts = useRef<Record<string, AccountData>>({});
   const aliases = useRef<Record<string, string>>({});
+  const sourceBuckets = useRef<Record<string, AccountData>>({});
+  const legacyClaimedBy = useRef<string | null>(null);
+  const guestSourceId = useRef<string | null>(null);
   const guest = useRef(sanitize(initialGuest));
   if (!state.current) {
     try {
@@ -108,8 +117,49 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
         }
       }
     } catch { /* A damaged account cache must not erase legacy guest records. */ }
+    try {
+      const savedSources = JSON.parse(localStorage.getItem(SOURCE_LIBRARY_KEY) || "{}");
+      if (savedSources.version === 1 && savedSources.buckets && typeof savedSources.buckets === "object") {
+        sourceBuckets.current = Object.fromEntries(
+          Object.entries(savedSources.buckets).map(([key, data]) => [key, sanitize(data as AccountData)]),
+        );
+        if (typeof savedSources.legacyClaimedBy === "string" && savedSources.legacyClaimedBy.trim()) {
+          legacyClaimedBy.current = savedSources.legacyClaimedBy.trim();
+        }
+      }
+    } catch { /* A damaged per-source cache must not block startup or erase legacy data. */ }
     state.current = { user: null, origin: "", key: "guest", generation: 0, authExpired: false, awaitingTrust: false, data: guest.current, sync: { busy: false, error: "", authError: false, lastSynced: 0, favoritesKnown: false } };
   }
+  const saveSourceBuckets = () => {
+    const buckets = Object.fromEntries(
+      Object.entries(sourceBuckets.current)
+        .filter(([, bucket]) => hasGuestData(bucket))
+        .map(([id, bucket]) => [id, pickGuestData(bucket)]),
+    );
+    localStorage.setItem(
+      SOURCE_LIBRARY_KEY,
+      JSON.stringify({
+        version: 1,
+        ...(legacyClaimedBy.current ? { legacyClaimedBy: legacyClaimedBy.current } : {}),
+        buckets,
+      }),
+    );
+  };
+  const resolveGuestData = (sourceId: string | null): AccountData => {
+    if (!sourceId) return guest.current;
+    const existing = sourceBuckets.current[sourceId];
+    if (existing) return existing;
+    if (!legacyClaimedBy.current && hasGuestData(guest.current)) {
+      const claimed = sanitize(guest.current);
+      sourceBuckets.current[sourceId] = claimed;
+      legacyClaimedBy.current = sourceId;
+      try { saveSourceBuckets(); } catch { /* Keep in-memory bucket; legacy guest remains untouched. */ }
+      return claimed;
+    }
+    const fresh = empty();
+    sourceBuckets.current[sourceId] = fresh;
+    return fresh;
+  };
   const pending = useRef(new Map<string, Promise<void>>());
   const mutation = useRef(0);
   const historyMutation = useRef(0);
@@ -158,9 +208,19 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     const s = state.current!;
     s.data = data;
     if (!s.user) {
-      guest.current = data;
-      snapshotRevision.current++;
-      saveGuestRef.current(pickGuestData(data));
+      const sid = guestSourceId.current;
+      if (!sid) {
+        guest.current = data;
+        snapshotRevision.current++;
+        saveGuestRef.current(pickGuestData(data));
+        return;
+      }
+      sourceBuckets.current[sid] = data;
+      let storageFailed = false;
+      try { saveSourceBuckets(); storageError.current = ""; }
+      catch { storageError.current = tr("本机账号缓存保存失败，请检查存储空间"); s.sync = { ...s.sync, error: storageError.current }; storageFailed = true; }
+      if (mounted.current && (!silent || storageFailed)) render();
+      else snapshotRevision.current++;
       return;
     }
     accounts.current[accountKey(aliases.current, s.key)] = data;
@@ -356,7 +416,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     const s = state.current!;
     const nextOrigin = origin ?? s.origin;
     const next = user && Number.isSafeInteger(user.id) && user.id > 0 ? user : null;
-    const key = next ? JSON.stringify([nextOrigin, next.id]) : "guest";
+    const key = next ? JSON.stringify([nextOrigin, next.id]) : guestKeyFor(guestSourceId.current);
     const sameAccount = restored && next && s.user?.id === next.id;
     const expired = !!sameAccount && s.authExpired;
     const sourceOrigin = libraryOrigin ?? (sameAccount ? s.origin : undefined);
@@ -384,13 +444,36 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     s.authExpired = expired;
     if (!sameAccount) lineRecovered.current = false;
     s.awaitingTrust = awaitingTrust;
-    s.data = next ? accounts.current[accountKey(aliases.current, key)] || applyInteractions(empty(), next.interactions) : guest.current;
+    s.data = next ? accounts.current[accountKey(aliases.current, key)] || applyInteractions(empty(), next.interactions) : resolveGuestData(guestSourceId.current);
     s.sync = { busy: false, authError: expired, error: storageError.current || (expired ? AUTH_EXPIRED_MESSAGE : awaitingTrust ? PENDING_LINE : ""), lastSynced: 0, favoritesKnown: false };
     sentHistory.current.clear(); pending.current.clear(); needsResync.current = false;
     render();
     if (next && !expired && !awaitingTrust) void syncRef.current().catch(() => {});
   }, []);
   const setUser = useCallback((user: User | null, origin?: string) => switchSession(user, origin), [switchSession]);
+  const setGuestSource = useCallback((sourceId: string | null) => {
+    const nextId = sourceId?.trim() || null;
+    const prevId = guestSourceId.current;
+    if (prevId === nextId) return;
+    guestSourceId.current = nextId;
+    const s = state.current!;
+    if (s.user) return;
+    const prevData = s.data;
+    const nextData = resolveGuestData(nextId);
+    s.data = nextData;
+    // Initial cold-boot hydration from null -> first active source must not churn
+    // accountScope and double-fetch Home when no prior guest data was visible;
+    // any real switch between sources (or replacing non-empty guest data) bumps generation.
+    if (prevId !== null || (hasGuestData(prevData) && prevData !== nextData)) {
+      s.generation++;
+      mutation.current++;
+      historyMutation.current++;
+      s.key = guestKeyFor(nextId);
+      pending.current.clear();
+      storageError.current = "";
+    }
+    render();
+  }, []);
   const generation = useCallback(() => state.current!.generation, []);
   const restoreSession = useCallback((user: User | null, origin: string, expectedGeneration: number, awaitingTrust: boolean, libraryOrigin?: string | null) => {
     if (!isCurrent(expectedGeneration)) return;
@@ -680,7 +763,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   const s = state.current;
   const rev = snapshotRevision.current;
   return useMemo(() => ({
-    user: s.user, authExpired: s.authExpired, setUser, restoreSession, generation, logout, accountScope: `${s.key}:${s.generation}`, accountSync: s.sync,
+    user: s.user, authExpired: s.authExpired, setUser, setGuestSource, restoreSession, generation, logout, accountScope: `${s.key}:${s.generation}`, accountSync: s.sync,
     syncAccount: retrySync, likes: s.data.likes, favs: s.data.favs, postLikes: s.data.postLikes, postFavs: s.data.postFavs, follows: s.data.follows, history: s.data.history,
     favEpCounts: s.data.favEpCounts || {}, seedFavoriteEpisodes, ackFavoriteEpisodes,
     isFav: (id: number, kind: Kind = "video") => (kind === "video" ? s.data.favs : s.data.postFavs).includes(id),
@@ -691,5 +774,5 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     toggleLikeLocal: (id: number) => localToggle("likes", id),
     toggleFavLocal: (id: number) => localToggle("favs", id),
     toggleFollowLocal: (id: number) => localToggle("follows", id),
-  }), [rev, drawTick, setUser, restoreSession, generation, logout, retrySync, seedFavoriteEpisodes, ackFavoriteEpisodes, setCollected, setLiked, setFollowing, addHistory, clearHistory, removeHistory, mergePeerLibrary, localToggle]);
+  }), [rev, drawTick, setUser, setGuestSource, restoreSession, generation, logout, retrySync, seedFavoriteEpisodes, ackFavoriteEpisodes, setCollected, setLiked, setFollowing, addHistory, clearHistory, removeHistory, mergePeerLibrary, localToggle]);
 }
