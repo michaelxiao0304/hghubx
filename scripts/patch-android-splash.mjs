@@ -213,10 +213,13 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -228,6 +231,40 @@ class MainActivity : TauriActivity() {
   private var imeBottom = 0
   private var webViewHooked = false
   @Volatile private var pendingDeepLink: String? = null
+  private var backWebView: WebView? = null
+  private var backRequest = 0L
+
+  private val activityBackCallback = object : OnBackPressedCallback(true) {
+    override fun handleOnBackPressed() {
+      val request = ++backRequest
+      val webView = (backWebView?.takeIf { it.isAttachedToWindow }
+        ?: findWebView(window.decorView)).also { backWebView = it }
+      val insetsView = webView ?: window.decorView
+      val ime = WindowInsetsCompat.Type.ime()
+      val insets = ViewCompat.getRootWindowInsets(insetsView)
+      if (insets?.isVisible(ime) == true || (insets == null && imeBottom > 0)) {
+        WindowCompat.getInsetsController(window, insetsView).hide(ime)
+        return
+      }
+
+      fun backgroundIfCurrent() {
+        if (request == backRequest && webView === backWebView && !isFinishing && !isDestroyed &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && hasWindowFocus()) {
+          moveTaskToBack(true)
+        }
+      }
+
+      if (webView == null) {
+        backgroundIfCurrent()
+        return
+      }
+      // One dispatcher callback wins. Never call the Tauri callback as well.
+      val script = "window.dispatchEvent(new Event('hg:android-back',{cancelable:true})) === false"
+      webView.evaluateJavascript(script) { consumed ->
+        if (consumed != "true") backgroundIfCurrent()
+      }
+    }
+  }
 
   private fun dirBytes(file: File?, depth: Int = 0): Long {
     if (file == null || depth > 8) return 0L
@@ -338,6 +375,7 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    backWebView = webView
     try {
       webView.addJavascriptInterface(HapticBridge(applicationContext), "__HG_HAPTIC__")
       webView.addJavascriptInterface(CacheBridge(webView), "__HG_CACHE__")
@@ -422,9 +460,16 @@ class MainActivity : TauriActivity() {
     captureDeepLink(intent)
   }
 
+  override fun onPause() {
+    // Ignore an unconsumed result from before leaving this foreground session.
+    ++backRequest
+    super.onPause()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    onBackPressedDispatcher.addCallback(this, activityBackCallback)
     captureDeepLink(intent)
     window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     val content = findViewById<View>(android.R.id.content) ?: return
@@ -465,6 +510,7 @@ class MainActivity : TauriActivity() {
     "ca8bce745da3ba68b20fefb4519dff510c5e5ec80e10d5c70cf607726bc7e893",
     "deb0f904aed65bd476c348675374934b650b06804a2f46a802f6b01554df78ec",
     "1de92db074a5045a9edeb0e8ad7f452d4ba473f460c4f05e6f251737c74f4a46",
+    "a602deded9803687e68df0b522ca7f92b3980b3344ad9ac3f848055c56ef188e",
   ]);
   if (![templateActivity, patchedActivity].some((expected) => normalize(expected) === normalized) &&
       !previousPatchedHashes.has(createHash("sha256").update(normalized).digest("hex"))) {
@@ -473,7 +519,7 @@ class MainActivity : TauriActivity() {
   if (normalized !== normalize(patchedActivity)) {
     writeFileSync(appActivityPath, patchedActivity);
   }
-  console.log("[splash] Android 标准版系统栏、软键盘安全区与深链桥接已写入 MainActivity.kt");
+  console.log("[splash] Android 标准版系统栏、软键盘安全区、返回与深链桥接已写入 MainActivity.kt");
 }
 
 // Release size optimization (shared by standard & TV Android builds): keep rules for Tauri/JS bridges,

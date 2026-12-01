@@ -6,6 +6,7 @@ import {
 import { formatSourceImportError } from "../../shared/api/errorFormat";
 import { useStore } from "../../shared/model/store";
 import { Button, Surface, TextArea } from "../../shared/ui/ios/controls";
+import ProjectFeedbackButton from "../../shared/ui/ProjectFeedbackButton";
 import { ILink, IScan, ISettings, Logo } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 import { pasteText } from "../../shared/lib/clipboard";
@@ -213,6 +214,11 @@ export default function SourceOnboarding({
                 </Button>
               </>
             )}
+          </Surface>
+
+          <Surface className="rounded-(--r-md) bg-s2 p-2 space-y-2">
+            <ProjectFeedbackButton channel="issues" />
+            <ProjectFeedbackButton channel="telegram" className="px-2.5" />
           </Surface>
 
           <Surface className="rounded-(--r-md) bg-s2 p-3.5 flex items-center justify-between gap-3">

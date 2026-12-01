@@ -402,12 +402,22 @@ export const catalogSortDefaultKey = (sorts?: readonly CatalogSort[]): string =>
   return catalogSortKey(selected ?? list[0]);
 };
 
+export type CatalogPreview = {
+  limit?: number;
+  cate?: string;
+  moreLabel?: string;
+  moreCate?: string;
+  moreName?: string;
+  moreKind?: "channel" | "ranks";
+};
+
 export type CatalogChannel = {
   id: string;
   label: string;
   kind?: string;
   icon?: string;
   sorts?: CatalogSort[];
+  preview?: CatalogPreview;
 };
 
 export type CatalogShortcut = {
