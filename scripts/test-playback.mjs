@@ -1086,7 +1086,7 @@ async function openLibrary(page) {
         history: [{ id: 991, ep: 2, t: 20, dur: 90, at: 123456 }] }));
       sessionStorage.setItem("library-seeded", "1");
     }
-    localStorage.setItem("hghubx_mobile_hold_guide_v1", "1");
+    localStorage.setItem("hghubx_mobile_hold_guide_v2", "1");
     localStorage.setItem("hghubx_swipe_ep_v2", "1");
     window.__TAURI_INTERNALS__ = { invoke: async () => undefined };
   });
