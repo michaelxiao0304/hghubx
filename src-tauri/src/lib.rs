@@ -125,6 +125,10 @@ fn deliver_desktop_deep_link(app: &tauri::AppHandle, raw: &str) {
 #[cfg_attr(target_env = "ohos", tauri::ohos::entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
+    #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+    if let Some(public_key) = updater::desktop::public_key() {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().pubkey(public_key).build());
+    }
     #[cfg(all(desktop, not(target_env = "ohos")))]
     {
         builder = builder
@@ -364,6 +368,12 @@ pub fn run() {
             api::update::check_update,
             api::update::download_tv_update,
             api::update::cancel_tv_update,
+            updater::download_android_update,
+            updater::cancel_android_update,
+            updater::desktop_update_capability,
+            updater::reserve_desktop_update,
+            updater::install_desktop_update,
+            updater::cancel_desktop_update,
             api::update::open_url,
             api::platform::set_orientation,
             api::platform::set_text_interaction,

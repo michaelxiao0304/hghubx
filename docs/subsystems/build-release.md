@@ -100,7 +100,7 @@ CI 签名密钥存于 GitHub Actions secrets；本地开发证书由用户的 Xc
    - iOS：`pnpm tauri ios init --ci`，用 PlistBuddy 补横竖屏与相机权限（同时由 `Info.ios.plist` 提供本地网络权限与 `hghubx://` 深链），再跑
      `scripts/build-ios-unsigned.sh <version>`；Xcode `CODE_SIGNING_ALLOWED=NO` 编译后执行 `xattr -cr`、`codesign --force --deep --sign - --timestamp=none`、`otool -l` 校验 `LC_CODE_SIGNATURE` 并以 `zip -qrX` 产出 `HGhubX_<version>_ios.ipa`。
    - Linux：`pnpm tauri build` 按 `src-tauri/tauri.linux.conf.json` 同时产出 deb 与 rpm，文件名 `HGhubX_<version>_amd64.deb` 与 `HGhubX_<version>_x86_64.rpm`。
-   - HarmonyOS：`harmonyos` job 先执行 `node scripts/patch-ohos-cargo.mjs`（仅在 CI 临时切换 `richerfu/tauri` `feat-openharmony` 依赖、剥离桌面端 `deep-link`/`single-instance` 与 `core:app:allow-exit` 权限），再通过 OpenHarmony SDK 与 `cargo tauri ohos build --target aarch64` 产出未签名包 `HGhubX_<version>_ohos_arm64_unsigned.hap`。
+   - HarmonyOS：`harmonyos` job 先执行 `node scripts/patch-ohos-cargo.mjs`（仅在 CI 临时切换 `richerfu/tauri` `feat-openharmony` 依赖、剥离桌面端 `deep-link`／`single-instance`／`updater` 与 `core:app:allow-exit` 权限），再通过 OpenHarmony SDK 与 `cargo tauri ohos build --target aarch64` 产出未签名包 `HGhubX_<version>_ohos_arm64_unsigned.hap`。
 7. 标准版 `release` job（`release.yml`）依赖六个标准版平台构建 job（不含 TV），在 `!cancelled()` 且
    `windows`、`android`、`macos`、`linux` 全部成功（`ios` 与 `harmonyos` 允许成功或失败）时执行；发布条件是 `v*` tag ref，
    或手动触发且 `tag` 非空、`platforms=all`、`quick=false`。它下载已有 artifact，用
@@ -122,6 +122,37 @@ CI 签名密钥存于 GitHub Actions secrets；本地开发证书由用户的 Xc
      `prerelease` 时标为 Pre-release）。TV 客户端通过 `check_update(edition="tv")` 读取该 Release 资产摘要与大小，
      校验 SHA-256 后由系统安装器覆盖升级。
 
+## 客户端更新
+
+- 标准版与 TV 版分别检查自己的正式发布。标准版在用户同意使用协议后检查，不依赖登录或导入视频源；
+  TV 在协议、启动解锁和片库状态就绪后检查。两端启动延迟 3 秒，只在界面可见时发起，成功后间隔
+  6 小时、失败后间隔 15 分钟；恢复前台仅在到期时检查。自动与手动检查共享同一正在进行的请求。
+  自动检查失败不弹窗；发现新版本后在「设置」入口显示提示，不会自行下载、切换页面或打断播放。
+  调度见 [`updateSchedule.ts`](../../src/shared/lib/updateSchedule.ts)。
+- 标准 Android 点「下载并安装」后，按本机 ABI 下载仓库正式 APK，校验通过后交给 Android 安装器。
+  TV 在「设置 → 关于」保留「一键更新」与自身的 APK 下载策略。用户须在系统安装界面确认覆盖，
+  无安装权限时先走系统授权。更新不使用 `test-pre`，TV Release 不抢占标准版 `Latest`。
+- Windows NSIS 安装版、macOS 应用及 Linux `.deb`／`.rpm` 在新版提供正式更新清单且本机支持时，
+  可点「下载并安装」。只下载与当前安装方式、架构匹配的签名包，安装前校验签名及其绑定的版本。
+  Windows 由安装程序接管，macOS／Linux 安装完成后提示重启。没有签名清单、没有内置公钥或无法确认
+  安装方式时，仍打开官方发布页；Windows 便携版、iOS／HarmonyOS 自签包沿用原来的下载流程。
+  更新弹窗始终提供「重新检查」入口；所选版本已被更新的正式版替代时明确提示，不自动安装其他版本。
+  旧版首次接入桌面更新能力需手动覆盖安装一次。
+
+### 桌面更新签名
+
+- 正式更新公钥用仓库 Actions 变量 `TAURI_UPDATER_PUBLIC_KEY` 配置并编入正式桌面安装包。
+  正式签名私钥 `TAURI_SIGNING_PRIVATE_KEY` 及可选的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+  放在 `desktop-updater-release` 环境的 secrets；该环境应限制为受保护的正式发版来源，私钥需离线备份。
+  只在获准的标准版正式发布流程签名；未设置公钥时不启用应用内更新，设置公钥后签名或清单失败不得发布。
+- 发布仍保留 Windows 安装包和便携包、macOS DMG、Linux `.deb`／`.rpm`。正式签名另上传 macOS
+  应用更新归档、各安装格式的签名和 `latest.json`；清单按安装格式与架构匹配，同一标准版标签同时覆盖
+  Windows x64 NSIS、macOS Intel／Apple 芯片、Linux x64 DEB／RPM。TV 与 `test-pre` 不参与。打包和
+  签名分离，清单由 [`desktop-updater-release.mjs`](../../scripts/desktop-updater-release.mjs) 生成。
+- 验证用 Actions 的 `release.yml`，选 `platforms=desktop`、`verify_desktop_updater=true`，
+  `quick=false` 且 `tag` 留空。验证任务使用临时签名密钥，只上传 Actions 产物，不发布、不使用正式签名密钥。
+  打包和签名验证不等于实机覆盖验证。
+
 ## 状态转换
 
 - 版本：源版本（tag 或 `tauri.conf.json`）→ `set-version.mjs` 校验 `major.minor.patch` →
@@ -134,8 +165,9 @@ CI 签名密钥存于 GitHub Actions secrets；本地开发证书由用户的 Xc
 - CI：PR 或推送 `main` 触发 `frontend`/`rust`/`smoke`/`playback`，不打包。
   `v*` tag 触发全平台构建；手动打包用 `mode=package` 和 `platforms` 选范围，
   `tag` 留空只上传 Actions 产物，不进入发布任务。
-- 发布：满足上述 tag 条件 → 等待平台 job 结束 → release job 下载已有 artifact 并合并 →
-  读取版本说明 → 创建/更新 GitHub Release。在分支上手动运行且 `tag` 留空不进入发布 job。
+- 发布：预检产生唯一的 `release_tag` 与预发布标记 → 构建与签名 → release job 读取同一标签的
+  版本说明并创建或更新 GitHub Release。预检先校验版本字符格式，手动标签与触发引用冲突则失败；
+  手动运行须明确提供 `v*` 标签、选择全平台并关闭 `quick` 才进入发布任务。
 
 ## 约束与失败行为
 

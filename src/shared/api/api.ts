@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, type Channel } from "@tauri-apps/api/core";
 import { tracePlayback } from "../diagnostics/playbackDiagnostics";
 import { AUTH_EXPIRED_MESSAGE, captureAuthFailure } from "./authFailure";
 import type {
@@ -50,6 +50,22 @@ const SAFE_INLINE_IMAGE = /^data:image\/(?:svg\+xml|png|jpeg|webp|gif)(?:;charse
 /** 封面：经本地协议加载或解码（离线示例的静态 data:image 内联图直接透传）。 */
 export const cover = (url?: string, _w = 480) =>
   !url ? "" : SAFE_INLINE_IMAGE.test(url) ? url : `${LOCAL}/img?u=${encodeURIComponent(url)}`;
+
+/** 按优先顺序生成去重后的封面候选 URL 列表，主地址失败时依次尝试备选地址。 */
+export function coverCandidates(src?: string, fallbacks?: readonly string[], raw = false): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of [src, ...(fallbacks ?? [])]) {
+    const trimmed = typeof item === "string" ? item.trim() : "";
+    if (!trimmed) continue;
+    const resolved = raw ? trimmed : cover(trimmed);
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
 
 /** 播放列表：经本地协议改写分片地址，规避 CORS 与防盗链。 */
 export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(url)}`;
@@ -311,6 +327,14 @@ export const api = {
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: (opts?: { edition?: "tv"; currentVersion?: string }) =>
     call<UpdateInfo>("check_update", opts),
+  downloadAndroidUpdate: (expectedTag: string, onProgress: Channel<{ phase: string; percent: number | null }>) =>
+    invoke<{ ok: boolean }>("download_android_update", { expectedTag, onProgress }),
+  cancelAndroidUpdate: () => invoke<void>("cancel_android_update"),
+  desktopUpdateCapability: () => invoke<DesktopUpdateCapability | null>("desktop_update_capability"),
+  reserveDesktopUpdate: () => invoke<{ attemptId: number }>("reserve_desktop_update"),
+  installDesktopUpdate: (expectedTag: string, attemptId: number, onProgress: Channel<DesktopUpdateProgress>) =>
+    invoke<{ ok: boolean; restartRequired: boolean }>("install_desktop_update", { expectedTag, attemptId, onProgress }),
+  cancelDesktopUpdate: (attemptId: number) => invoke<boolean>("cancel_desktop_update", { attemptId }),
   openUrl: (url: string) => call<void>("open_url", { url }),
 };
 
@@ -323,12 +347,19 @@ export type UpdateAsset = {
   sha256?: string | null;
 };
 
+export type DesktopUpdateCapability = { kind: "nsis" | "app" | "deb" | "rpm" } | { pendingRestart: true };
+export type DesktopUpdateProgress = {
+  phase: "connecting" | "downloading" | "verifying" | "installing" | "ready";
+  percent: number | null;
+};
+
 export type UpdateInfo = {
   /** 当前平台对应的安装包；没有就是这次 release 没给本平台出包 */
   asset?: UpdateAsset | null;
   current: string;
   latest: string;
   tag?: string;
+  desktop_update?: boolean;
   has_update: boolean;
   url: string;
   name?: string;

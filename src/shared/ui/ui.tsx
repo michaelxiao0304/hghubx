@@ -1,7 +1,7 @@
 import { Button, Image, Surface } from "./ios/controls";
 import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { cover, platform } from "../api/api";
+import { coverCandidates, platform } from "../api/api";
 import { getFullscreenElement, onFullscreenChange } from "../lib/fullscreen";
 export { Sheet, Modal } from "./ios/overlays";
 import { useToasts } from "../model/store";
@@ -152,25 +152,40 @@ export function ToastHost() {
 }
 
 /* ——— 图片（骨架 + 渐显，自动走本地解密协议） ——— */
-export function Img({ src, alt = "", className = "", eager = false, raw = false, loadingIndicator = false }: {
-  src: string; alt?: string; className?: string; eager?: boolean; raw?: boolean; loadingIndicator?: boolean;
+export function Img({ src, fallbacks, alt = "", className = "", eager = false, raw = false, loadingIndicator = false }: {
+  src: string; fallbacks?: readonly string[]; alt?: string; className?: string; eager?: boolean; raw?: boolean; loadingIndicator?: boolean;
 }) {
-  const url = raw ? src : cover(src);
-  // 每个地址独立持有状态，避免换图后的 effect 把缓存命中的 onLoad 重置掉。
-  return <ImageLoad key={url} url={url} alt={alt} className={className} eager={eager} raw={raw} loadingIndicator={loadingIndicator} />;
+  const urls = coverCandidates(src, fallbacks, raw);
+  // 每个候选列表独立持有状态，避免换图后的 effect 把缓存命中的 onLoad 重置掉。
+  return <ImageLoad key={urls.join("\n")} urls={urls} alt={alt} className={className} eager={eager} raw={raw} loadingIndicator={loadingIndicator} />;
 }
 
-function ImageLoad({ url, alt, className, eager, raw, loadingIndicator }: {
-  url: string; alt: string; className: string; eager: boolean; raw: boolean; loadingIndicator: boolean;
+function ImageLoad({ urls, alt, className, eager, raw, loadingIndicator }: {
+  urls: string[]; alt: string; className: string; eager: boolean; raw: boolean; loadingIndicator: boolean;
 }) {
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
+  const [index, setIndex] = useState(0);
   const [attempt, setAttempt] = useState(0);
-  // Even a valid WebP response can fail in an older WebView's image decoder.
-  const retryUrl = raw || attempt === 0 ? url : `${url}&original=1&r=${attempt}`;
+  const originals = raw ? [] : urls.filter(candidate => !candidate.startsWith("data:"));
+  const candidates = attempt === 0 ? urls : originals;
+  const url = candidates[index] ?? "";
+  const isLast = index >= candidates.length - 1;
+  // 先试源声明的候选地址；若 WebView 无法解码优化图，再从首个候选重试原图。
+  const retryUrl = !url || raw || attempt === 0 ? url : `${url}&original=1&r=${attempt}`;
+  const handleError = () => {
+    if (!isLast) { setIndex(index + 1); return; }
+    const maxRetries = originals.length === 0 ? 0 : urls.length === 1 ? 2 : 1;
+    if (attempt < maxRetries) {
+      setAttempt(attempt + 1);
+      setIndex(0);
+      return;
+    }
+    setErr(true);
+  };
   useEffect(() => {
     if (!err || raw || !url) return;
-    const retry = () => { setAttempt(0); setErr(false); };
+    const retry = () => { setIndex(0); setAttempt(0); setErr(false); };
     window.addEventListener("online", retry);
     window.addEventListener("hg:proxy-changed", retry);
     window.addEventListener("hg:line-changed", retry);
@@ -188,7 +203,7 @@ function ImageLoad({ url, alt, className, eager, raw, loadingIndicator }: {
       {(!url || err) && <div className="ios-image-error" role="img" aria-label={alt || tr("封面暂不可用")}>{loadingIndicator ? tr("封面暂不可用") : "HG"}</div>}
       {url && <Image src={retryUrl} alt={alt} loading={eager ? "eager" : "lazy"}
         onLoad={() => { setOk(true); setErr(false); }}
-        onError={() => { if (!raw && attempt < 2) setAttempt(attempt + 1); else setErr(true); }}
+        onError={handleError}
         className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />}
     </div>
   );
