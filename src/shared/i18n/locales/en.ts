@@ -1118,6 +1118,8 @@ const en: Record<string, string> = {
   "正在安装更新…": "Installing the update…",
   "重新检查": "Check again",
   "最新版本已变化，请重新检查更新": "The latest version changed. Check again for updates.",
+  "快退 10 秒": "Rewind 10 seconds",
+  "快进 10 秒": "Forward 10 seconds",
 };
 
 export default en;

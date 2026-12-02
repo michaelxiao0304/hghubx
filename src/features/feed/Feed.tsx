@@ -116,7 +116,7 @@ export default function Feed({
   const { idle, setIdle, wake, arm, phase, fadeOpacity, stageProps } = useFsIdle(isDesktop, fs, store.fsIdleSecs, store.idleControlsTransparency,
     playerRootRef, !active || paused || waiting || !duration || !!err || controlsLocked || barScrubbing || !!panel || tagMenu || searching);
   useHomeNavIdle(!isDesktop && mode === "home" && active && effectiveVideoIds.length > 0, phase, fadeOpacity, arm);
-  const chromeIdle = idle || phase === "hidden";
+  const chromeIdle = idle || phase === "hidden" || controlsLocked;
 
   const isItemAllowed = useCallback((id: number | undefined) => {
     if (!filtering) return true;
@@ -127,11 +127,11 @@ export default function Feed({
   }, [filtering, accountScope, store.lineEpoch, kind, checked, posts, details, blockReason]);
 
   const {
-    progress, idsRef, index, renderIndex, fullscreen, vpLandscape, portraitFit, setPortraitFit,
+    progress, idsRef, index, renderIndex, fullscreen, vpLandscape, duo, orientTransition, portraitFit, setPortraitFit,
     onScroll, go, stepDir, canStep, desktopNext, toggleFull, enterFs, exitFs, requestLandscapeOrientation,
   } = useFeedViewport({
     playerRootRef, boxRef, videoRef, pinchRef, videoIds, effectiveVideoIds, startIndex, mode, kind, active,
-    isItemAllowed, isDesktop, fs, setFs, setClean, paused, wake, swipeEp, progressOptions: {scope: accountScope, history: store.history, save: addHistory, startEp, startTime},
+    isItemAllowed, isDesktop, iosDuoEnabled: store.platform === "ios", fs, setFs, setClean, paused, wake, swipeEp, progressOptions: {scope: accountScope, history: store.history, save: addHistory, startEp, startTime},
     details, canSelectEpisodes: capabilities.detail.episodes, setPanel, onNearEnd, toast,
   });
 
@@ -557,11 +557,16 @@ export default function Feed({
     </div>;
   }
 
+  const duoDocked = !isDesktop && !fs && (duo.splitMode === "side-third" || duo.splitMode === "side-half") && !!panel && panel !== "more";
+  const duoSeated = !isDesktop && !fs && duo.splitMode === "seated";
   return (
     <div
       ref={playerRootRef}
-      className={`hg-player-ui ${rotated ? "fs-landscape" : (!isDesktop && fs ? "fs-immersive" : "absolute inset-0")} overflow-hidden bg-black player-root ${controlsLocked ? "is-locked" : ""} ${isDesktop ? "player-surface" : ""} ${theater ? "is-theater" : ""} ${isDesktop && chromeIdle ? "is-idle" : ""}`}
+      className={`hg-player-ui ${rotated ? "fs-landscape" : (!isDesktop && fs ? "fs-immersive" : "absolute inset-0")} overflow-hidden bg-black player-root ${controlsLocked ? "is-locked" : ""} ${isDesktop ? "player-surface" : ""} ${theater ? "is-theater" : ""} ${isDesktop && chromeIdle && !controlsLocked ? "is-idle" : ""}`}
       data-clean={clean}
+      data-duo-docked={duoDocked || undefined}
+      data-duo-seated={duoSeated || undefined}
+      data-orient-transition={orientTransition !== "idle" ? orientTransition : undefined}
       inert={!active || undefined}
       aria-hidden={!active || undefined}
       {...stageProps}>
@@ -574,8 +579,8 @@ export default function Feed({
         )}
 
         <div ref={boxRef} onScroll={onScroll}
-          className={`absolute inset-y-0 left-0 no-bar ${fs || fullscreen ? "overflow-hidden" : "overflow-y-scroll snap-y snap-mandatory overscroll-y-contain"}`}
-          style={{ right: isDesktop && panel ? 372 : 0, transition: "right .3s cubic-bezier(.2,0,0,1)" }}>
+          className={`absolute inset-y-0 left-0 no-bar ${fs || fullscreen ? "overflow-hidden" : orientTransition !== "idle" ? "overflow-y-scroll overscroll-y-contain" : "overflow-y-scroll snap-y snap-mandatory overscroll-y-contain"}`}
+          style={{ right: isDesktop && panel ? 372 : duoDocked ? (duo.hingeGap > 0 ? `calc(${duo.dockWidth} + ${duo.hingeGap}px)` : duo.dockWidth) : 0, bottom: duoSeated ? `calc(100% - ${duo.topStageHeight})` : 0, transition: orientTransition !== "idle" ? "none" : "right var(--duo-dock-motion, .3s cubic-bezier(.2,0,0,1)), bottom .28s cubic-bezier(.22,1,.36,1)" }}>
           {effectiveVideoIds.map((vid, i) => {
             const isActive = i === index;
             const sectionClass = `${(fs || fullscreen) && !isActive ? "hidden" : "relative w-full h-full"} snap-start snap-always overflow-hidden`;

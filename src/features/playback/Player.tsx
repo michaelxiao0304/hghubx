@@ -142,7 +142,7 @@ export default function Player({
 
           {active && <PlaybackFeedback error={errMsg} waiting={showWaiting || !!loadingStatus} status={loadingStatus} onRetry={retry} />}
 
-          {!playing && !waiting && !loadingStatus && !errMsg && (
+          {!playing && !waiting && !loadingStatus && !errMsg && !controlsLocked && (
             <Button onClick={toggle} aria-label={tr("播放")}
               className="absolute inset-0 flex items-center justify-center">
               <span className="w-16 h-16 rounded-full bg-black/45 backdrop-blur-sm flex items-center justify-center elev-2 pressable">
@@ -151,7 +151,7 @@ export default function Player({
             </Button>
           )}
 
-          {controls && (
+          {controls && !controlsLocked && (
             <div className="player-inline-controls" role="group" aria-label={tr("播放控制")}>
               <div className="post-player-seek-row">
                 <div className="post-player-seek-wrap">
