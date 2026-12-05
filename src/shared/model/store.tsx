@@ -6,6 +6,7 @@ import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "..
 import type { User } from "../api/types";
 import { readStorage, writeAppStorage, STORAGE_KEYS } from "../storage/storage";
 import { pickGuestData, useAccountData, type GuestData } from "./accountData";
+import { normalizeHiddenPlaybackButtons, type PlaybackButton } from "./playbackControls";
 import { runSilentSourceUpdate } from "./sourceAutoUpdate";
 import { tr } from "../i18n";
 
@@ -127,6 +128,8 @@ type Persist = GuestData & {
   skipOutroSecs: number;
   /** Mobile long-press left-half slow motion (0.5x); default false = whole-screen fast hold. */
   holdSlowEnabled: boolean;
+  /** Mobile Feed controls hidden from the on-screen chrome (`settings` is always visible). */
+  hiddenPlaybackButtons: PlaybackButton[];
   /** OLED burn-in protection: pixel shift on static UI and dimming when paused/idle. */
   oledGuard: boolean;
 };
@@ -137,7 +140,7 @@ const DEFAULTS: Persist = {
   muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: true,
   balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard",
   idleControlsTransparency: 60,
-  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, oledGuard: false,
+  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
 };
 
 function clampSkipSecs(raw: unknown): number {
@@ -188,7 +191,8 @@ function loadPersist(): Persist {
       try { localStorage.setItem(STORAGE_KEYS.swipeEp, "1"); } catch { /* ignore */ }
       return DEFAULTS;
     }
-    const p = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Persist>) };
+    const saved = JSON.parse(raw) as Partial<Persist> | null;
+    const p = { ...DEFAULTS, ...saved };
     // 只在启动时应用；本次使用中取消静音不会关闭此偏好。
     const muteOnStartup = p.muteOnStartup !== false;
     /* 1.2.9 起上下划默认就是切集。老配置里 swipeEp 存的 false 是当年的默认值，
@@ -209,9 +213,22 @@ function loadPersist(): Persist {
     const skipIntroSecs = clampSkipSecs(p.skipIntroSecs);
     const skipOutroSecs = clampSkipSecs(p.skipOutroSecs);
     const holdSlowEnabled = p.holdSlowEnabled === true;
+    const hiddenPlaybackButtons = normalizeHiddenPlaybackButtons(p.hiddenPlaybackButtons);
     const oledGuard = p.oledGuard === true;
     const idleControlsTransparency = normalizeIdleControlsTransparency(p.idleControlsTransparency);
-    return { ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, balanceVolume, fsIdleSecs, idleControlsTransparency, startupTab, ambientGlow, enhanceMode, enhanceStrength, skipIntroSecs, skipOutroSecs, holdSlowEnabled, oledGuard, history: normalizeHistory(p.history) };
+    // Drop removed playback-wheel keys on upgrade while preserving all user data and preferences.
+    const {
+      playbackWheelEnabled: _pwe,
+      playbackWheel: _pw,
+      playbackWheelLandscape: _pwl,
+      playbackWheelSplit: _pws,
+      playbackWheelTransparency: _pwt,
+      playbackWheelHaptics: _pwh,
+      playbackWheelSize: _pwz,
+      playbackWheelEdgeMode: _pwem,
+      ...rest
+    } = p as Persist & Record<string, unknown>;
+    return { ...rest, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, balanceVolume, fsIdleSecs, idleControlsTransparency, startupTab, ambientGlow, enhanceMode, enhanceStrength, skipIntroSecs, skipOutroSecs, holdSlowEnabled, hiddenPlaybackButtons, oledGuard, history: normalizeHistory(p.history) };
   } catch {
     return DEFAULTS;
   }
@@ -301,6 +318,7 @@ type Store = {
   skipIntroSecs: number; setSkipIntroSecs: (secs: number) => void;
   skipOutroSecs: number; setSkipOutroSecs: (secs: number) => void;
   holdSlowEnabled: boolean; setHoldSlowEnabled: (on: boolean) => void;
+  hiddenPlaybackButtons: PlaybackButton[]; setHiddenPlaybackButtons: (buttons: PlaybackButton[]) => void;
   oledGuard: boolean; setOledGuard: (on: boolean) => void;
   /** Test-only override for the super-resolution canvas size. */
   srTestScale: SuperResolutionTestScale; setSrTestScale: (scale: SuperResolutionTestScale) => void;
@@ -538,13 +556,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (snap && typeof snap === "object" && Array.isArray(snap.sources)) {
           const nextSourceId =
             snap.sources.find((s) => s.active)?.id ??
-            snap.activeSourceId ??
-            null;
+            (snap.activeSourceId
+              ? snap.sources.find((s) => s.id === snap.activeSourceId)?.id ?? null
+              : null);
           const prevSourceId = loadedSourceIdRef.current;
           loadedSourceIdRef.current = nextSourceId;
           const sourceChanged = prevSourceId !== undefined && prevSourceId !== nextSourceId;
           const shouldBump = pendingEpochBumpRef.current || sourceChanged;
           pendingEpochBumpRef.current = false;
+          accountRef.current.setGuestSource(nextSourceId);
           setSourceState(snap);
           if (shouldBump) {
             if (!sourceChanged) readBootRef.current();
@@ -552,12 +572,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         } else {
           pendingEpochBumpRef.current = false;
+          accountRef.current.setGuestSource(null);
           setSourceState("unsupported");
         }
       })
       .catch(() => {
         if (!mountedRef.current || req !== sourceReqRef.current) return;
         pendingEpochBumpRef.current = false;
+        accountRef.current.setGuestSource(null);
         setSourceState("unsupported");
       });
   }, []);
@@ -641,15 +663,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const account = accountRef.current;
     const generation = account.generation();
     account.setGuestSource(activeSource?.id ?? null);
+    account.setAccountEnabled(capabilities.account);
     if (prevSourceIdRef.current === undefined && account.generation() !== generation) {
       readBootRef.current();
     }
-  }, [activeSource?.id]);
+  }, [activeSource?.id, capabilities.account]);
   useEffect(() => {
     if (sourceState === null) return;
     const nextId = activeSource?.id ?? null;
     if (prevSourceIdRef.current !== undefined && prevSourceIdRef.current !== nextId) {
-      setStack([]);
+      setStack((s) => {
+        const kept = s.filter((p) => p.kind === "settings");
+        return kept.length === s.length ? s : kept;
+      });
       // Run app_boot AFTER useLayoutEffect has updated guestSourceId & generation,
       // so setGuestSource cannot invalidate restoreSession when switching back to a logged-in source.
       readBootRef.current();
@@ -936,6 +962,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setHoldSlowEnabled = useCallback((on: boolean) => {
     setP((s) => ({ ...s, holdSlowEnabled: on }));
   }, []);
+  const setHiddenPlaybackButtons = useCallback((buttons: PlaybackButton[]) => {
+    const hiddenPlaybackButtons = normalizeHiddenPlaybackButtons(buttons);
+    setP((s) => ({ ...s, hiddenPlaybackButtons }));
+  }, []);
   const setOledGuard = useCallback((on: boolean) => {
     setP((s) => ({ ...s, oledGuard: on }));
   }, []);
@@ -972,6 +1002,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     skipIntroSecs: p.skipIntroSecs, setSkipIntroSecs,
     skipOutroSecs: p.skipOutroSecs, setSkipOutroSecs,
     holdSlowEnabled: p.holdSlowEnabled, setHoldSlowEnabled,
+    hiddenPlaybackButtons: p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     oledGuard: p.oledGuard, setOledGuard,
     srTestScale, setSrTestScale,
     srTestDetailGain, setSrTestDetailGain,
@@ -985,7 +1016,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState,
   }), [theme, themePreference, setTheme, tab, setTab, stack, push, openRootPage, pop, user, loginOpen, logout,
     p, account, setIdleControlsTransparency,
-    setMuted, setMuteOnStartup, setSwipeEp, setPreferHevc, setBalanceVolume, setFsIdleSecs, setStartupTab, setAmbientGlow, setEnhanceMode, setEnhanceStrength, setSkipIntroSecs, setSkipOutroSecs, setHoldSlowEnabled, setOledGuard, srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask, setVolume, addSearch, removeSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
+    setMuted, setMuteOnStartup, setSwipeEp, setPreferHevc, setBalanceVolume, setFsIdleSecs, setStartupTab, setAmbientGlow, setEnhanceMode, setEnhanceStrength, setSkipIntroSecs, setSkipOutroSecs, setHoldSlowEnabled, setHiddenPlaybackButtons, setOledGuard, srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask, setVolume, addSearch, removeSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
     toast, lineEpoch, sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

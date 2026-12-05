@@ -159,15 +159,28 @@ export function useInlinePlayerFullscreen({ active, src, scopeKey, videoRef, act
     });
   }, [active, fallback, host, src, videoRef]);
 
+  const lockedOrientationRef = useRef(false);
   const full = active && (fallback || nativeFull);
   useEffect(() => {
     if (!isMobile || !full) return;
     setMobileImmersive(true);
-    let locked = false;
+    return () => {
+      setMobileImmersive(false);
+      if (lockedOrientationRef.current) {
+        lockedOrientationRef.current = false;
+        setMobileOrientation(false);
+      }
+    };
+  }, [full]);
+
+  useEffect(() => {
+    if (!isMobile || !full) return;
     const syncOrientation = () => {
       const v = videoRef.current;
       if (!v || v.videoHeight <= 0 || v.videoWidth <= v.videoHeight) return;
-      locked = true;
+      if (lockedOrientationRef.current) return;
+      if (typeof window !== "undefined" && window.innerWidth > window.innerHeight) return;
+      lockedOrientationRef.current = true;
       setMobileOrientation(true);
     };
     syncOrientation();
@@ -175,8 +188,6 @@ export function useInlinePlayerFullscreen({ active, src, scopeKey, videoRef, act
     v?.addEventListener("loadedmetadata", syncOrientation);
     return () => {
       v?.removeEventListener("loadedmetadata", syncOrientation);
-      setMobileImmersive(false);
-      if (locked) setMobileOrientation(false);
     };
   }, [full, src, videoRef]);
 

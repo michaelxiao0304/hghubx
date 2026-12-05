@@ -9,7 +9,7 @@
    应用语义色映射：颜色与控件样式由 ios.css 统一维护
    =================================================================== */
 @theme inline {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Roboto", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
   --color-canvas: var(--p-canvas);
   --color-bg: var(--p-bg);
   --color-s1: var(--p-s1);
@@ -34,10 +34,6 @@
   --color-blue: var(--p-primary);
   --color-danger: var(--p-danger);
   --color-on-danger: var(--p-on-danger);
-}
-
-:root.use-system-font {
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
 }
 
 @layer legacy {
@@ -213,6 +209,7 @@ input[type="range"].hg-range::-webkit-slider-thumb { -webkit-appearance: none; w
 .plat-macos .win-titlebar { padding-left: 84px; }
 .plat-macos .win-titlebar.is-native-fs { padding-left: 14px; }
 .plat-android .win-main,
+.plat-harmony .win-main,
 .plat-ios .win-main { background: var(--p-bg); overflow: hidden; }
 .win-page-in { animation: kf-page-in .26s cubic-bezier(.2,0,0,1) both; }
 .win-page-out { animation: kf-page-out .2s ease-in both; }
@@ -321,7 +318,8 @@ input[type="range"].hg-range::-webkit-slider-thumb { -webkit-appearance: none; w
 .desktop-controls, .player-inline-controls { text-shadow: 0 1px 3px rgba(0,0,0,.8); }
 .desktop-control-row svg, .player-inline-controls svg { filter: drop-shadow(0 1px 2px rgba(0,0,0,.75)); }
 .desktop-controls.is-hidden { opacity: 0; pointer-events: none; }
-.playback-unlock { color: rgba(255,255,255,.38); background: rgba(0,0,0,.12); transition: color .2s, background .2s, box-shadow .2s; }
+.playback-unlock { color: rgba(255,255,255,.38); background: rgba(0,0,0,.12); transition: opacity .2s, color .2s, background .2s, box-shadow .2s; }
+.playback-unlock.is-hidden:not(:focus):not(:focus-visible) { opacity: 0; pointer-events: none; }
 .playback-unlock:hover, .playback-unlock:focus-visible, .playback-unlock.is-nudged { color: rgba(255,255,255,.95); background: rgba(0,0,0,.52); box-shadow: 0 0 0 2px rgba(255,255,255,.28); }
 .player-root.is-locked [inert] button,
 .player-root.is-locked .desktop-controls,

@@ -13,7 +13,7 @@
 
 ## 降级与检查
 
-减少动态效果时关闭过渡；减少透明度、提高对比度或不支持 backdrop-filter 时，核心玻璃面板使用实色背景。没有依赖持续渲染的 canvas 动效。
+减少动态效果时关闭过渡；减少透明度、提高对比度或不支持 backdrop-filter 时，核心玻璃面板使用实色背景。界面材质与导航控件本身不依赖持续渲染的 canvas 动效（播放表面的「微光效果」与「画面增强」画布属于播放子系统，见 [playback.md](../subsystems/playback.md)）。
 
 运行 `pnpm build`，并执行现有播放、加载、诊断复制和存储迁移回归。浏览器安装使用 `pnpm exec playwright-core install chromium`；可通过 `BROWSER_EXECUTABLE` 指定本机浏览器。报告和截图写入忽略目录 `test-results/`。
 
@@ -25,9 +25,9 @@
 
 移动播放器的首击现在立即切换净屏；230ms 只保留为第二击识别窗口，第二击恢复首击前的界面并切换播放。页面失活、锁定和切集时清理手势计时器。
 
-隐藏标签页使用 display:none 保留组件状态并停止参与布局；去除封面徽章的逐项 backdrop-filter 及弹层背景的重复模糊。底栏选中层通过 transform 移动，避免逐帧更新 left；首页片单 ID 在内容未变化时复用，重复点击当前标签不再创建空导航栈。
+隐藏标签页与被覆盖栈页通过 `.ios-tab-pane-hidden` / `.ios-layer-hidden`（`visibility: hidden; content-visibility: hidden; contain: strict`）保留组件状态并跳过绘制与布局；去除封面徽章的逐项 backdrop-filter 及弹层背景的重复模糊。底栏选中层通过 transform 移动，避免逐帧更新 left；首页片单 ID 在内容未变化时复用，重复点击当前标签不再创建空导航栈。
 
-按钮按下反馈 55ms；分段选择、标签页和页面进入采用约 320–420ms 的轻微回弹，弹层保留约 150–180ms 的快速退出。减少动态效果设置关闭回弹。开关使用主题蓝轨道、金属高光滑块与勾选状态，保留 role=switch 与44px触摸区域。
+按钮按下反馈 55ms；分段选择滑块（260ms）、标签页切换（160ms）和页面进入（180ms）统一采用无过冲的 `--motion-glide` 缓动，弹层保留约 150–180ms 的快速退出，减少动态效果设置关闭过渡。开关遵循墨水主题强调色 `--p-primary`（深色 `#f4f1eb`／浅色 `#191919`），保留 `role="switch"` 与 44px 触摸区域。
 
 历史本地 IPC fixture（Chromium 开发构建、4倍 CPU 降速）记录点击到两个动画帧时间中位数 130.9→119.6ms、P95 167.4→153.2ms（原基准脚本已随测试精简移除）；另有真实 Feed 手势回归（`pnpm test:playback --scenarios gesture`）记录首击22ms，去掉了原先固定230ms的等待。实际设备、数据量和网络不同，仍需设备复核。
 

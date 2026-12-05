@@ -1,0 +1,535 @@
+//! Direct-media byte-range passthrough for `/seg` requests.
+//!
+//! HLS segments and small assets stay in `KEY_CACHE` / `SEG_CACHE`. When an
+//! uncached non-playlist resource is requested with a single HTTP `Range`
+//! header (such as direct MP4 playback), this module forwards a bounded byte
+//! window upstream using the same strict target checks, DNS pinning, manual
+//! redirects and DoH fallback as `net::edge`, returning `206 Partial Content`
+//! without buffering the entire media file into memory.
+
+use crate::media::{
+    is_cached_segment, load_segment, proxy_err_status, respond, segment_response,
+    PROXIED_MEDIA_CACHE_CONTROL,
+};
+use crate::net::{
+    base, client_for_dns, err_text, heal_client, mark_public_dns, prefers_public_dns,
+};
+use crate::network_policy;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tauri::http::{HeaderValue, Response};
+
+/// Maximum byte window requested per upstream `Range` call (2 MiB).
+const MAX_RANGE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Extra safety margin above `MAX_RANGE_CHUNK_BYTES` when reading a 206 body.
+const MAX_RANGE_RESPONSE_BYTES: usize = MAX_RANGE_CHUNK_BYTES + 64 * 1024;
+/// Ceiling when an upstream ignores `Range` and replies with a full `200 OK`.
+const MAX_FULL_FALLBACK_BYTES: usize = 64 * 1024 * 1024;
+/// Keep total fetch+retry wall-clock strictly below Android wry's 30s channel timeout.
+const WALL_DEADLINE_SECS: u64 = 22;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UpstreamRange {
+    header: String,
+    starts_at_zero: bool,
+}
+
+enum RangeOutcome {
+    Partial {
+        ctype: Option<String>,
+        content_range: String,
+        bytes: Vec<u8>,
+    },
+    Unsatisfiable {
+        content_range: String,
+    },
+    FullBody {
+        ctype: Option<String>,
+        bytes: Vec<u8>,
+    },
+    FallbackToSegment,
+}
+
+enum RangeError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl RangeError {
+    fn text(&self) -> &str {
+        match self {
+            Self::Retryable(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+fn looks_like_playlist_url(url: &str) -> bool {
+    let path = url::Url::parse(url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| url.split('?').next().unwrap_or(url).to_ascii_lowercase());
+    path.ends_with(".m3u8") || path.ends_with(".m3u")
+}
+
+fn looks_like_playlist_prefix(bytes: &[u8]) -> bool {
+    const PLAIN: &[u8] = b"#EXTM3U";
+    const BOM: &[u8] = b"\xef\xbb\xbf#EXTM3U";
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.starts_with(PLAIN) || bytes.starts_with(BOM) {
+        return true;
+    }
+    bytes.len() < BOM.len() && (PLAIN.starts_with(bytes) || BOM.starts_with(bytes))
+}
+
+fn is_playlist_mime(ctype: Option<&str>) -> bool {
+    ctype.is_some_and(|v| v.to_ascii_lowercase().contains("mpegurl"))
+}
+
+fn infer_mime(url: &str, ctype: Option<&str>) -> String {
+    if let Some(value) = ctype.map(str::trim).filter(|s| !s.is_empty()) {
+        return value.to_string();
+    }
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".ts") {
+        "video/mp2t".into()
+    } else if path.ends_with(".m4s") || path.ends_with(".mp4") || path.ends_with(".m4v") {
+        "video/mp4".into()
+    } else if path.ends_with(".webm") {
+        "video/webm".into()
+    } else if path.ends_with(".mov") {
+        "video/quicktime".into()
+    } else if path.ends_with(".ogv") {
+        "video/ogg".into()
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        None
+    } else {
+        s.parse().ok()
+    }
+}
+
+fn parse_and_clamp_range(raw: &str) -> Option<UpstreamRange> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (first, last) = spec.split_once('-')?;
+    let max_window = MAX_RANGE_CHUNK_BYTES as u64;
+    if first.is_empty() {
+        let suffix = parse_u64_digits(last)?;
+        if suffix == 0 || suffix > max_window {
+            return None;
+        }
+        return Some(UpstreamRange {
+            header: format!("bytes=-{suffix}"),
+            starts_at_zero: false,
+        });
+    }
+    let start = parse_u64_digits(first)?;
+    let max_end = start.saturating_add(max_window - 1);
+    let end = if last.is_empty() {
+        max_end
+    } else {
+        let requested = parse_u64_digits(last)?;
+        if requested < start {
+            return None;
+        }
+        requested.min(max_end)
+    };
+    Some(UpstreamRange {
+        header: format!("bytes={start}-{end}"),
+        starts_at_zero: start == 0,
+    })
+}
+
+fn parse_content_range_len(header: &str) -> Option<u64> {
+    let trimmed = header.trim();
+    if !trimmed.is_ascii() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    trimmed.get(..6).filter(|p| p.eq_ignore_ascii_case("bytes "))?;
+    let body = trimmed[6..].trim();
+    let (span, total) = body.split_once('/')?;
+    let (first_s, last_s) = span.split_once('-')?;
+    let first = parse_u64_digits(first_s)?;
+    let last = parse_u64_digits(last_s)?;
+    if last < first {
+        return None;
+    }
+    if total != "*" {
+        let complete = parse_u64_digits(total)?;
+        if last >= complete {
+            return None;
+        }
+    }
+    last.checked_sub(first)?.checked_add(1)
+}
+
+fn sanitize_unsatisfiable_range(header: Option<&str>) -> String {
+    if let Some(raw) = header {
+        let trimmed = raw.trim();
+        if trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {
+            let rest = trimmed[6..].trim();
+            if let Some(total) = rest.strip_prefix("*/").and_then(parse_u64_digits) {
+                return format!("bytes */{total}");
+            }
+        }
+    }
+    "bytes */0".into()
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500..=599)
+}
+
+fn is_retryable_error(error: &str) -> bool {
+    !matches!(
+        crate::playback_log::error_kind(error),
+        "https_downgrade_denied"
+            | "private_address_denied"
+            | "target_policy_denied"
+            | "redirect_error"
+    )
+}
+
+async fn send_range_attempt(
+    raw: &str,
+    range_header: &str,
+    referer: Option<&str>,
+    public_dns: bool,
+    timeout: Duration,
+) -> Result<reqwest::Response, RangeError> {
+    let inner = tokio::time::timeout(timeout, async {
+        let mut next = network_policy::parse_target(raw).map_err(RangeError::Fatal)?;
+        for hop in 0..=5 {
+            let (target, http) = client_for_dns(next.as_str(), public_dns)
+                .await
+                .map_err(|e| {
+                    if is_retryable_error(&e) {
+                        RangeError::Retryable(e)
+                    } else {
+                        RangeError::Fatal(e)
+                    }
+                })?;
+            let mut request = http
+                .get(target.clone())
+                .timeout(timeout)
+                .header(reqwest::header::RANGE, range_header)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if let Some(value) = referer {
+                request = request.header(reqwest::header::REFERER, value);
+            }
+            let response = request.send().await.map_err(|e| {
+                let text = err_text(&e);
+                if is_retryable_error(&text) {
+                    RangeError::Retryable(text)
+                } else {
+                    RangeError::Fatal(text)
+                }
+            })?;
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
+            }
+            if hop == 5 {
+                return Err(RangeError::Fatal("重定向次数超过限制".into()));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .ok_or_else(|| RangeError::Fatal("重定向缺少有效 Location".into()))?;
+            next = network_policy::redirect_target(&target, location).map_err(RangeError::Fatal)?;
+        }
+        Err(RangeError::Fatal("重定向次数超过限制".into()))
+    })
+    .await;
+    match inner {
+        Ok(result) => result,
+        Err(_) => Err(RangeError::Retryable("请求超时".into())),
+    }
+}
+
+async fn fetch_range_once(
+    url: &str,
+    req_range: &UpstreamRange,
+    resource: &str,
+    attempt: u32,
+    public_dns: bool,
+    deadline: Instant,
+) -> Result<RangeOutcome, RangeError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_secs(2) {
+        return Err(RangeError::Retryable("请求超时".into()));
+    }
+    let attempt_timeout = remaining.min(Duration::from_secs(11));
+    let base_origin = base();
+    let initial_target = url::Url::parse(url).ok();
+    let referer = crate::media_referer::initial_referer(&base_origin, initial_target.as_ref());
+    let mut resp = send_range_attempt(
+        url,
+        &req_range.header,
+        referer.as_deref(),
+        public_dns,
+        attempt_timeout,
+    )
+    .await?;
+    if crate::media_referer::can_retry_without_referer(
+        &base_origin,
+        Some(resp.url()),
+        referer.is_some(),
+        resp.status().as_u16(),
+    ) {
+        crate::playback_log::record(
+            "network.referer_fallback",
+            json!({"resource": resource, "attempt": attempt}),
+        );
+        let retry_remaining = deadline.saturating_duration_since(Instant::now());
+        if retry_remaining >= Duration::from_secs(2) {
+            let retry_timeout = retry_remaining.min(Duration::from_secs(11));
+            let retry_resp =
+                send_range_attempt(url, &req_range.header, None, public_dns, retry_timeout).await?;
+            if retry_resp.status().is_success() {
+                crate::media_referer::remember_no_referer(&base_origin, initial_target.as_ref());
+                crate::media_referer::remember_no_referer(&base_origin, Some(retry_resp.url()));
+            }
+            resp = retry_resp;
+        }
+    } else if referer.is_none() && resp.status().as_u16() == 403 {
+        crate::media_referer::forget_no_referer(&base_origin, initial_target.as_ref());
+        crate::media_referer::forget_no_referer(&base_origin, Some(resp.url()));
+    }
+    let status = resp.status().as_u16();
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    if status == 416 {
+        let cr = sanitize_unsatisfiable_range(
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+        );
+        return Ok(RangeOutcome::Unsatisfiable { content_range: cr });
+    }
+
+    if status == 206 {
+        if is_playlist_mime(ctype.as_deref()) {
+            return Ok(RangeOutcome::FallbackToSegment);
+        }
+        let Some(content_range) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+        else {
+            return Ok(RangeOutcome::FallbackToSegment);
+        };
+        let Some(expected_len) = parse_content_range_len(&content_range) else {
+            return Ok(RangeOutcome::FallbackToSegment);
+        };
+        if expected_len > MAX_RANGE_RESPONSE_BYTES as u64 {
+            return Err(RangeError::Fatal("上游分片响应超出安全上限".into()));
+        }
+        let mut bytes = Vec::with_capacity((expected_len as usize).min(MAX_RANGE_CHUNK_BYTES));
+        let body_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(2));
+        tokio::time::timeout(body_budget, async {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| RangeError::Retryable(err_text(&e)))? {
+                if bytes.len() + chunk.len() > MAX_RANGE_RESPONSE_BYTES {
+                    return Err(RangeError::Fatal("上游分片响应超出安全上限".into()));
+                }
+                crate::media_stats::record_rx(chunk.len() as u64);
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok::<(), RangeError>(())
+        })
+        .await
+        .map_err(|_| RangeError::Retryable("请求超时".into()))??;
+
+        if bytes.len() as u64 != expected_len {
+            return Err(RangeError::Retryable("分片响应不完整".into()));
+        }
+        if req_range.starts_at_zero && looks_like_playlist_prefix(&bytes) {
+            return Ok(RangeOutcome::FallbackToSegment);
+        }
+        return Ok(RangeOutcome::Partial {
+            ctype,
+            content_range,
+            bytes,
+        });
+    }
+
+    if status == 200 {
+        if is_playlist_mime(ctype.as_deref()) {
+            return Ok(RangeOutcome::FallbackToSegment);
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_FULL_FALLBACK_BYTES as u64)
+        {
+            return Err(RangeError::Fatal("媒体文件过大且上游不支持 Range 分段读取".into()));
+        }
+        let cap = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(0, |n| n.min(4 * 1024 * 1024));
+        let mut bytes = Vec::with_capacity(cap);
+        let body_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(2));
+        tokio::time::timeout(body_budget, async {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| RangeError::Retryable(err_text(&e)))? {
+                if bytes.len() + chunk.len() > MAX_FULL_FALLBACK_BYTES {
+                    return Err(RangeError::Fatal("媒体文件过大且上游不支持 Range 分段读取".into()));
+                }
+                crate::media_stats::record_rx(chunk.len() as u64);
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok::<(), RangeError>(())
+        })
+        .await
+        .map_err(|_| RangeError::Retryable("请求超时".into()))??;
+        return Ok(RangeOutcome::FullBody { ctype, bytes });
+    }
+
+    let msg = format!("HTTP {}", resp.status());
+    if is_retryable_status(status) {
+        Err(RangeError::Retryable(msg))
+    } else {
+        Err(RangeError::Fatal(msg))
+    }
+}
+
+fn build_partial_response(mime: &str, content_range: &str, bytes: Vec<u8>) -> Response<Vec<u8>> {
+    let mut resp = respond(206, mime, bytes, PROXIED_MEDIA_CACHE_CONTROL);
+    resp.headers_mut()
+        .insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(content_range) {
+        resp.headers_mut().insert("Content-Range", value);
+    }
+    resp
+}
+
+fn build_unsatisfiable_response(content_range: &str) -> Response<Vec<u8>> {
+    let mut resp = respond(416, "text/plain", Vec::new(), "no-store");
+    resp.headers_mut()
+        .insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(content_range) {
+        resp.headers_mut().insert("Content-Range", value);
+    }
+    resp
+}
+
+async fn try_range(url: &str, range: Option<&str>, origin: &str, refresh: bool) -> Option<Response<Vec<u8>>> {
+    let raw_range = range?;
+    if is_cached_segment(url) || looks_like_playlist_url(url) {
+        return None;
+    }
+    let req_range = parse_and_clamp_range(raw_range)?;
+    crate::media_prefetch::on_segment_access(url);
+
+    let parsed = url::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .unwrap_or("")
+        .to_string();
+    let public_dns = AtomicBool::new(prefers_public_dns(&host));
+    let deadline = Instant::now() + Duration::from_secs(WALL_DEADLINE_SECS);
+    let resource = crate::playback_log::resource_id(url);
+
+    let mut last_err = String::from("network error");
+    for attempt in 0u32..3 {
+        let using_public_dns = public_dns.load(Ordering::Relaxed);
+        match fetch_range_once(
+            url,
+            &req_range,
+            &resource,
+            attempt + 1,
+            using_public_dns,
+            deadline,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                if using_public_dns {
+                    mark_public_dns(&host, true);
+                }
+                return match outcome {
+                    RangeOutcome::Partial {
+                        ctype,
+                        content_range,
+                        bytes,
+                    } => {
+                        let mime = infer_mime(url, ctype.as_deref());
+                        Some(build_partial_response(&mime, &content_range, bytes))
+                    }
+                    RangeOutcome::Unsatisfiable { content_range } => {
+                        Some(build_unsatisfiable_response(&content_range))
+                    }
+                    RangeOutcome::FullBody { ctype, bytes } => {
+                        let mime = infer_mime(url, ctype.as_deref());
+                        Some(segment_response(url, Some(&mime), bytes, origin, refresh))
+                    }
+                    RangeOutcome::FallbackToSegment => None,
+                };
+            }
+            Err(err) => {
+                let text = err.text().to_string();
+                if using_public_dns {
+                    mark_public_dns(&host, false);
+                } else if parsed
+                    .as_ref()
+                    .is_some_and(|t| crate::media_dns::eligible(t, &text))
+                {
+                    public_dns.store(true, Ordering::Relaxed);
+                }
+                crate::playback_log::record(
+                    "media_range.attempt_failed",
+                    json!({
+                        "resource": resource,
+                        "attempt": attempt + 1,
+                        "error_kind": crate::playback_log::error_kind(&text),
+                    }),
+                );
+                last_err = text;
+                if matches!(err, RangeError::Fatal(_)) {
+                    break;
+                }
+                heal_client(&last_err);
+                if attempt + 1 < 3 {
+                    tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+    }
+
+    Some(respond(
+        proxy_err_status(&last_err),
+        "text/plain",
+        last_err.into_bytes(),
+        "no-store",
+    ))
+}
+
+/// Unified `/seg` dispatcher: serves bounded upstream byte ranges for uncached
+/// direct media, or falls back to the cached HLS segment/sub-playlist pipeline.
+pub(crate) async fn serve_segment(url: &str, range: Option<&str>, origin: &str, refresh: bool) -> Response<Vec<u8>> {
+    if let Some(resp) = try_range(url, range, origin, refresh).await {
+        return resp;
+    }
+    match load_segment(url, refresh).await {
+        Ok((ctype, bytes)) => segment_response(url, ctype.as_deref(), bytes.as_ref().clone(), origin, refresh),
+        Err(e) => respond(proxy_err_status(&e), "text/plain", e.into_bytes(), "no-store"),
+    }
+}

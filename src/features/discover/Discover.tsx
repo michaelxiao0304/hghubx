@@ -13,6 +13,7 @@ import { Empty, Img } from "../../shared/ui/ui";
 import { IBack, IFireF, ILayers, IPin, IPinF, IRefresh, ISearch, ITag } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
+import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { TagStatusMenu, type WorkStatus } from "./TagStatusMenu";
 import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
 import { loadTagDirectory, peekTagDirectory } from "./useNonEmptyTags";
@@ -118,6 +119,7 @@ function RefreshStatus({ loading, error, onRetry }: { loading: boolean; error: s
 export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { push, capabilities } = useStore();
   const [searching, setSearching] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const { data, loading, err, load } = useDiscoveryData("topics", api.topics);
   const items = data?.items ?? [];
 
@@ -136,7 +138,7 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
         </div>
       </div>
 
-      <div className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={loading}>
+      <div ref={scrollRef} className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={loading}>
         {items.length > 0 && <RefreshStatus loading={loading} error={err} onRetry={() => void load()} />}
         {loading && !items.length ? (
           <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
@@ -163,6 +165,7 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
         )}
         {wide && <div className="h-2" />}
       </div>
+      <ScrollEdgeButtons target={scrollRef} inset="page" active={!searching} />
       {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索 · 专题") })} />}
     </div>
   );
@@ -332,6 +335,7 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
         <div ref={sentinelRef} className="h-6" aria-hidden="true" />
         {wide && <div className="h-2" />}
       </div>
+      <ScrollEdgeButtons target={scrollRef} inset="page" active={!searching} />
       {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })} />}
     </div>
   );
@@ -425,6 +429,7 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
   const { preferences, isTagPinned, togglePinnedTag } = useContentPreferences();
   const pinnedTags = preferences.pinnedTags;
   const [searching, setSearching] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const cacheKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
   const sourceReady = sourceStateStatus !== "loading";
   const [state, setState] = useState<{ key: string; groups: TagGroup[] | null; loading: boolean; error: string }>(() => {
@@ -512,7 +517,7 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         </div>
       </div>
 
-      <div className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={loading}>
+      <div ref={scrollRef} className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={loading}>
         {groups.length > 0 && <RefreshStatus loading={loading} error={err} onRetry={() => void refresh()} />}
         {groups.length > 0 && <Surface data-pin-board className="mb-3.5 rounded-[22px] bg-s1 p-4 a-rise" aria-label={tr("置顶标签")}>
           <div className="flex items-baseline justify-between gap-2">
@@ -548,6 +553,7 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         )}
         {wide && <div className="h-2" />}
       </div>
+      <ScrollEdgeButtons target={scrollRef} inset="page" active={!searching} />
       {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索 · 标签") })} />}
     </div>
   );
@@ -889,6 +895,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
         </>}
         {!videoLoading && (!capabilities.posts || !postLoading) && !videoErr && (!capabilities.posts || !postErr) && !visibleVideos.length && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("该标签下暂无内容")} />}
       </div>
+      <ScrollEdgeButtons target={scrollContainer} inset="page" />
     </div>
   );
 }

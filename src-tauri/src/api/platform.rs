@@ -19,19 +19,17 @@ pub async fn net_diag() -> Result<Value, String> {
     Ok(crate::net::diagnose().await)
 }
 
-/// 切换移动端屏幕方向（iOS 原生旋转：横屏 Landscape / 竖屏 Portrait）。
+/// 切换移动端屏幕方向（iOS / HarmonyOS 原生旋转：横屏 Landscape / 竖屏 Portrait）。
 #[tauri::command]
 pub async fn set_orientation(app: tauri::AppHandle, landscape: bool) -> Result<(), String> {
     #[cfg(target_os = "ios")]
-    {
-        let _ = app.run_on_main_thread(move || {
-            crate::ios_layout::request_orientation(landscape);
-        });
-    }
+    let _ = app.run_on_main_thread(move || crate::ios_layout::request_orientation(landscape));
+    #[cfg(target_env = "ohos")]
+    crate::ohos_window::set_orientation(landscape).await;
     #[cfg(not(target_os = "ios"))]
-    {
-        let _ = (&app, landscape);
-    }
+    let _ = &app;
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+    let _ = landscape;
     Ok(())
 }
 
@@ -59,12 +57,15 @@ pub fn set_text_interaction(app: tauri::AppHandle, enabled: bool) -> Result<(), 
 #[tauri::command]
 pub async fn app_boot(state: State<'_, Api>, verify_session: Option<bool>) -> Result<Value, String> {
     let origin = base();
-    if verify_session.unwrap_or(true) && !crate::net::is_custom_line() {
+    let account_supported = crate::source::active_supports_account();
+    if account_supported && verify_session.unwrap_or(true) && !crate::net::is_custom_line() {
         state.session.reconcile_on_boot(&origin).await;
     }
     let origin = base();
     let strict = crate::network_policy::strict_security();
-    let mut boot = state.session.boot_session(&origin, !strict || crate::net::trusted_auth_origin(&origin), crate::net::is_custom_line());
+    let mut boot = if account_supported { state.session.boot_session(&origin, !strict || crate::net::trusted_auth_origin(&origin), crate::net::is_custom_line()) } else {
+        json!({"logged_in": false, "user": null, "pending_session": null, "library_origin": null})
+    };
     boot["base"] = json!(origin);
     boot["strict_security"] = json!(strict);
     boot["cli_relaxed"] = json!(crate::network_policy::cli_strict_override() == Some(false));

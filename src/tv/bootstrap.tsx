@@ -2,26 +2,36 @@ import { markStartupReady } from "../legacyRuntime";
 import { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import StartupGate from "../app/startup/LaunchAnimation";
-import { installPlaybackPageEvents, initPlaybackLog } from "../shared/diagnostics/playbackDiagnostics";
+import { installPlaybackPageEvents } from "../shared/diagnostics/playbackDiagnostics";
+import { installGlobalErrorListeners, scheduleBootDiagnostics } from "../shared/diagnostics/runtimeDiagnostics";
+import { initLocale, useLocale } from "../shared/i18n";
+import TvErrorBoundary from "./TvErrorBoundary";
 import { installRemoteController, registerStartupBack } from "./remote";
 import { installTvDisplay } from "./display";
-import { initSystemFont } from "../shared/ui/systemFont";
 import { TvProvider } from "./TvProvider";
 import TvPinGate from "./TvPinGate";
 import TvApp from "./TvApp";
 import "./tv.css";
 installRemoteController();
 installTvDisplay();
-initSystemFont();
+void initLocale();
 document.documentElement.classList.remove("theme-light");
 installPlaybackPageEvents();
+installGlobalErrorListeners();
 function TvStartup(){
+  const locale = useLocale();
   // Mounting the gate is startup success; agreement acceptance can take minutes.
   useEffect(()=>{
     markStartupReady();
-    const frame=window.requestAnimationFrame(()=>{void initPlaybackLog();});
-    return()=>window.cancelAnimationFrame(frame);
+    return scheduleBootDiagnostics({ layout: false });
   },[]);
-  return <StartupGate registerBack={registerStartupBack}><TvPinGate><TvProvider><TvApp/></TvProvider></TvPinGate></StartupGate>;
+  useEffect(()=>{
+    document.title = "HGhubX TV";
+  },[locale]);
+  return (
+    <TvErrorBoundary name="tv-root">
+      <StartupGate registerBack={registerStartupBack}><TvPinGate><TvProvider><TvApp/></TvProvider></TvPinGate></StartupGate>
+    </TvErrorBoundary>
+  );
 }
 createRoot(document.getElementById("root")!).render(<TvStartup/>);

@@ -12,6 +12,8 @@ type SourceCheck = {
   result: Result;
   ms: number;
   itemCount: number;
+  reason?: string;
+  reasonCode?: string;
 };
 type SourceCheckBatch = {
   done: number;
@@ -33,8 +35,15 @@ function readChecks() {
       && typeof entry.checkedAt === "number" && entry.checkedAt > 0 && entry.checkedAt <= 8.64e15
       && (entry.result === "passed" || entry.result === "unreachable" || entry.result === "failed")
       && typeof entry.ms === "number" && typeof entry.itemCount === "number") {
+      const reason = typeof entry.reason === "string" && entry.reason.trim().length > 0 && entry.reason.length <= 200
+        ? entry.reason.trim()
+        : undefined;
+      const reasonCode = typeof entry.reasonCode === "string" && entry.reasonCode.trim().length > 0 && entry.reasonCode.length <= 40
+        ? entry.reasonCode.trim()
+        : undefined;
       checks.set(id, { version: entry.version, installedAt: entry.installedAt, checkedAt: entry.checkedAt,
-        result: entry.result, ms: entry.ms, itemCount: entry.itemCount });
+        result: entry.result, ms: entry.ms, itemCount: entry.itemCount,
+        ...(reason ? { reason } : {}), ...(reasonCode ? { reasonCode } : {}) });
     }
   }
   return checks;
@@ -99,11 +108,20 @@ export function useSourceChecks(open: boolean) {
         ids.add(source.id);
         setCheckingIds(new Set(ids));
         const startTime = Date.now();
-        let verdict: Pick<SourceCheck, "result" | "ms" | "itemCount">;
+        let verdict: Pick<SourceCheck, "result" | "ms" | "itemCount" | "reason" | "reasonCode">;
         try {
           const response = await api.sourceTest(source.id);
-          const result = response.ok ? "passed" : response.error && classifyApiError(response.error).networkish ? "unreachable" : "failed";
-          verdict = { result, ms: response.ms, itemCount: response.itemCount };
+          const classified = !response.ok && response.error ? classifyApiError(response.error) : null;
+          const result = response.ok ? "passed" : classified?.networkish ? "unreachable" : "failed";
+          verdict = {
+            result,
+            ms: response.ms,
+            itemCount: response.itemCount,
+            ...(classified ? {
+              reason: classified.message,
+              ...(classified.reasonCode !== "APP_ERROR" ? { reasonCode: classified.reasonCode } : {}),
+            } : {}),
+          };
         } catch {
           // An IPC error is not evidence that the upstream host is unreachable.
           verdict = { result: "failed", ms: Date.now() - startTime, itemCount: 0 };

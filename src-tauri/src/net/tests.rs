@@ -79,6 +79,8 @@ fn transport_errors_redact_proxy_auth_without_hiding_failure_category() {
     assert!(safe.contains("https://example.com/") && safe.contains("[::1]:7897 refused"));
     assert!(safe.contains("socks5h://[redacted]@proxy.example:1080/path"));
     assert_eq!(redact_error_proxy_auth("tls handshake eof"), "tls handshake eof");
+    assert_eq!(redact_error_proxy_auth(r#"{\"u\":\"https://u:p@[::1%25eth0]:8080/p?a=1,b=2\"}"#), r#"{\"u\":\"https://[redacted]@[::1%25eth0]:8080/p\"}"#);
+    assert_eq!(redact_error_proxy_auth("[https://u:p@a.com/p?t=1] {u:https://u:p@b.com/q#f}"), "[https://[redacted]@a.com/p] {u:https://[redacted]@b.com/q}");
 }
 
 #[test]
@@ -239,7 +241,7 @@ fn proxy_credentials_and_query_are_redacted() {
         redact_proxy("socks5://alice:secret@[::1]:1080"),
         "socks5://[::1]:1080"
     );
-    for raw in ["alice:secret@127.0.0.1:7897", "not a url secret", ""] {
+    for raw in ["alice:secret@127.0.0.1:7897", "file:///secret/path?token=1", "mailto:alice@example.com", "not a url secret", ""] {
         assert_eq!(redact_proxy(raw), "[已配置，原始值已隐藏]");
     }
 }
@@ -306,7 +308,7 @@ fn custom_line_round_trip_and_failed_save_preserve_previous_selection() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("line.json");
-    let next = LineConfig { base: "https://mirror.fixture.invalid".into(), custom: true };
+    let next = LineConfig { base: "https://mirror.fixture.invalid".into(), custom: true, source_id: None };
     let mut current = LineConfig::default();
     save_line(&mut current, next.clone(), Some(&path)).unwrap();
     assert_eq!(persisted_line(&std::fs::read_to_string(&path).unwrap()), Some(next.clone()));
@@ -314,7 +316,7 @@ fn custom_line_round_trip_and_failed_save_preserve_previous_selection() {
     assert!(save_line(&mut current, LineConfig::default(), Some(&failed_path)).is_err());
     assert_eq!(current, next);
     assert_eq!(persisted_line(&std::fs::read_to_string(&path).unwrap()), Some(next));
-    let fallback = LineConfig { base: "https://fallback.fixture.invalid".into(), custom: false };
+    let fallback = LineConfig { base: "https://fallback.fixture.invalid".into(), custom: false, source_id: None };
     save_line(&mut current, fallback.clone(), Some(&path)).unwrap();
     assert_eq!(persisted_line(&std::fs::read_to_string(&path).unwrap()), Some(fallback));
     std::fs::remove_dir_all(dir).unwrap();
@@ -322,11 +324,12 @@ fn custom_line_round_trip_and_failed_save_preserve_previous_selection() {
 
 #[tokio::test]
 async fn private_get_is_rejected_before_network() {
-    let err = get(
+    let err = get_with_dns(
         "http://127.0.0.1:1/private",
         Duration::from_secs(1),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();

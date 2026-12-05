@@ -2,7 +2,7 @@ import { tr } from "../../shared/i18n";
 import { useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import Hls from "hls.js";
-import { isMobile, platform } from "../../shared/api/api";
+import { isLinuxWebKit, isMobile, isPictureEnhanceSupported, platform } from "../../shared/api/api";
 import { PageCoveredContext } from "../../shared/model/pageVisibility";
 import { connectNativeMedia, playbackSource } from "./mediaTransport";
 import { hlsErrorMessage, mediaErrorMessage } from "./mediaErrors";
@@ -13,8 +13,8 @@ import { useProxyPlaybackRecovery } from "./useProxyPlaybackRecovery";
 import { createHlsRecovery, PlaybackLoader, type HlsRecovery } from "./hlsRecovery";
 import AmbientGlow, { isAmbientGlowSupported } from "./AmbientGlow";
 import { superResolutionRequested, superResolutionVariant, type SuperResolutionVariant } from "./superResolutionRequest";
-import { PICTURE_ENHANCE_PROFILES } from "./pictureEnhanceProfiles";
-import { useStore } from "../../shared/model/store";
+import type { PictureEnhancementSession } from "./PictureEnhancementCanvas";
+import { useStore, type EnhanceStrength } from "../../shared/model/store";
 import { setBalanceVolume } from "./balanceVolume";
 
 const OUTRO_COUNTDOWN_SECS = 5;
@@ -22,6 +22,7 @@ const OUTRO_COUNTDOWN_SECS = 5;
 if (Hls.version) registerHlsVersion(Hls.version);
 
 type SuperResolutionComponent = typeof import("./SuperResolutionCanvas")["default"];
+type PictureEnhancementComponent = typeof import("./PictureEnhancementCanvas")["default"];
 
 export type VideoHandle = {
   el: () => HTMLVideoElement | null;
@@ -40,6 +41,7 @@ export type VideoHandle = {
 
 type Props = {
   src: string;
+  preferDirect?: boolean;
   poster?: string;
   autoPlay?: boolean;
   active?: boolean;
@@ -55,6 +57,7 @@ type Props = {
   rate?: number;
   /** Subtle color wash sampled from the current frame; requires a readable video source. */
   ambientGlow?: boolean;
+  pictureEnhancement?: { enabled: boolean; strength?: EnhanceStrength };
   /** App-level volume leveling; the Settings toggle wires it into the Web Audio chain. */
   balanceVolume?: boolean;
   /** Settings-driven skip mode: `"intro"` for single/final episodes, `"both"` when a next episode exists. */
@@ -77,10 +80,11 @@ type Props = {
 
 /** 只负责「播」：hls.js + video 元素，控制条由外层渲染。 */
 const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
-  { src, poster, autoPlay = true, active = true, fadeIn = true, videoElementRef, measurementKey = src, diagnosticContext = {}, muted = false, loop = false, fit = "contain", volume = 1, rate = 1, ambientGlow = false, balanceVolume = false, skipTiming,
+  { src, preferDirect: preferDirectProp, poster, autoPlay = true, active = true, fadeIn = true, videoElementRef, measurementKey = src, diagnosticContext = {}, muted = false, loop = false, fit = "contain", volume = 1, rate = 1, ambientGlow = false, pictureEnhancement, balanceVolume = false, skipTiming,
     onTime, onDuration, onSize, onPlay, onPlaying, onPause, onWaiting, onLoadingStatus, onSeeked, onEnded, onError, onClearError, onClick, className = "" },
   ref,
 ) {
+  const effectiveVolume = isMobile ? 1 : volume;
   const videoRef = useRef<HTMLVideoElement>(null);
   const latestSource = useRef(src); latestSource.current = src;
   const attachedSource = useRef<string | null>(null);
@@ -118,44 +122,46 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   suspendedRef.current = suspended;
 
   const store = useStore();
+  const preferDirect = preferDirectProp ?? Boolean(store?.capabilities?.playback.mp4 && !store?.capabilities?.playback.hls);
   const skipPrefsRef = useRef<{ intro: number; outro: number; mode?: "intro" | "both" }>({ intro: 0, outro: 0, mode: skipTiming });
   skipPrefsRef.current = { intro: store?.skipIntroSecs ?? 0, outro: store?.skipOutroSecs ?? 0, mode: skipTiming };
-  const enhanceMode = store?.enhanceMode ?? "off";
-  const enhanceStrength = store?.enhanceStrength ?? "standard";
+  const querySuperResolution = superResolutionRequested();
+  const enhanceEnabled = pictureEnhancement?.enabled ?? (store?.enhanceMode === "detail");
+  const enhanceStrength = pictureEnhancement?.strength ?? store?.enhanceStrength ?? "standard";
+  const enhancementSession = useRef<PictureEnhancementSession>({ key: measurementKey, enabled: enhanceEnabled, bypass: false });
+  if (enhancementSession.current.key !== measurementKey || enhancementSession.current.enabled !== enhanceEnabled) {
+    enhancementSession.current = { key: measurementKey, enabled: enhanceEnabled, bypass: false };
+  }
+  // WebKitGTK's hardware-decoded surfaces are unsafe to sample on affected drivers.
+  const showEnhancement = enhanceEnabled && !querySuperResolution && isPictureEnhanceSupported();
+  const [PictureEnhancementCanvas, setPictureEnhancementCanvas] = useState<PictureEnhancementComponent | null>(null);
+  useEffect(() => {
+    if (!active || !showEnhancement || PictureEnhancementCanvas) return;
+    let cancelled = false;
+    void import("./PictureEnhancementCanvas")
+      .then(module => { if (!cancelled) setPictureEnhancementCanvas(() => module.default); })
+      .catch(() => { /* The original video continues playing. */ });
+    return () => { cancelled = true; };
+  }, [active, showEnhancement, PictureEnhancementCanvas]);
+
   const srTestScale = store?.srTestScale ?? "auto";
   const srTestDetailGain = store?.srTestDetailGain ?? 1;
   const srTestPortraitContrast = store?.srTestPortraitContrast ?? 0;
   const srTestDeblock = store?.srTestDeblock ?? 0;
   const srTestGrain = store?.srTestGrain ?? 0;
   const srTestFaceMask = store?.srTestFaceMask ?? 0;
-  const querySuperResolution = superResolutionRequested();
-  // The production switch maps to the selected fixed profile. Test URLs keep
-  // the query-driven values so the playback fixture can still sweep parameters.
-  const hasSrTestQuery = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("sr");
-  const detailPreset = enhanceMode === "detail" && !hasSrTestQuery;
-  const profile = PICTURE_ENHANCE_PROFILES[enhanceStrength];
-  const activeDetailGain = detailPreset ? profile.detailGain : srTestDetailGain;
-  const activePortraitContrast = detailPreset ? profile.portraitContrast : srTestPortraitContrast;
-  const activeDeblock = detailPreset ? profile.deblock : srTestDeblock;
-  const activeGrain = detailPreset ? profile.grain : srTestGrain;
-  const activeFaceMask = detailPreset ? profile.faceMask : srTestFaceMask;
-  const superResolution = querySuperResolution || enhanceMode !== "off";
-  const activeSuperResolutionVariant: SuperResolutionVariant = enhanceMode !== "off" ? enhanceMode : superResolutionVariant();
+  const activeSuperResolutionVariant: SuperResolutionVariant = superResolutionVariant();
   const [SuperResolutionCanvas, setSuperResolutionCanvas] = useState<SuperResolutionComponent | null>(null);
   useEffect(() => {
-    if (!superResolution) {
-      setSuperResolutionCanvas(null);
-      return;
-    }
-    if (!active || SuperResolutionCanvas) return;
+    if (!active || !querySuperResolution || SuperResolutionCanvas) return;
     let cancelled = false;
     /* A hidden ?sr= opt-in loads the overlay and its shader chunk on demand. */
     void import("./SuperResolutionCanvas")
       .then(module => { if (!cancelled) setSuperResolutionCanvas(() => module.default); })
       .catch(() => { /* Native <video> remains the fallback. */ });
     return () => { cancelled = true; };
-  }, [active, superResolution, SuperResolutionCanvas]);
-  const { trace, requestSeek } = usePlayerDiagnostics(videoRef, hlsRef, { ...diagnosticContext, active, resource: mediaResource(src) });
+  }, [active, querySuperResolution, SuperResolutionCanvas]);
+  const { trace, requestSeek } = usePlayerDiagnostics(videoRef, hlsRef, { ...diagnosticContext, active, resource: mediaResource(src) }, platform === "ios");
   const activity = usePlaybackActivity(videoRef, hlsRef, { active, autoPlay, src, trace });
   const proxyRecovery = useProxyPlaybackRecovery(videoRef, src, activity, trace);
   const watchdog = usePlaybackWatchdog(videoRef, hlsRef, src, activity, proxyRecovery,
@@ -232,7 +238,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     trace,
     rate: (r: number) => { const v = videoRef.current; if (v) v.playbackRate = r; },
     mute: (m: boolean) => { const v = videoRef.current; if (v) v.muted = m; },
-    volume: (vol: number) => { const v = videoRef.current; if (v) v.volume = vol; },
+    volume: (vol: number) => { const v = videoRef.current; if (v) v.volume = isMobile ? 1 : vol; },
     isActive: () => activity.isActive(),
     isPlayWanted: () => activity.isPlayWanted(),
   }), []);
@@ -261,7 +267,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     video.addEventListener("resize", onVideoResize);
     if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
 
-    const source = playbackSource(src, Hls.isSupported(), !!resume);
+    const source = playbackSource(src, Hls.isSupported(), preferDirect, !!resume);
     let disconnectNative: (() => void) | undefined;
     trace("source.load", { engine: source.engine, auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
 
@@ -269,7 +275,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     const applySettings = () => {
       const v = videoRef.current;
       if (!v) return;
-      v.volume = volume;
+      v.volume = effectiveVolume;
       v.muted = muted;
       v.playbackRate = rate;
     };
@@ -355,7 +361,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src, proxyRecovery.revision, suspended]);
+  }, [src, preferDirect, proxyRecovery.revision, suspended]);
 
   useLayoutEffect(() => { recoveryRef.current?.activityChanged(); }, [activity.active]);
 
@@ -366,11 +372,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   }, []);
 
   useEffect(() => { if (videoRef.current) videoRef.current.muted = muted; }, [muted]);
-  useEffect(() => { if (videoRef.current) videoRef.current.volume = volume; }, [volume]);
+  useEffect(() => { if (videoRef.current) videoRef.current.volume = effectiveVolume; }, [effectiveVolume]);
   useEffect(() => { if (videoRef.current) videoRef.current.playbackRate = rate; }, [rate]);
 
   const reapply = (v: HTMLVideoElement) => {
-    v.volume = volume;
+    v.volume = effectiveVolume;
     v.muted = muted;
     v.playbackRate = rate;
   };
@@ -430,13 +436,17 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     : null;
 
   return (
-    <div ref={hostRef} className="relative isolate h-full w-full">
+    <div ref={hostRef} className="relative isolate h-full w-full" style={{ position: "relative", isolation: "isolate", width: "100%", height: "100%", zIndex: 0 }}>
       {showAmbientGlow && active && <AmbientGlow videoRef={videoRef} active={active} />}
-      {SuperResolutionCanvas && active && (
+      {PictureEnhancementCanvas && showEnhancement && active && !suspended && (
+        <PictureEnhancementCanvas key={measurementKey} videoRef={videoRef} fit={fit} strength={enhanceStrength}
+          session={enhancementSession.current} onStatus={data => trace("picture_enhancement.mode", data)} />
+      )}
+      {SuperResolutionCanvas && querySuperResolution && active && (
         <SuperResolutionCanvas videoRef={videoRef} fit={fit} active={active}
-          enabled={superResolution} variant={activeSuperResolutionVariant}
-          forceScale={srTestScale} detailGain={activeDetailGain} portraitContrast={activePortraitContrast}
-          deblock={activeDeblock} grain={activeGrain} faceMask={activeFaceMask} />
+          variant={activeSuperResolutionVariant}
+          forceScale={srTestScale} detailGain={srTestDetailGain} portraitContrast={srTestPortraitContrast}
+          deblock={srTestDeblock} grain={srTestGrain} faceMask={srTestFaceMask} />
       )}
       <video
         ref={(node) => {
@@ -445,12 +455,13 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         }}
         poster={poster}
         playsInline
+        crossOrigin={isLinuxWebKit ? undefined : "anonymous"}
         preload={active ? "auto" : "metadata"}
         muted={muted}
         loop={loop}
         onClick={onClick}
         className={`relative z-[1] w-full h-full ${showAmbientGlow ? "bg-transparent" : "bg-black"} ${fit === "cover" ? "object-cover" : "object-contain"} ${className}`}
-        style={fadeIn ? { opacity: ready ? 1 : 0, transition: "opacity .35s" } : undefined}
+        style={{ zIndex: 1, ...(fadeIn ? { opacity: ready ? 1 : 0, transition: "opacity .35s" } : undefined) }}
         onLoadedData={(e) => {
           const v = e.target as HTMLVideoElement;
           setReady(true);

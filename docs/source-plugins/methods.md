@@ -58,14 +58,18 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 
 - [VideoCard / Detail / Episode](../../src/shared/api/types.ts)：卡片常用字段为
   `id`、`title`、`cover`、`tags`、`episode_count`、`total_episodes`、`score`、
-  `hot`、`like_count`、`collect_count`、`comment_count`、`is_finished`、`is_original`。
+  `hot`、`like_count`、`collect_count`、`comment_count`、`is_finished`、`is_original`；
+  卡片、详情、榜单、帖子与专题均支持可选 `cover_fallbacks: string[]`，在主封面加载失败时由客户端按序回退。
   没有标签时返回 `tags: []`。详情另外提供 `description`、`author`、`counts` 和 `episodes`；
   `episodes` 的条目是 `{ ep_num, title, duration, status }`。集号用唯一的正整数并按实际选集
   顺序返回；不要为了填齐缺号伪造不存在的集。时长数值用秒。
-- `PlayInfo` 提供 `id`、`ep`、`title`、`duration` 和 `video_url`，可附
+- `PlayInfo` 提供 `id`、`ep`、`title`、`duration`（秒，未知可填 `0`）和 `video_url`，可附
   `video_url_hevc`。返回 `streams.main` / `streams.hevc` 也可由客户端归一化为相应地址；
   只返回 HEVC 时宿主会用它补主地址。旧包的 `ep_num` 仍可读取，新包优先用 `ep`。
-  播放地址必须符合 [宿主媒体规则](host.md)；不要把本机代理地址、凭据或内部请求写入日志。
+  播放地址应直接返回上游 HTTPS 媒体地址（切勿拼接本地协议前缀），并符合 [宿主媒体规则](host.md)；
+  声明 `capabilities.playback.mp4` 提供 MP4 等直链时，上游建议支持标准 HTTP `Range` 请求以便拖动与分段加载；
+  `capabilities.playback.subtitles` 为保留字段，当前客户端暂未消费外挂字幕。
+  不要把本机代理地址、凭据或内部请求写入日志。
 
 ## 分类、标签、榜单与作者
 
@@ -79,10 +83,10 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 | `originalVideos` | `{ cate, page, size, sort, jsonOnly }` | `Page<VideoCard>`；由使用独立原创视频入口的目录触发，不需要站点提供该入口时可省略。 |
 | `topics` | `{}` | `{ items: TopicCard[] }`。 |
 | `topic` | `{ slug, page, size }` | `{ topic: TopicCard, videos: Page<VideoCard>, related?: TopicCard[] }`；`slug` 来自专题列表。 |
-| `tags` | `{}` | `{ categories: TagGroup[] }`。 |
+| `tags` | `{}` | `{ categories: TagGroup[] }`；若条目省略 `video_count`，标准版「全部标签」页会并发调用 `tagVideos(tag.name, 1, 1)` 探测非空标签，慢源建议填准 `video_count`。 |
 | `hotTags` | `{}` | `{ items: { name, slug }[] }`；按源返回的顺序展示。 |
-| `tagVideos` | `{ tag, page, size, sort }` | `Page<VideoCard>`；`tag` 是标签标识或由标签界面传入的名称，`sort` 可为 `"latest"`、`"hot"` 或 `null`。 |
-| `rank` | `{ kind }` | `{ type, items: RankItem[] }`；`kind` 为 `"hot"`、`"recommend"` 或 `"potential"`。 |
+| `tagVideos` | `{ tag, page, size, sort }` | `Page<VideoCard>`；标准版标签页点击与空标签探测传入的 `tag` 均为 **`TagItem.name`**（显示名，不是 `id` 或 `slug`）；`sort` 可为 `"latest"`、`"hot"` 或 `null`。 |
+| `rank` | `{ kind }` | `{ type, items: RankItem[] }`；`kind` 为 `"hot"`、`"recommend"` 或 `"potential"`；建议每项补齐 `metrics`。 |
 | `searchHot` | `{}` | `{ items: { video_id, title, plays }[] }`；`plays` 为展示文本。 |
 | `related` | `{ id }` | `{ items: VideoCard[] }`；`detail.related` 启用时在影片详情链路使用。 |
 | `popularAuthors` | `{ page, size }` | `{ items: UserProfile[], pagination? }`；作者目录分页应提供 `pagination`，单页列表可以省略。未实现时宿主会标为 `supported: false`。 |
@@ -93,6 +97,7 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 参见 [TopicCard、TagGroup、RankItem 与 UserProfile](../../src/shared/api/types.ts)：
 专题卡片至少给 `id`、`slug`、`title` 和 `cover`；标签组含 `name` 和 `tags`；
 榜单中的 `video_id` 必须与详情 ID 一致，不是榜单排行号。
+宿主在委托 `topic`、`postTag`、`popularAuthors` 与 `accountHistory` 前会自动把 `page` 夹紧至 `>= 1`、`size` 夹紧至 `1～100`。
 
 ## 帖子与评论
 
@@ -147,8 +152,8 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 
 | 导出方法 | 输入 | 成功响应及约定 |
 | --- | --- | --- |
-| `discoverMirrors` | `{}` | `{ items: { url, name? }[], source?, script?, errors? }`；提供镜像的 HTTPS origin。宿主去重并取最多 20 条，勿返回用户自定义地址或媒体地址。 |
-| `probeLine` | `{ baseUrl }` | `{ ok: true }` 或有效的 `Page<VideoCard>`，表示候选线路的业务服务可达；探测未通过应返回失败或抛错。宿主给这次调用设置候选 `host.info.baseUrl`，不传账号凭据。 |
+| `discoverMirrors` | `{}` | `{ items: { url, name? }[], source?, script?, errors? }`；提供镜像的 HTTPS origin。宿主去重并取最多 20 条，有效结果记入当前源可信镜像集合（最多 256 条，自动纳入 `host.fetch` 白名单与跨镜像会话信任），勿返回用户自定义地址或媒体地址。 |
+| `probeLine` | `{ baseUrl }` | `{ ok: true }` 或有效的 `Page<VideoCard>`，表示候选线路的业务服务可达；探测未通过应返回失败或抛错。常规探测时限 6 秒（主线路自动选线首探 3 秒），宿主给这次调用设置候选 `host.info.baseUrl`，不传账号凭据。 |
 
 固定线路由 `manifest.network.origins` 声明；`lines` 控制线路入口。没有实现 `probeLine`
 时，宿主使用候选线路调用 `home({ page: 1, size: 1 })`，因此仅凭站点首页能打开不能证明

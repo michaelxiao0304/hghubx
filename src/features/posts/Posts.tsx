@@ -7,6 +7,7 @@ import type { Post, PostCategory } from "../../shared/api/types";
 import { ACTION_TOAST_SLOT, useStore } from "../../shared/model/store";
 import { copyText } from "../../shared/lib/clipboard";
 import { Empty, Img, Sheet } from "../../shared/ui/ui";
+import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { Player } from "../playback";
 import { IBack, IComment, IFireF, IFlame, IHeart, IHeartF, IPlayF, ISearch, IStar, IStarF } from "../../shared/ui/icons";
 import { handleArticleClick, parseInternalVideoId, sanitizeHtml } from "../../shared/lib/html";
@@ -35,10 +36,13 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
   const [categories, setCategories] = useState<PostCategory[]>([]);
   const [selectedRoute, setSelectedRoute] = useState("");
   const [categoriesLoading, setCategoriesLoading] = useState(true);
+  const [categoriesErr, setCategoriesErr] = useState("");
+  const [categoriesReload, setCategoriesReload] = useState(0);
   useEffect(() => {
     let alive = true;
     setSelectedRoute("");
     setCategoriesLoading(true);
+    setCategoriesErr("");
     api.postCategories()
       .then((res) => {
         if (!alive) return;
@@ -46,16 +50,19 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
         setCategories(next);
         /* Only real feed tabs are exposed; default to the first source category. */
         setSelectedRoute(next[0]?.route ?? "");
+        setCategoriesErr("");
         setCategoriesLoading(false);
       })
-      .catch(() => {
+      .catch((error) => {
         if (!alive) return;
         setCategories([]);
         setSelectedRoute("");
+        const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+        setCategoriesErr(msg.trim() || tr("加载失败，请重试"));
         setCategoriesLoading(false);
       });
     return () => { alive = false; };
-  }, [lineEpoch]);
+  }, [lineEpoch, categoriesReload]);
   const categoriesReady = categories.length > 0 && selectedRoute !== "";
   const { items, page, pages, loading, err, autoLoadPaused, loadMore, scroller: scrollRef, sentinel } = usePaginatedList<Post>({
     enabled: categoriesReady,
@@ -111,6 +118,8 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
         onClickCapture={tabSwipe.onClickCapture}>
         {categoriesLoading ? (
           <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
+        ) : categoriesErr ? (
+          <Empty icon={<IFireF size={26} />} title={tr("帖子分类加载失败")} sub={categoriesErr} action={tr("重试")} onAction={() => setCategoriesReload(n => n + 1)} />
         ) : !categoriesReady ? (
           <Empty icon={<IFireF size={26} />} title={tr("暂无帖子分类")} />
         ) : items.length ? (
@@ -138,6 +147,7 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
         {!loading && !err && items.length > 0 && page < pages && autoLoadPaused && <Button variant="secondary" onClick={() => loadMore()} className="w-full mt-3 text-[13px]">{tr("加载更多")}</Button>}
         {loading && items.length > 0 && <div className="flex justify-center py-2"><Loader className="w-6 h-6 spinner" /></div>}
       </div>
+      <ScrollEdgeButtons target={scrollRef} inset="page" active={!searching} />
       {searching && capabilities.search && <InplaceSearch kind="post" postLabel={tr("图文帖子")} wide={wide} onClose={() => setSearching(false)} onOpenPost={(p) => push({ kind: "post", id: p.id })} />}
     </div>
   );
@@ -290,8 +300,8 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
           <>
             <div data-post-media className={`relative w-full bg-black mx-auto ${isMobile ? "" : "rounded-[20px] overflow-hidden"}`} style={{ height: isMobile ? "min(48vh, 420px)" : "min(56vh, 560px)" }}>
               {play && src ? (
-                <Player src={src} scopeKey={id} poster={cover(currentPost.cover)} autoPlay active={active && !tagMenu && !commentsOpen} controls muted={muted} volume={volume}
-                  ambientGlow={ambientGlow} balanceVolume={isMobile && balanceVolume}
+                <Player src={src} scopeKey={id} poster={cover(currentPost.cover)} autoPlay active={active && !tagMenu && !commentsOpen} controls muted={muted} volume={isMobile ? 1 : volume}
+                  ambientGlow={ambientGlow} balanceVolume={balanceVolume}
                   onToggleMute={() => setMuted((m) => !m)} diagnosticContext={{ video_id: id, active: active && !tagMenu && !commentsOpen }} className="w-full h-full"
                   onEnded={() => {
                     /* 多段帖子视频：播完自动接下一段；末段保留播放器以便回拖或重看 */
@@ -388,6 +398,7 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
           </>
         )}
       </div>
+      <ScrollEdgeButtons target={scrollRef} inset="page" active={active && !commentsOpen && !tagMenu} />
       <Sheet open={commentsOpen && active} z="feed-panel-overlay" onClose={() => setCommentsOpen(false)}>
         <div className="feed-comments-sheet">
           <CommentsPanel videoId={id} ep={1} total={loadedComments?.id === id ? loadedComments.total : postCommentCount(currentPost)} kind="post"

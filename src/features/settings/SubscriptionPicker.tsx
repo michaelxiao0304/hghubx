@@ -29,6 +29,7 @@ const PROBE_REASON_KEYS: ReadonlySet<string> = new Set([
   N_("片源DNS 失败"),
   N_("片源响应过大"),
   N_("片源不可达"),
+  N_("跨域跳转"),
 ]);
 
 function probeReasonLabel(reason?: string | null): string {

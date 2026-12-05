@@ -19,10 +19,16 @@ mod macos_titlebar;
 mod media;
 mod media_dns;
 mod media_prefetch;
+mod media_range;
+mod media_referer;
 mod media_stats;
 mod net;
 mod net_diag;
 mod network_policy;
+#[cfg(target_env = "ohos")]
+mod ohos_haptic;
+#[cfg(target_env = "ohos")]
+mod ohos_window;
 mod playback_log;
 mod proxy;
 mod session;
@@ -58,6 +64,22 @@ fn sync_ios_layout(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 同步移动端全屏播放时的原生沉浸式系统栏可见性（iOS 状态栏/手势条与 HarmonyOS 系统栏）。
+#[tauri::command]
+async fn set_immersive(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    if let Some(window) = app.get_webview_window("main") {
+        ios_layout::set_immersive_on_webview(window.as_ref(), enabled);
+    }
+    #[cfg(target_env = "ohos")]
+    ohos_window::set_immersive(enabled).await;
+    #[cfg(not(target_os = "ios"))]
+    let _ = &app;
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+    let _ = enabled;
+    Ok(())
+}
+
 #[cfg(target_env = "ohos")]
 static OHOS_BACK_INTERCEPT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
@@ -70,6 +92,44 @@ fn set_back_intercept(enabled: bool) -> Result<(), String> {
     OHOS_BACK_INTERCEPT.store(enabled, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(target_env = "ohos"))]
     let _ = enabled;
+    Ok(())
+}
+
+/// 移动端原生触觉反馈：iOS 走 UIKit FeedbackGenerator，HarmonyOS 走 SensorServiceKit 桥接插件；
+/// Android 仍由 WebView 注入的 `__HG_HAPTIC__` 直接触发，桌面端为空操作。
+#[tauri::command]
+async fn trigger_haptic(
+    app: tauri::AppHandle,
+    kind: String,
+    level: String,
+    duration_ms: u32,
+    amplitude: u8,
+) -> Result<(), String> {
+    let kind = match kind.as_str() {
+        "tap" | "tick" | "medium" | "heavy" => kind.as_str(),
+        _ => return Err("无效的震动类型".into()),
+    };
+    let level = match level.as_str() {
+        "light" | "medium" | "strong" => level.as_str(),
+        "off" => return Ok(()),
+        _ => return Err("无效的震动强度".into()),
+    };
+    let duration_ms = duration_ms.clamp(1, 80);
+    let amplitude = amplitude.clamp(1, 255);
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (duration_ms, amplitude);
+        ios_layout::trigger_haptic(&app, kind, level);
+    }
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = &app;
+        ohos_haptic::trigger_haptic(kind, level, duration_ms, amplitude).await?;
+    }
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+    {
+        let _ = (&app, kind, level, duration_ms, amplitude);
+    }
     Ok(())
 }
 
@@ -135,27 +195,36 @@ fn deliver_desktop_deep_link(app: &tauri::AppHandle, raw: &str) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[cfg_attr(target_env = "ohos", tauri::ohos::entry_point)]
 pub fn run() {
-    let mut builder = tauri::Builder::default();
+    logging::install_panic_hook(net::redact_error_proxy_auth);
+    let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
-    if let Some(public_key) = updater::desktop::public_key() {
-        builder = builder.plugin(tauri_plugin_updater::Builder::new().pubkey(public_key).build());
-    }
+    let builder = if let Some(public_key) = updater::desktop::public_key() {
+        builder.plugin(tauri_plugin_updater::Builder::new().pubkey(public_key).build())
+    } else {
+        builder
+    };
     #[cfg(all(desktop, not(target_env = "ohos")))]
-    {
-        builder = builder
-            .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-                focus_main_window(app);
-                if let Some(link) = argv
-                    .iter()
-                    .skip(1)
-                    .find(|a| a.trim().to_ascii_lowercase().starts_with("hghubx://"))
-                {
-                    deliver_desktop_deep_link(app, link);
-                }
-            }))
-            .plugin(tauri_plugin_deep_link::init());
-    }
-    builder
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            focus_main_window(app);
+            if let Some(link) = argv
+                .iter()
+                .skip(1)
+                .find(|a| a.trim().to_ascii_lowercase().starts_with("hghubx://"))
+            {
+                deliver_desktop_deep_link(app, link);
+            }
+            let cwd_path = (!cwd.is_empty()).then(|| std::path::Path::new(cwd.as_str()));
+            for arg in argv.iter().skip(1) {
+                source::file_import::enqueue_desktop_arg(
+                    app,
+                    std::ffi::OsStr::new(arg),
+                    cwd_path,
+                );
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init());
+    let app = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
             tauri_plugin_opener::Builder::new()
@@ -203,6 +272,19 @@ pub fn run() {
                     }
                 }
 
+                for arg in std::env::args_os().skip(1) {
+                    source::file_import::enqueue_desktop_arg(app.handle(), &arg, None);
+                }
+
+                #[cfg(target_os = "macos")]
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        if url.scheme().eq_ignore_ascii_case("file") {
+                            source::file_import::enqueue_file_url(app.handle(), &url);
+                        }
+                    }
+                }
+
                 #[cfg(any(target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
                 {
                     let _ = app.deep_link().register_all();
@@ -220,6 +302,7 @@ pub fn run() {
             }
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&dir);
+                logging::bind(&dir);
                 if let Err(error) = source_migration::migrate(&dir) {
                     eprintln!("[hghubx] {error}");
                 }
@@ -232,12 +315,15 @@ pub fn run() {
                 state.session.bind(dir);
             }
             if let Ok(cache_dir) = app.path().app_cache_dir() {
+                playback_log::bind_export_dir(&cache_dir.join("exports"));
                 updater::cleanup_tv_updates(&cache_dir);
             }
             // Linux 的 <video> 由 GStreamer 播放，它只认常规 HTTP scheme；
             // 这里起一个 loopback 代理，前端与 m3u8 改写都指向它（见 linux_http.rs）
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             linux_http::start();
+            #[cfg(target_os = "ios")]
+            ios_layout::bind_file_open_app(app.handle().clone());
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
             macos_titlebar::create_main_window(app)?;
@@ -251,6 +337,8 @@ pub fn run() {
                     .ok()
                     .and_then(|guard| guard.clone())
                 {
+                    let _ = ohos_app.register_plugin(ohos_window::WindowBridgePlugin);
+                    ohos_haptic::register(&ohos_app);
                     let back_handle = app.handle().clone();
                     ohos_app.on_back_press_intercept(move || {
                         if !OHOS_BACK_INTERCEPT.load(std::sync::atomic::Ordering::Relaxed) {
@@ -308,12 +396,7 @@ pub fn run() {
             };
             if !origin_ok {
                 playback_log::record("security.origin_denied", serde_json::json!({"origin_null": request_origin.as_deref() == Some("null")}));
-                responder.respond(
-                    tauri::http::Response::builder()
-                        .status(403)
-                        .body(b"origin denied".to_vec())
-                        .unwrap(),
-                );
+                responder.respond(media::respond(403, "text/plain", b"origin denied".to_vec(), "no-store"));
                 return;
             }
             let uri = request.uri().clone();
@@ -354,8 +437,11 @@ pub fn run() {
             media_http_origin,
             media_stats::media_rx_bytes,
             set_back_intercept,
+            trigger_haptic,
             playback_log::playback_log_status,
             playback_log::playback_log_set,
+            playback_log::playback_log_set_limit,
+            playback_log::playback_log_clear,
             playback_log::playback_log_write,
             playback_log::playback_log_read,
             playback_log::playback_log_export_full,
@@ -387,6 +473,7 @@ pub fn run() {
             updater::cancel_desktop_update,
             api::update::open_url,
             api::platform::set_orientation,
+            set_immersive,
             sync_ios_layout,
             api::platform::set_text_interaction,
             api::account::api_login,
@@ -446,6 +533,8 @@ pub fn run() {
             source::commands::source_check_update,
             source::commands::source_test,
             source::commands::source_take_deep_link,
+            source::file_import::source_peek_file_import,
+            source::file_import::source_ack_file_import,
             source::lan_push::source_lan_push_start,
             source::lan_push::source_lan_push_stop,
             source::lan_push::source_lan_push_status,
@@ -459,6 +548,28 @@ pub fn run() {
             source::lan_push::tv_peer_pair_code,
             source::lan_push::tv_peer_sync,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    #[cfg(target_os = "ios")]
+    ios_layout::install_cold_start_file_open_hook();
+    app.run(|app_handle, event| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let tauri::RunEvent::Opened { urls } = event {
+            let mut has_file = false;
+            for url in &urls {
+                if url.scheme().eq_ignore_ascii_case("file") {
+                    has_file = true;
+                    source::file_import::enqueue_file_url(app_handle, url);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if has_file {
+                focus_main_window(app_handle);
+            }
+            #[cfg(target_os = "ios")]
+            let _ = has_file;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = (app_handle, event);
+    });
 }

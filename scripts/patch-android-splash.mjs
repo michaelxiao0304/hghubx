@@ -16,7 +16,7 @@
  *   （tauri.conf.json 的 beforeBuildCommand 已自动调用，一般不用手动跑）
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -145,6 +145,26 @@ if (existsSync(manifestPath)) {
                 <data android:scheme="hghubx" android:host="import" />
             </intent-filter>`;
     updatedManifest = updatedManifest.replace(/(<\/activity\s*>)/, `${deepLinkFilter}\n        $1`);
+  }
+  if (standardAndroid && !/android:mimeType\s*=\s*["']application\/json["']/.test(updatedManifest)) {
+    // A file manager's "Open with" is a VIEW URI whose MIME type decides whether HGhubX is listed.
+    // Keep the scheme deep link separate: content/file URIs need no scheme and no storage permission.
+    const sourceFileFilter = `
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="text/json" />
+                <data android:mimeType="application/*+json" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="text/json" />
+                <data android:mimeType="application/*+json" />
+            </intent-filter>`;
+    updatedManifest = updatedManifest.replace(/(<\/activity\s*>)/, `${sourceFileFilter}\n        $1`);
   }
   if (!/android\.permission\.CAMERA/.test(updatedManifest)) {
     updatedManifest = updatedManifest.replace(
@@ -286,12 +306,14 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.view.OrientationEventListener
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -323,6 +345,18 @@ class MainActivity : TauriActivity() {
   private var backRequest = 0L
   private var pendingUpdateInstall = false
   @Volatile private var orientationToken = 0L
+  @Volatile private var portraitWaitPending = false
+  private var portraitWaiter: OrientationEventListener? = null
+
+  private fun stopPortraitWaiter() {
+    portraitWaiter?.disable()
+    portraitWaiter = null
+  }
+
+  private fun isUprightPortrait(orientation: Int): Boolean {
+    return orientation != OrientationEventListener.ORIENTATION_UNKNOWN &&
+      (orientation <= 35 || orientation >= 325)
+  }
 
   private val activityBackCallback = object : OnBackPressedCallback(true) {
     override fun handleOnBackPressed() {
@@ -548,15 +582,64 @@ class MainActivity : TauriActivity() {
         if (isFinishing || isDestroyed) return@runOnUiThread
         if (landscape) {
           ++orientationToken
+          portraitWaitPending = false
+          stopPortraitWaiter()
           requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
           val token = ++orientationToken
+          portraitWaitPending = true
+          stopPortraitWaiter()
           requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-          window.decorView.postDelayed({
-            if (token == orientationToken && !isFinishing && !isDestroyed) {
-              requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+          val releasedAt = SystemClock.elapsedRealtime()
+          var lastOrientation = OrientationEventListener.ORIENTATION_UNKNOWN
+          fun releaseIfReady(): Boolean {
+            if (token != orientationToken) {
+              return true
             }
-          }, 450L)
+            if (isFinishing || isDestroyed) {
+              portraitWaitPending = false
+              stopPortraitWaiter()
+              return true
+            }
+            if (SystemClock.elapsedRealtime() - releasedAt < 450L) {
+              return false
+            }
+            if (lastOrientation != OrientationEventListener.ORIENTATION_UNKNOWN &&
+                !isUprightPortrait(lastOrientation)) {
+              return false
+            }
+            portraitWaitPending = false
+            stopPortraitWaiter()
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            return true
+          }
+          val listener = object : OrientationEventListener(this@MainActivity) {
+            override fun onOrientationChanged(orientation: Int) {
+              if (token != orientationToken || isFinishing || isDestroyed) {
+                disable()
+                if (portraitWaiter === this) portraitWaiter = null
+                return
+              }
+              lastOrientation = orientation
+              if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN || isUprightPortrait(orientation)) {
+                releaseIfReady()
+              }
+            }
+          }
+          if (listener.canDetectOrientation()) {
+            portraitWaiter = listener
+            listener.enable()
+            window.decorView.postDelayed({
+              releaseIfReady()
+            }, 450L)
+          } else {
+            window.decorView.postDelayed({
+              if (token == orientationToken && !isFinishing && !isDestroyed) {
+                portraitWaitPending = false
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+              }
+            }, 450L)
+          }
         }
       }
     }
@@ -585,6 +668,7 @@ class MainActivity : TauriActivity() {
       webView.addJavascriptInterface(HapticBridge(applicationContext), "__HG_HAPTIC__")
       webView.addJavascriptInterface(CacheBridge(webView), "__HG_CACHE__")
       webView.addJavascriptInterface(AppBridge(), "__HG_ANDROID__")
+      SourceFileImports.attach(webView)
     } catch (_: Throwable) {}
   }
 
@@ -622,6 +706,19 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun captureSourceFile(intent: Intent?) {
+    val handler = Handler(Looper.getMainLooper())
+    SourceFileImports.capture(applicationContext, intent) {
+      handler.post {
+        val content = findViewById<View>(android.R.id.content) ?: return@post
+        val wv = findWebView(content) ?: return@post
+        try {
+          wv.evaluateJavascript("window.dispatchEvent(new Event('hg:source-file'));", null)
+        } catch (_: Throwable) {}
+      }
+    }
+  }
+
   private fun keyboardOverlap(webView: WebView): Int {
     if (imeBottom == 0 || webView.height == 0) return 0
     val keyboardTop = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -652,6 +749,7 @@ class MainActivity : TauriActivity() {
         wv.addJavascriptInterface(HapticBridge(applicationContext), "__HG_HAPTIC__")
         wv.addJavascriptInterface(CacheBridge(wv), "__HG_CACHE__")
         wv.addJavascriptInterface(AppBridge(), "__HG_ANDROID__")
+        SourceFileImports.attach(wv)
       } catch (_: Throwable) {}
       for (delay in longArrayOf(150L, 600L, 1500L)) {
         wv.postDelayed({ pushInsets(content) }, delay)
@@ -663,6 +761,7 @@ class MainActivity : TauriActivity() {
     super.onNewIntent(intent)
     setIntent(intent)
     captureDeepLink(intent)
+    captureSourceFile(intent)
   }
 
   override fun onResume() {
@@ -680,6 +779,25 @@ class MainActivity : TauriActivity() {
     super.onPause()
   }
 
+  override fun onStop() {
+    if (portraitWaitPending || portraitWaiter != null) {
+      ++orientationToken
+      portraitWaitPending = false
+      stopPortraitWaiter()
+      if (!isFinishing && !isDestroyed) {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+    }
+    super.onStop()
+  }
+
+  override fun onDestroy() {
+    ++orientationToken
+    portraitWaitPending = false
+    stopPortraitWaiter()
+    super.onDestroy()
+  }
+
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
     val content = findViewById<View>(android.R.id.content) ?: return
@@ -688,12 +806,21 @@ class MainActivity : TauriActivity() {
     content.postDelayed({ pushInsets(content) }, 80L)
   }
 
+  @Suppress("DEPRECATION")
+  private fun configureSoftInputResize() {
+    // Keep SOFT_INPUT_ADJUST_RESIZE for pre-Android 11 devices and OEM WebViews where
+    // adjustUnspecified may fall back to adjustPan; keyboardOverlap() deducts any resize
+    // already applied so --native-ime-overlap is never double-counted.
+    window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     onBackPressedDispatcher.addCallback(this, activityBackCallback)
     captureDeepLink(intent)
-    window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    captureSourceFile(intent)
+    configureSoftInputResize()
     val content = findViewById<View>(android.R.id.content) ?: return
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
       val bars = insets.getInsets(
@@ -723,6 +850,13 @@ class MainActivity : TauriActivity() {
   const normalize = (text) => text.trim().replace(/\s+/g, " ");
   const currentActivity = readFileSync(appActivityPath, "utf8");
   const normalized = normalize(currentActivity);
+  const sourceFileHelper = join(root, "src-tauri", "android", "SourceFileImports.kt");
+  const generatedHelper = join(dirname(appActivityPath), "SourceFileImports.kt");
+  if (!existsSync(sourceFileHelper)) fail(sourceFileHelper, "缺少 Android 视频源文件接收器");
+  if (!existsSync(generatedHelper) ||
+      readFileSync(generatedHelper, "utf8") !== readFileSync(sourceFileHelper, "utf8")) {
+    copyFileSync(sourceFileHelper, generatedHelper);
+  }
   // Also accept projects already generated with previous versions of this bridge.
   const previousPatchedHashes = new Set([
     "52a0435284e8cd76196b4e73ab2f8394f041675f7736af31e6c083aae4e72c31",
@@ -735,6 +869,11 @@ class MainActivity : TauriActivity() {
     "a602deded9803687e68df0b522ca7f92b3980b3344ad9ac3f848055c56ef188e",
     "d508057ff67e11981a7e6603602482db454bc18553bcd1a75dd5b96bd3defdbb",
     "bbf2fd5a04004233234b80b9250049d711200581041d917962eb9da63a30c28d",
+    "1cdbf16f3740c43773978ac08d2e8d3856698cf453253a61271cef579938df74",
+    "ef1281def7960b21babd37fa7a17f53eaa4edc8d0e31392fef78dc05a9c2fe6b",
+    "e75fe9108882924903bf834f5ddee4359b90b5ac9d234d4a0824f63ad7396dc1",
+    "d1f8376833b35d565f5768aa8f04e13937e871cedc90198c74c9e7f5bba10197",
+    "e7be875c652d4bf2d29a29520a6f141895c2d90e48a34779745bb5efae208b41",
   ]);
   if (![templateActivity, patchedActivity].some((expected) => normalize(expected) === normalized) &&
       !previousPatchedHashes.has(createHash("sha256").update(normalized).digest("hex"))) {
@@ -763,18 +902,63 @@ if (existsSync(gradlePath)) {
     writeFileSync(proguardPath, proguardRules);
   }
 
+  const findAndroidClose = (source) => {
+    const androidMatch = source.match(/(?:^|\n)android\s*\{/);
+    if (!androidMatch) fail(gradlePath, "缺少 android { 块");
+    let idx = androidMatch.index + androidMatch[0].length;
+    let depth = 1;
+    let closeIdx = -1;
+    let quote = "";
+    while (idx < source.length) {
+      const ch = source[idx];
+      const nextCh = source[idx + 1] || "";
+      if (!quote && ch === "/" && nextCh === "/") {
+        const nl = source.indexOf("\n", idx);
+        idx = nl === -1 ? source.length : nl + 1;
+        continue;
+      }
+      if (!quote && ch === "/" && nextCh === "*") {
+        const end = source.indexOf("*/", idx + 2);
+        idx = end === -1 ? source.length : end + 2;
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\") { idx += 2; continue; }
+        if (ch === quote) quote = "";
+      } else {
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) { closeIdx = idx; break; }
+        }
+      }
+      idx += 1;
+    }
+    if (closeIdx === -1) fail(gradlePath, "android { 块未正常闭合");
+    return closeIdx;
+  };
+
   const gradleRaw = readFileSync(gradlePath, "utf8");
   let gradleNext = gradleRaw;
-  if (!gradleNext.includes("// hghubx-size-opt")) {
-    if (!/\bresourceConfigurations\b/.test(gradleNext)) {
-      const dcMatch = gradleNext.match(/\bdefaultConfig\s*\{/);
-      if (!dcMatch) fail(gradlePath, "缺少 defaultConfig 块");
-      const insertAt = dcMatch.index + dcMatch[0].length;
+  // Migrate deprecated defaultConfig.resourceConfigurations from earlier patched projects.
+  gradleNext = gradleNext.replace(/\n[ \t]*resourceConfigurations\s*\+=\s*listOf\([^\n]*\)/g, "");
+  const localeFilterLine = 'localeFilters += listOf("zh", "zh-rCN", "zh-rTW", "zh-rHK", "en")';
+  if (!/\blocaleFilters\b/.test(gradleNext)) {
+    const arMatch = gradleNext.match(/^\s{4}androidResources\s*\{/m);
+    if (arMatch) {
+      const insertAt = arMatch.index + arMatch[0].length;
       gradleNext =
         gradleNext.slice(0, insertAt) +
-        '\n        resourceConfigurations += listOf("zh", "zh-rCN", "zh-rTW", "zh-rHK", "en")' +
+        `\n        ${localeFilterLine}` +
         gradleNext.slice(insertAt);
+    } else {
+      const closeIdx = findAndroidClose(gradleNext);
+      const androidResourcesBlock = `    androidResources {\n        ${localeFilterLine}\n    }\n`;
+      gradleNext = gradleNext.slice(0, closeIdx) + androidResourcesBlock + gradleNext.slice(closeIdx);
     }
+  }
+  if (!gradleNext.includes("// hghubx-size-opt")) {
     if (!/\bisShrinkResources\b/.test(gradleNext)) {
       const relMatch = gradleNext.match(/getByName\("release"\)\s*\{[\s\S]*?isMinifyEnabled\s*=\s*true/);
       if (!relMatch) fail(gradlePath, "缺少 release isMinifyEnabled 配置");
@@ -785,39 +969,7 @@ if (existsSync(gradlePath)) {
         gradleNext.slice(insertAt);
     }
     if (!/^\s{4}packaging\s*\{/m.test(gradleNext)) {
-      const androidMatch = gradleNext.match(/(?:^|\n)android\s*\{/);
-      if (!androidMatch) fail(gradlePath, "缺少 android { 块");
-      let idx = androidMatch.index + androidMatch[0].length;
-      let depth = 1;
-      let closeIdx = -1;
-      let quote = "";
-      while (idx < gradleNext.length) {
-        const ch = gradleNext[idx];
-        const nextCh = gradleNext[idx + 1] || "";
-        if (!quote && ch === "/" && nextCh === "/") {
-          const nl = gradleNext.indexOf("\n", idx);
-          idx = nl === -1 ? gradleNext.length : nl + 1;
-          continue;
-        }
-        if (!quote && ch === "/" && nextCh === "*") {
-          const end = gradleNext.indexOf("*/", idx + 2);
-          idx = end === -1 ? gradleNext.length : end + 2;
-          continue;
-        }
-        if (quote) {
-          if (ch === "\\") { idx += 2; continue; }
-          if (ch === quote) quote = "";
-        } else {
-          if (ch === '"' || ch === "'") quote = ch;
-          else if (ch === "{") depth += 1;
-          else if (ch === "}") {
-            depth -= 1;
-            if (depth === 0) { closeIdx = idx; break; }
-          }
-        }
-        idx += 1;
-      }
-      if (closeIdx === -1) fail(gradlePath, "android { 块未正常闭合");
+      const closeIdx = findAndroidClose(gradleNext);
       const packagingBlock = `    // hghubx-size-opt
     packaging {
         jniLibs {
@@ -838,9 +990,9 @@ if (existsSync(gradlePath)) {
 `;
       gradleNext = gradleNext.slice(0, closeIdx) + packagingBlock + gradleNext.slice(closeIdx);
     }
-    if (gradleNext !== gradleRaw) {
-      writeFileSync(gradlePath, gradleNext);
-    }
+  }
+  if (gradleNext !== gradleRaw) {
+    writeFileSync(gradlePath, gradleNext);
   }
   console.log("[splash] Android 构建体积优化（R8 资源裁剪 / 语言筛选 / .so 压缩 / ProGuard keep）已写入 build.gradle.kts");
 }

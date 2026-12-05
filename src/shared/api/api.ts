@@ -27,6 +27,7 @@ export const isHarmony = /OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
 export const isLinux = !isAndroid && !isIos && !isMacos && !isHarmony && /Linux|X11/i.test(ua);
 /** Linux 桌面 WebKitGTK 宿主（区别于 Linux 下的 Chromium 自动化测试环境）。 */
 export const isLinuxWebKit = isLinux && !/Chrome|Chromium|Edg\//i.test(ua);
+export function isPictureEnhanceSupported(): boolean { return !isLinuxWebKit; }
 export const platform: "android" | "ios" | "windows" | "macos" | "linux" | "harmony" =
   isAndroid ? "android" : isIos ? "ios" : isHarmony ? "harmony" : isMacos ? "macos" : isLinux ? "linux" : "windows";
 /** WebView 内核版本：能不能走 MSE、能解哪些封装，是「无法播放」的首要判据。

@@ -10,6 +10,7 @@ export type SourceChoice = { value: string; label: string; disabled?: boolean };
 type ChoiceGroup = { label?: string; options: readonly SourceChoice[] };
 type SourceSelectProps = {
   id?: string;
+  labelledBy?: string;
   label: string;
   value: string;
   groups: readonly ChoiceGroup[];
@@ -64,7 +65,7 @@ function ChoiceList({ label, value, groups, onPick }: Pick<SourceSelectProps, "l
 }
 
 export const SourceSelect = forwardRef<HTMLButtonElement, SourceSelectProps>(function SourceSelect({
-  id, label, value, groups, onChange, className = "",
+  id, labelledBy, label, value, groups, onChange, className = "",
 }, ref) {
   const [picker, setPicker] = useState({ open: false, revision: 0 });
   const { open, revision } = picker;
@@ -84,9 +85,11 @@ export const SourceSelect = forwardRef<HTMLButtonElement, SourceSelectProps>(fun
     }} />
   </div>;
 
+  const ariaLabelledBy = [labelledBy, labelId, current ? valueId : null].filter(Boolean).join(" ");
+
   return <div className={`min-w-0 ${className}`}>
     <Button ref={ref} id={id} type="button" className="ios-input source-select-trigger"
-      aria-labelledby={current ? `${labelId} ${valueId}` : labelId} aria-haspopup="dialog" aria-expanded={open}
+      aria-labelledby={ariaLabelledBy} aria-haspopup="dialog" aria-expanded={open}
       onClick={event => {
         event.currentTarget.focus({ preventScroll: true });
         openPicker();

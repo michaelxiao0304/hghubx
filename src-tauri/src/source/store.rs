@@ -300,13 +300,13 @@ impl SourceStore {
         if !is_safe_id(&id) {
             return Err("视频源 id 非法".into());
         }
-        let prev_ver = g.registry.records.get(&id).map(|old| {
+        let prev_ver = g.registry.records.get(&id).and_then(|old| {
             if old.version != pkg.manifest.version {
                 Some(old.version.clone())
             } else {
                 old.previous_version.clone()
             }
-        }).flatten();
+        });
 
         // Write new release atomically BEFORE mutating registry so failed writes leave old version intact.
         Self::save_package_file(g, &pkg)?;

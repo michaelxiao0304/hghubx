@@ -11,10 +11,10 @@
 | `schemaVersion` | 包和 `manifest` 两处均是数字 `1` |
 | `manifest.id` | 3～96 位小写 ASCII 字母、数字、点、横杠、下划线；首尾是字母或数字；不含连续点 |
 | `manifest.name` | 非空，不超过 80 个字符且不含尖括号；`description` 和 `author` 可省 |
-| `manifest.version`、`manifest.apiVersion` | 建议用三段数字如 `1.0.0`；版本文本最多 32 字节；API 版本用字符串 `"1"` |
+| `manifest.version`、`manifest.apiVersion` | **必须**符合三段语义化版本 `major.minor.patch`（如 `1.0.0`，不可带 `v` 前缀或仅两段，最多 32 字节且不含 `..`/`/`/`\`；允许 `-prerelease` 后缀，但自动更新比较只看前三段数字）；API 版本用字符串 `"1"` |
 | `manifest.runtime` | `kind: "quickjs"`；开发目录可用相对入口，成品 `entry: "inline"` |
-| `manifest.capabilities` | 用布尔值声明支持的模块和播放格式；声明与方法的关系见[方法参考](methods.md) |
-| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项需 `id`、`label`，可有 `icon`、`sorts`；频道可额外配置 `kind`、`preview` |
+| `manifest.capabilities` | 用布尔值声明支持的模块和播放格式（`playback.subtitles` 为保留字段，当前暂未启用）；声明与方法的关系见[方法参考](methods.md) |
+| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项 `id`、`label` 非空且最多 64 字符、不含尖括号；`icon` 最多 24 字符；`sorts` 最多 16 项；频道可额外配置 `kind`、`preview` |
 | `manifest.links.videoIdPathPattern` | 可选；匹配当前源的 URL 路径，首个捕获组应是可用的数字影片 ID；字段最多 128 字节 |
 | `manifest.media.imageDecrypt` | 仅在封面实际需要时使用；`algorithm: "aes-128-cbc"`；`key`、`iv` 为 16 字节 ASCII，或解码为 16 字节的 Base64／Base64URL |
 | `code` | 内联 JavaScript，非空，最多 256 KiB；JSON 输入和分享口令输入各最多 512 KiB |
@@ -23,6 +23,8 @@
 
 `catalog.shortcuts` 和 `catalog.channels` 的 `sorts` 最多 16 项，可为字符串 key 或
 `{ key, name, default? }`。每组至多一个 `default: true`；未指定时用第一项。
+`icon` 支持 8 个内置图标名：`clock`、`star`、`spark`、`award`、`flame`、`film`、`layers`、`trophy`（其余回退 `film`）。
+频道 `kind` 为 `"post"` 时作为图文频道（受 `capabilities.posts` 控制），其余视为视频频道。
 频道 `preview` 可配 `limit`（1～20）、`cate`、`moreLabel`、`moreCate`、`moreName`
 及 `moreKind: "channel" | "ranks"`。字段类型见[类型声明](../../sdk/source-plugin/v1/index.d.ts)。
 分享口令由打包工具生成；是 `hghubx-src://` 加上 gzip 后的 Base64URL 文本。
@@ -32,7 +34,7 @@
 | 清单字段 | 作用 |
 | --- | --- |
 | `network.origins` | 业务 API 固定线路；首项是默认地址。正常业务应读取 `host.info.baseUrl`，不要在脚本里覆盖用户的线路选择 |
-| `network.mediaOrigins` | 封面、媒体及播放链需要的域，用于客户端的本地媒体路由；不能把它当业务 API 的通用放行列表 |
+| `network.mediaOrigins` | 声明封面、媒体及播放链所使用的 HTTPS origin，参与清单校验、离线源判定、签名载荷和 `host.info.mediaOrigins`；**不会加入 `host.fetch` 白名单**，当前客户端本地媒体路由也不以此字段拦截媒体域名 |
 | `network.publishOrigins` | `discoverMirrors` 读取发布页所需的地址；另可使用 `origins` 中的地址 |
 | `updateUrls` | 独立的包更新地址；不自动加入业务请求白名单 |
 
@@ -47,18 +49,18 @@ origin。重定向也必须经过宿主的地址与网络校验。登录凭据�
 
 | 接口 | 入参、返回及边界 |
 | --- | --- |
-| `host.info` | 只读对象：`sourceId`、`name`、`version`、`baseUrl`、三类地址清单和 `limits` |
+| `host.info` | 只读对象：`sourceId`、`name`、`version`、`baseUrl`、三类地址清单和 `limits`（`maxHtmlBytes` 与 `maxResponseBytes` 单位为字节，`timeoutMs` 为毫秒） |
 | `host.auth.token` | 当前调用受授权时的令牌，否则为 `null`；不要持久化，不要把它写入错误与返回数据 |
-| `host.fetch(req)` | 同步；`req: { url, method?, headers?, body?, timeoutMs? }`；支持 GET、POST、HEAD、PUT、DELETE，默认 GET；返回 `{ ok, status, url, headers, text }`；非 2xx 要检查 `ok`，网络和策略错误会抛出异常 |
+| `host.fetch(req)` | 同步；`req: { url, method?, headers?, body?, timeoutMs? }`；支持 GET、POST、HEAD、PUT、DELETE，默认 GET（`body` 仅在 POST／PUT／DELETE 时发送）；返回 `{ ok, status, url, headers, text }`；非 2xx 要检查 `ok`，网络和策略错误会抛出异常 |
 | `host.htmlQuery(html, selector)` | 同步；返回 `{ text, html, attrs }[]`；输入最多 2 MiB，CSS 选择器最多 256 字节，最多返回 200 项 |
-| `host.crypto` | 摘要、随机数、Base64、临时 ECDH、AES-GCM、HMAC；参数和返回见[类型声明](../../sdk/source-plugin/v1/index.d.ts) |
+| `host.crypto` | 摘要、随机数（`len` 夹紧至 1～256 字节）、Base64、临时 ECDH（单次调用最多 16 个密钥，`ecdhP256Derive` 限 1～8 项 `infos` 且一次性消费 `handle`）、AES-GCM、HMAC；参数和返回见[类型声明](../../sdk/source-plugin/v1/index.d.ts) |
 | `host.storage.get(key)` | 返回字符串或 `null` |
 | `host.storage.set(key, value)` | 存 UTF-8 字符串；传 `null` 删除；超限或落盘错误抛出异常 |
 
-运行时内存上限 16 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化、线路探测等调用可用更短时限；
-`host.info.limits.timeoutMs` 是本次配置。`host.fetch` 有独立的 HTTP 超时，最多跟随 5 次重定向；
-请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 `Host`、`Cookie`、`Proxy-Authorization`
-等受限请求头，也不会把 `Set-Cookie` 返回给脚本。
+运行时内存上限 16 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化（6 秒）、线路探测（常规 6 秒、主线路自动选线首探 3 秒）等调用可用更短时限；
+`host.info.limits.timeoutMs` 是本次配置。`host.fetch` 的 `timeoutMs` 默认 10000 毫秒，转秒后夹紧至 2～20 秒，最多跟随 5 次重定向；
+常规调用中单次 `host.fetch` 不按脚本剩余时限提前中断（一键检测时受剩余时限约束），但请求返回回到 JS 后若已超脚本时限会立即中止执行。
+请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 7 个受限请求头（`Host`、`Connection`、`Keep-Alive`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authorization`、`Cookie`），也不会把 `Set-Cookie` 返回给脚本。
 
 ### 存储与稳定 ID
 

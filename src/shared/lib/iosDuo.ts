@@ -63,8 +63,11 @@ type SegmentRect = {
   bottom?: number;
 };
 
+type NativeDivision = { axis: "horizontal" | "vertical"; before: number; after: number };
+
 type DuoWindow = Window & {
   __HG_IOS_DUO__?: IosDuoNativeSnapshot | null;
+  __HG_IOS_DUO_FOLD__?: NativeDivision | null;
   viewport?: { segments?: readonly SegmentRect[] | null };
 };
 
@@ -115,29 +118,24 @@ function matchMediaSafe(query: string): boolean {
  * 1) iOS native snapshot (`window.__HG_IOS_DUO__`: bounds, Split View edge, iOS 27 `verticalBarEdge`)
  * 2) WebKit Viewport Segments & Device Posture APIs (`window.viewport.segments`, media queries)
  * 3) iPhone Duo physical geometry proportions (5.36" ~3:4 outer vs 7.58" ~4:3 inner).
+ * iPads are excluded before any posture or geometry checks.
  * Standard slab iPhones (e.g. 390x844, aspect >= 2.0) stay `"off"`.
  */
 export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
-  if (!enabled || typeof window === "undefined") return OFF_DUO_LAYOUT;
+  if (!enabled || typeof window === "undefined" || isIpadLike()) return OFF_DUO_LAYOUT;
   const w = window.innerWidth;
   const viewportHeight = window.innerHeight;
   if (w <= 0 || viewportHeight <= 0) return OFF_DUO_LAYOUT;
 
-  const native = (window as DuoWindow).__HG_IOS_DUO__ ?? null;
+  const { __HG_IOS_DUO__: native, __HG_IOS_DUO_FOLD__: division } = window as DuoWindow;
   // The iOS keyboard can shrink the WebView without changing the window's posture.
   // Match widths before reusing a height so a stale pre-rotation snapshot is ignored.
   const windowHeight = native?.winW === w ? native.winH : undefined;
   const outerHeight = window.outerWidth === w ? window.outerHeight : 0;
   const h = Math.max(viewportHeight, windowHeight || outerHeight || 0);
-  const segments = readViewportSegments();
-  const posture = readDevicePosture();
-
-  let splitEdge: "left" | "right" | null = null;
-  if (native?.verticalBarEdge === "left" || native?.verticalBarEdge === "right") {
-    splitEdge = native.verticalBarEdge;
-  } else if (native?.screenW && native?.winW && native.winW < native.screenW * 0.72) {
-    splitEdge = (native.winX ?? 0) < native.screenW * 0.25 ? "left" : "right";
-  }
+  // A null native division is authoritative too: opening flat clears the fold.
+  const segments = division === undefined ? readViewportSegments() : [];
+  const posture = division === undefined ? readDevicePosture() : null;
 
   // Real iOS 27 iPhone Duo places the system status bar vertically along one outer side edge
   // (asymmetric safe-area inset ~64–84pt on one side and ~0pt on the opposite side).
@@ -148,23 +146,38 @@ export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
     natR >= 44 && natL <= 24 ? "right"
       : natL >= 44 && natR <= 24 ? "left"
         : null;
+
+  const hasSplitBounds = Boolean(native?.screenW && native?.winW && native.winW < native.screenW * 0.85);
+  let splitEdge: "left" | "right" | null = null;
+  if (native?.verticalBarEdge === "left" || native?.verticalBarEdge === "right") {
+    splitEdge = native.verticalBarEdge;
+  } else if (hasSplitBounds && native) {
+    if (typeof native.winX === "number" && Number.isFinite(native.winX)) {
+      const centerX = native.winX + (native.winW ?? w) / 2;
+      splitEdge = centerX < (native.screenW ?? w) / 2 ? "left" : "right";
+    } else {
+      splitEdge = inferredSideEdge;
+    }
+  }
   const sideEdge = splitEdge ?? inferredSideEdge;
 
   // Tier 1/2: Vertical fold segments -> Seated / Laptop flex mode (top video + bottom deck).
   const hasVertSegments = segments.length >= 2 && segments[1].top >= segments[0].top + segments[0].height - 1;
-  if (hasVertSegments || matchMediaSafe("(vertical-viewport-segments: 2)") || native?.foldAxis === "horizontal") {
+  const nativeSeated = division?.axis === "horizontal" ? division : null;
+  if (nativeSeated || (division === undefined && (hasVertSegments || matchMediaSafe("(vertical-viewport-segments: 2)") || native?.foldAxis === "horizontal"))) {
     const s0 = hasVertSegments ? segments[0] : null;
     const s1 = hasVertSegments ? segments[1] : null;
-    const hingeGap = s0 && s1
-      ? Math.max(0, Math.round(s1.top - (s0.top + s0.height)))
-      : Math.max(0, Math.round(native?.hingeGap ?? 0));
+    const top = nativeSeated ? Math.floor(Math.round(h * nativeSeated.before * 100) / 100) : null;
+    const hingeGap = nativeSeated && top !== null ? Math.ceil(Math.round(h * nativeSeated.after * 100) / 100) - top
+      : s0 && s1 ? Math.max(0, Math.round(s1.top - (s0.top + s0.height)))
+        : Math.max(0, Math.round(native?.hingeGap ?? 0));
     return {
       active: true,
       pose: "inner-seated",
       barEdge: "bottom",
       splitMode: "seated",
       dockWidth: "0px",
-      topStageHeight: s0 ? `${Math.round(s0.height)}px` : `calc(50% - ${Math.round(hingeGap / 2)}px)`,
+      topStageHeight: top !== null ? `${top}px` : s0 ? `${Math.round(s0.height)}px` : `calc(50% - ${Math.round(hingeGap / 2)}px)`,
       hingeGap,
       outerLandscapeCompressed: false,
       isInner: true,
@@ -173,20 +186,20 @@ export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
 
   // Tier 1/2: Horizontal fold segments -> Partially folded book pose (1/2 + 1/2 aligned to hinge).
   const hasHorizSegments = segments.length >= 2 && segments[1].left >= segments[0].left + segments[0].width - 1;
-  if (
-    hasHorizSegments
-    || matchMediaSafe("(horizontal-viewport-segments: 2)")
-    || native?.foldAxis === "vertical"
-    || (posture === "folded" && w >= 700 && w > h)
-  ) {
+  const nativeBook = division?.axis === "vertical" ? division : null;
+  if (nativeBook || (division === undefined && (
+    hasHorizSegments || matchMediaSafe("(horizontal-viewport-segments: 2)")
+    || native?.foldAxis === "vertical" || (posture === "folded" && w >= 700 && w > h)
+  ))) {
     const s0 = hasHorizSegments ? segments[0] : null;
     const s1 = hasHorizSegments ? segments[1] : null;
-    const hingeGap = s0 && s1
-      ? Math.max(0, Math.round(s1.left - (s0.left + s0.width)))
-      : Math.max(0, Math.round(native?.hingeGap ?? 0));
-    const dockWidth = s1
-      ? `${Math.round(s1.width)}px`
-      : `calc(50% - ${Math.round(hingeGap / 2)}px)`;
+    const right = nativeBook ? Math.ceil(Math.round(w * nativeBook.after * 100) / 100) : null;
+    const hingeGap = nativeBook && right !== null ? right - Math.floor(Math.round(w * nativeBook.before * 100) / 100)
+      : s0 && s1 ? Math.max(0, Math.round(s1.left - (s0.left + s0.width)))
+        : Math.max(0, Math.round(native?.hingeGap ?? 0));
+    const dockWidth = right !== null ? `${w - right}px`
+      : s1 ? `${Math.round(s1.width)}px`
+        : `calc(50% - ${Math.round(hingeGap / 2)}px)`;
     return {
       active: true,
       pose: "inner-book",
@@ -201,12 +214,12 @@ export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
   }
 
   // Split View multitasking sub-window on inner display: outer-edge vertical controls.
-  if (splitEdge && native?.screenW && native?.winW && native.winW < native.screenW * 0.72) {
+  if (sideEdge && hasSplitBounds) {
     const isLand = w > h;
     return {
       active: true,
       pose: isLand ? "outer-land" : "outer-port",
-      barEdge: splitEdge,
+      barEdge: sideEdge,
       splitMode: "none",
       dockWidth: "0px",
       topStageHeight: "100%",
@@ -216,10 +229,8 @@ export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
     };
   }
 
-  const ipad = isIpadLike();
-
   // Tier 3: Unfolded inner display landscape (~890x626 / ~924x650 pt, ~4:3) -> 2/3 video + 1/3 dock.
-  if (!ipad && w >= 720 && w < 1000 && h >= 480 && h < 760 && w > h && w / h <= 1.85) {
+  if (w >= 720 && w < 1000 && h >= 480 && h < 760 && w > h && w / h <= 1.85) {
     return {
       active: true,
       pose: "inner-open",
@@ -235,7 +246,7 @@ export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
 
   // Tier 3: Unfolded inner display portrait (~626x890 / ~650x924 pt).
   // Reverts to horizontal bottom bar per HIG unless iOS 27 reports a side vertical bar edge.
-  if (!ipad && w >= 560 && w < 760 && h >= 720 && h < 1000 && h > w && h / w <= 1.85) {
+  if (w >= 560 && w < 760 && h >= 720 && h < 1000 && h > w && h / w <= 1.85) {
     return {
       active: true,
       pose: "inner-port",
@@ -250,7 +261,7 @@ export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
   }
 
   // Tier 3: Closed outer display portrait (~466x678 / ~470x650 pt, wide ~3:4 passport; excludes narrow slab iPhones >= 1.78).
-  if (!ipad && w >= 380 && w < 560 && h >= 500 && h < 780 && h > w && h / w <= 1.68) {
+  if (w >= 380 && w < 560 && h >= 500 && h < 780 && h > w && h / w <= 1.68) {
     return {
       active: true,
       pose: "outer-port",
@@ -265,7 +276,7 @@ export function resolveIosDuoLayout(enabled: boolean): IosDuoLayout {
   }
 
   // Tier 3: Closed outer display landscape (~650x470 / ~678x466 pt) -> vertical bar compressed on right edge above camera.
-  if (!ipad && h >= 380 && h < 560 && w >= 500 && w < 780 && w > h && w / h <= 1.68) {
+  if (h >= 380 && h < 560 && w >= 500 && w < 780 && w > h && w / h <= 1.68) {
     return {
       active: true,
       pose: "outer-land",
@@ -311,38 +322,55 @@ function sameDuoLayout(a: IosDuoLayout, b: IosDuoLayout): boolean {
     && a.isInner === b.isInner;
 }
 
-let cachedEnabled = false;
+type NativeSafeAreaProp = "--native-sat" | "--native-sab" | "--native-sal" | "--native-sar";
+
 let cachedLayout: IosDuoLayout = OFF_DUO_LAYOUT;
 const listeners = new Set<() => void>();
+const ownedNativeSafeAreaVars = new Set<NativeSafeAreaProp>();
 let nativeSyncTimer = 0;
+
+function clearOwnedNativeSafeAreaVars() {
+  if (typeof document === "undefined" || ownedNativeSafeAreaVars.size === 0) return;
+  const root = document.documentElement;
+  for (const prop of ownedNativeSafeAreaVars) {
+    root.style.removeProperty(prop);
+  }
+  ownedNativeSafeAreaVars.clear();
+}
 
 function syncNativeSafeAreaVars(enabled: boolean, active: boolean) {
   if (typeof document === "undefined" || !enabled || !active) return;
   const native = (window as DuoWindow).__HG_IOS_DUO__;
-  if (!native) return;
+  if (!native) {
+    clearOwnedNativeSafeAreaVars();
+    return;
+  }
   const root = document.documentElement;
-  if (typeof native.topInset === "number" && Number.isFinite(native.topInset)) {
-    root.style.setProperty("--native-sat", `${Math.max(0, Math.round(native.topInset))}px`);
-  }
-  if (typeof native.bottomInset === "number" && Number.isFinite(native.bottomInset)) {
-    root.style.setProperty("--native-sab", `${Math.max(0, Math.round(native.bottomInset))}px`);
-  }
-  if (typeof native.leftInset === "number" && Number.isFinite(native.leftInset)) {
-    root.style.setProperty("--native-sal", `${Math.max(0, Math.round(native.leftInset))}px`);
-  }
-  if (typeof native.rightInset === "number" && Number.isFinite(native.rightInset)) {
-    root.style.setProperty("--native-sar", `${Math.max(0, Math.round(native.rightInset))}px`);
-  }
+  const setVar = (prop: NativeSafeAreaProp, value: number | undefined) => {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      root.style.setProperty(prop, `${Math.max(0, Math.round(value))}px`);
+      ownedNativeSafeAreaVars.add(prop);
+    } else if (ownedNativeSafeAreaVars.delete(prop)) {
+      root.style.removeProperty(prop);
+    }
+  };
+  setVar("--native-sat", native.topInset);
+  setVar("--native-sab", native.bottomInset);
+  setVar("--native-sal", native.leftInset);
+  setVar("--native-sar", native.rightInset);
 }
 
 function recomputeAndNotify(enabled: boolean, triggerNativeSync = false) {
   const next = resolveIosDuoLayout(enabled);
-  if (cachedEnabled !== enabled || !sameDuoLayout(cachedLayout, next)) {
-    cachedEnabled = enabled;
+  if (!sameDuoLayout(cachedLayout, next)) {
     cachedLayout = next;
     listeners.forEach((fn) => fn());
   }
-  syncNativeSafeAreaVars(enabled, next.active);
+  if (enabled && next.active) {
+    syncNativeSafeAreaVars(true, true);
+  } else {
+    clearOwnedNativeSafeAreaVars();
+  }
   if (triggerNativeSync && enabled && isIos) {
     window.clearTimeout(nativeSyncTimer);
     nativeSyncTimer = window.setTimeout(() => {
@@ -356,8 +384,8 @@ let teardownGlobals: (() => void) | null = null;
 
 function ensureGlobalListeners() {
   if (teardownGlobals || typeof window === "undefined") return;
-  const onViewportChange = () => recomputeAndNotify(cachedEnabled, true);
-  const onNativeMetrics = () => recomputeAndNotify(cachedEnabled, false);
+  const onViewportChange = () => recomputeAndNotify(true, true);
+  const onNativeMetrics = () => recomputeAndNotify(true, false);
   const vv = window.visualViewport;
   const mqlH = typeof window.matchMedia === "function" ? window.matchMedia("(horizontal-viewport-segments: 2)") : null;
   const mqlV = typeof window.matchMedia === "function" ? window.matchMedia("(vertical-viewport-segments: 2)") : null;
@@ -384,7 +412,14 @@ function ensureGlobalListeners() {
   };
 }
 
+const noopSubscribe = () => () => {};
+const getDisabledSnapshot = () => OFF_DUO_LAYOUT;
+const getEnabledSnapshot = () => cachedLayout;
+
 function subscribe(fn: () => void) {
+  if (activeSubscribers === 0) {
+    cachedLayout = resolveIosDuoLayout(true);
+  }
   listeners.add(fn);
   activeSubscribers += 1;
   ensureGlobalListeners();
@@ -395,23 +430,20 @@ function subscribe(fn: () => void) {
   };
 }
 
-function getSnapshot(enabled: boolean): IosDuoLayout {
-  if (cachedEnabled !== enabled) {
-    cachedEnabled = enabled;
-    cachedLayout = resolveIosDuoLayout(enabled);
-  }
-  return cachedLayout;
-}
-
 /** Reactive iPhone Duo posture & layout hook. Returns `OFF_DUO_LAYOUT` when disabled. */
 export function useIosDuoLayout(enabled: boolean): IosDuoLayout {
   const layout = useSyncExternalStore(
-    subscribe,
-    () => getSnapshot(enabled),
-    () => OFF_DUO_LAYOUT,
+    enabled ? subscribe : noopSubscribe,
+    enabled ? getEnabledSnapshot : getDisabledSnapshot,
+    getDisabledSnapshot,
   );
   useEffect(() => {
-    recomputeAndNotify(enabled, false);
+    if (enabled) {
+      recomputeAndNotify(true, false);
+    } else if (activeSubscribers === 0) {
+      cachedLayout = OFF_DUO_LAYOUT;
+      clearOwnedNativeSafeAreaVars();
+    }
   }, [enabled]);
   return layout;
 }
@@ -429,10 +461,7 @@ export function useIosDuoRootSync(layout: IosDuoLayout, enabled: boolean) {
       root.style.removeProperty("--duo-top-h");
       root.style.removeProperty("--duo-hinge-gap");
       root.style.removeProperty("--duo-bar-clearance");
-      root.style.removeProperty("--native-sat");
-      root.style.removeProperty("--native-sab");
-      root.style.removeProperty("--native-sal");
-      root.style.removeProperty("--native-sar");
+      clearOwnedNativeSafeAreaVars();
     };
     if (!enabled || !layout.active) {
       clear();

@@ -5,6 +5,7 @@ const FADE_HOLD_MS = 3000;
 
 export type HomeNavIdle = { phase: IdlePhase; fadeOpacity: number; onActivity: () => void };
 export const HomeNavIdleContext = createContext<((value: HomeNavIdle | null) => void) | null>(null);
+export const DuoSeatedDeckContext = createContext<((mounted: boolean) => void) | null>(null);
 
 export function useHomeNavIdle(active: boolean, phase: IdlePhase, fadeOpacity: number, onActivity: () => void) {
   const publish = useContext(HomeNavIdleContext);

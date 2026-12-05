@@ -268,8 +268,8 @@ jobs:
           PREFIX="HGhubX"
           KS="$RUNNER_TEMP/release.keystore"
           echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
-          BT="$(ls "$ANDROID_SDK_ROOT/build-tools" | sort -V | tail -1)"
-          APKSIGNER="$ANDROID_SDK_ROOT/build-tools/$BT/apksigner"
+          BT="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          APKSIGNER="$ANDROID_HOME/build-tools/$BT/apksigner"
           mkdir -p artifacts
           found=0
           for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
@@ -285,7 +285,7 @@ jobs:
           done
           rm -f "$KS"
           if [ "$found" -eq 0 ]; then echo "::error::没有找到 release APK"; exit 1; fi
-          AAPT2="$(ls "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | sort -V | tail -1)"
+          AAPT2="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
           for a in artifacts/*.apk; do "$AAPT2" dump badging "$a" | grep -m1 "^package:"; done
           ls -lh artifacts
       - uses: actions/upload-artifact@v7
@@ -297,7 +297,7 @@ jobs:
   macos:
     name: macOS (universal dmg)
     needs: [preflight]
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 60
     if: >-
       github.event_name != 'workflow_dispatch' ||
@@ -309,15 +309,6 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.quick && '4' || '1' }}
     steps:
       - uses: actions/checkout@v7
-      - name: 切换至最新 Xcode 27 SDK
-        shell: bash
-        run: |
-          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E '/Xcode_[0-9]+(\.[0-9]+)?\.app$' | sort -V | tail -1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
-          xcodebuild -showsdks
       - name: 版本号对齐 tag
         shell: bash
         run: node scripts/set-version.mjs "${{ needs.preflight.outputs.version }}"
@@ -330,7 +321,7 @@ jobs:
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
-          key: macos-xcode27
+          key: macos
       - name: 配置桌面更新公钥
         if: needs.preflight.outputs.updater_mode != 'off'
         env:
@@ -400,15 +391,9 @@ jobs:
       APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
     steps:
       - uses: actions/checkout@v7
-      - name: 切换至最新 Xcode 27 SDK
+      - name: 切换并校验 Xcode 27 SDK
         shell: bash
-        run: |
-          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E '/Xcode_[0-9]+(\.[0-9]+)?\.app$' | sort -V | tail -1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
-          xcodebuild -showsdks
+        run: bash scripts/select-xcode-27.sh
       - name: 版本号对齐 tag
         shell: bash
         run: node scripts/set-version.mjs "${{ needs.preflight.outputs.version }}"
@@ -537,8 +522,8 @@ jobs:
           if [ -f /etc/apt/sources.list ]; then
             sudo sed -i -E 's|https?://[^/[:space:]]+/ubuntu/?|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g' /etc/apt/sources.list
           fi
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
             cmake ninja-build clang libclang-dev pkg-config libssl-dev \
             default-jdk-headless unzip zip jq
       - uses: dtolnay/rust-toolchain@stable
@@ -546,7 +531,7 @@ jobs:
           targets: aarch64-unknown-linux-ohos
       - name: Restore HarmonyOS Command Line Tools 26.0.0.821 cache
         id: ohos-sdk-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/harmony
           key: ohos-sdk-26.0.0.821-linux-amd64-v1
@@ -557,8 +542,8 @@ jobs:
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           base="https://github.com/ErBWs/ohos-sdk/releases/download/26.0.0.821/ohos-sdk-linux-amd64.tar.gz"
-          curl --fail --location --retry 3 "$base.aa" -o "$work/sdk.aa"
-          curl --fail --location --retry 3 "$base.ab" -o "$work/sdk.ab"
+          curl -sS --fail --location --retry 3 "$base.aa" -o "$work/sdk.aa"
+          curl -sS --fail --location --retry 3 "$base.ab" -o "$work/sdk.ab"
           cat "$work/sdk.aa" "$work/sdk.ab" > "$work/ohos-sdk-linux-amd64.tar.gz"
           rm -f "$work/sdk.aa" "$work/sdk.ab"
           printf '%s  %s\n' \
@@ -568,13 +553,13 @@ jobs:
           tar -xzf "$work/ohos-sdk-linux-amd64.tar.gz" -C "$HARMONY_TOOLS_DIR"
       - name: Save HarmonyOS SDK cache
         if: steps.ohos-sdk-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/harmony
           key: ohos-sdk-26.0.0.821-linux-amd64-v1
       - name: Restore OHOS Tauri CLI and ohrs cache
         id: ohos-tools-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/.ohos-tools
           key: ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
@@ -592,7 +577,7 @@ jobs:
             --no-default-features --features native-tls
       - name: Save OHOS Tauri CLI and ohrs cache
         if: steps.ohos-tools-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/.ohos-tools
           key: ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
@@ -760,6 +745,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -768,6 +755,25 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: 生成产物 SHA-256 校验清单
+        run: |
+          set -euo pipefail
+          rm -f artifacts/SHA256SUMS.txt
+          (
+            cd artifacts
+            LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\0' \
+              | sort -z \
+              | xargs -0 -r sha256sum
+          ) > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          mv SHA256SUMS.txt artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS.txt
+          (cd artifacts && sha256sum -c SHA256SUMS.txt)
+      - name: 生成构建溯源证明（SLSA Provenance）
+        if: github.repository == 'zxsos/HGhubX'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: artifacts/*
       - name: 列出待发布文件
         run: ls -lh artifacts
       - name: 取版本说明
@@ -783,7 +789,7 @@ jobs:
             echo "body_path=" >> "$GITHUB_OUTPUT"
             echo "没有 $F，回退自动生成的说明"
           fi
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ needs.preflight.outputs.release_tag }}
           target_commitish: ${{ github.sha }}

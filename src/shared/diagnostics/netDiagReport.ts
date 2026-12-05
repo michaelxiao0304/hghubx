@@ -37,6 +37,7 @@ const VERDICT_TEXT: Record<string, string> = {
   tls_intercept: "TLS 证书校验失败",
   tls_fail: "TLS 握手失败",
   proxy_fail: "代理请求失败",
+  cross_origin_redirect: "线路跳转到外部域名",
   http_fail: "HTTP 请求失败",
   http_status: "服务端返回错误状态码",
   no_source: "尚未导入视频源",
@@ -116,6 +117,7 @@ export function formatNetDiag(raw: Json): string {
   }
   lines.push(`${pad("代理路径")}${http.proxy_configured === true ? "检测到匹配的应用 HTTP 代理配置" : http.proxy_configured === false ? "未检测到应用 HTTP 代理配置（VPN/TUN 仍可能接管）" : "未记录"}`);
   if (str(http.kind)) lines.push(`${pad("错误类型")}${str(http.kind)}`);
+  if (str(http.redirected_origin)) lines.push(`${pad("跳转目标")}${str(http.redirected_origin)}`);
   if (str(http.error)) lines.push(`${pad("错误")}${str(http.error)}`);
   lines.push("");
 

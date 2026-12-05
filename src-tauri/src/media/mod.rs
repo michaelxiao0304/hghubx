@@ -17,9 +17,10 @@ use hls::{dec, load_playlist};
 use image::load_image;
 #[cfg(test)]
 pub(crate) use image::decode_cover;
-use segment::load_segment;
-pub(crate) use segment::{is_cached_segment, load_segment_raw};
-use response::{apply_byte_range, respond, segment_response, PROXIED_IMAGE_CACHE_CONTROL};
+pub(crate) use segment::{is_cached_segment, load_segment, load_segment_raw};
+use response::{apply_byte_range, PROXIED_IMAGE_CACHE_CONTROL};
+pub(crate) use response::{respond, segment_response, PROXIED_MEDIA_CACHE_CONTROL};
+pub(super) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
 /// 本平台自定义协议的完整基址。
 ///
@@ -37,6 +38,7 @@ pub const LOCAL_ORIGIN: &str = "hg://localhost";
 /// 清空封面 / 播放列表 / Key / 分片内存缓存
 pub fn clear_caches() {
     crate::media_prefetch::clear();
+    crate::media_referer::clear();
     image::clear_cache();
     hls::clear_cache();
     segment::clear_cache();
@@ -55,7 +57,7 @@ pub fn apply_cache_limits(l: &crate::cache::CacheBucketLimits) {
     hls::set_limits(l.pl_items, l.pl_bytes);
 }
 
-fn proxy_err_status(err: &str) -> u16 {
+pub(crate) fn proxy_err_status(err: &str) -> u16 {
     if err.contains("超时") || err.to_ascii_lowercase().contains("timeout") || err.to_ascii_lowercase().contains("timed out") { return 504; }
     match err.strip_prefix("HTTP ").and_then(|s| s.split_whitespace().next()) { Some("403") => 403, Some("404") => 404, Some("410") => 410, Some("451") => 451, _ => 502 }
 }
@@ -106,10 +108,7 @@ pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) 
             ),
             Err(e) => respond(proxy_err_status(&e), "text/plain", e.into_bytes(), "no-store"),
         },
-        "/seg" => match load_segment(&target, refresh).await {
-            Ok((ctype, bytes)) => segment_response(&target, ctype.as_deref(), bytes.as_ref().clone(), origin, refresh),
-            Err(e) => respond(proxy_err_status(&e), "text/plain", e.into_bytes(), "no-store"),
-        },
+        "/seg" => crate::media_range::serve_segment(&target, range, origin, refresh).await,
         _ => respond(404, "text/plain", b"not found".to_vec(), "no-store"),
     };
     let response = apply_byte_range(response, range);

@@ -40,8 +40,9 @@ export default function SourceOnboarding({
     onChanged();
   };
 
-  const doImport = async () => {
-    const raw = draft.trim();
+  const doImport = async (inputOverride?: string) => {
+    const fromOverride = typeof inputOverride === "string";
+    const raw = (fromOverride ? inputOverride : draft).trim();
     if (!raw || busy) return;
     setBusy(true);
     setError("");
@@ -52,7 +53,7 @@ export default function SourceOnboarding({
         setSubscription(res.preview);
         return;
       }
-      setDraft("");
+      if (!fromOverride) setDraft("");
       toast(tr("已导入 {0} v{1}", res.summary.name, res.summary.version), "ok");
       notify();
     } catch (e) {
@@ -104,15 +105,23 @@ export default function SourceOnboarding({
   };
 
   const onFilePick = async (file: File | undefined) => {
-    if (!file) return;
+    if (!file || busy) return;
+    let raw = "";
     try {
-      setDraft((await file.text()).trim());
+      raw = (await file.text()).trim();
     } catch {
       setErrorNetwork(false);
       setError(tr("读取文件失败"));
+      return;
     } finally {
       if (fileRef.current) fileRef.current.value = "";
     }
+    if (!raw) {
+      setErrorNetwork(false);
+      setError(tr("视频源文件为空"));
+      return;
+    }
+    await doImport(raw);
   };
 
   const activateExisting = async (id: string, name: string) => {
@@ -184,7 +193,7 @@ export default function SourceOnboarding({
                 <div className="flex items-center justify-end gap-2">
                   {isMobile && <Button onClick={() => setScanOpen(true)} className="h-7 px-2.5 rounded-(--r-sm) bg-s3 text-[12px] text-on pressable inline-flex items-center gap-1"><IScan size={12} /> {tr("扫码")}</Button>}
                   <Button onClick={pasteClipboard} className="h-7 px-2.5 rounded-(--r-sm) bg-s3 text-[12px] text-on pressable">{tr("粘贴")}</Button>
-                  <Button onClick={() => fileRef.current?.click()} className="h-7 px-2.5 rounded-(--r-sm) bg-s3 text-[12px] text-on pressable">{tr("文件")}</Button>
+                  <Button disabled={busy} onClick={() => fileRef.current?.click()} className="h-7 px-2.5 rounded-(--r-sm) bg-s3 text-[12px] text-on pressable">{tr("文件")}</Button>
                   <input ref={fileRef} type="file" accept=".json,.hgsrc,.txt" className="hidden" onChange={(e) => void onFilePick(e.target.files?.[0])} />
                 </div>
                 <TextArea
@@ -218,8 +227,9 @@ export default function SourceOnboarding({
             )}
           </Surface>
 
-          <Surface className="rounded-(--r-md) bg-s2 p-2">
-            <ProjectFeedbackButton />
+          <Surface className="rounded-(--r-md) bg-s2 p-2 space-y-2">
+            <ProjectFeedbackButton channel="issues" />
+            <ProjectFeedbackButton channel="telegram" className="px-2.5" />
           </Surface>
 
           <Surface className="rounded-(--r-md) bg-s2 p-3.5 flex items-center justify-between gap-3">

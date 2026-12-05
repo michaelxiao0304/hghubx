@@ -119,14 +119,7 @@ export function useFeedActions({
     } finally { pendingActions.current.delete(pendingKey); }
   };
 
-  const togglePip = async () => {
-    try {
-      const v = videoRef.current?.el();
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else if (v && document.pictureInPictureEnabled) await v.requestPictureInPicture();
-      else toast(tr("当前环境不支持画中画"), "info");
-    } catch { toast(tr("画中画开启失败"), "info"); }
-  };
+
 
   const likeCount = useMemo(() => {
     const base = meta.like;
@@ -152,6 +145,5 @@ export function useFeedActions({
     onLike,
     onFav,
     onFollow,
-    togglePip,
   };
 }

@@ -10,7 +10,7 @@ export type { HlsRecovery } from "./hlsRecovery";
 export { createPlaybackClock } from "./playbackClock";
 export type { PlaybackClock } from "./playbackClock";
 export { mediaErrorMessage } from "./mediaErrors";
-export { connectNativeMedia, playbackSource } from "./mediaTransport";
+export { connectNativeMedia, isDirectMediaUrl, playbackSource } from "./mediaTransport";
 export { BufferingIndicator, formatNetSpeed, useMediaSpeed } from "./BufferingIndicator";
 export { useInlinePlayerFullscreen } from "./useInlinePlayerFullscreen";
 export { usePlaybackActivity } from "./usePlaybackActivity";

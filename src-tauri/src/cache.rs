@@ -26,7 +26,7 @@ where
     Fut: Future<Output = Result<T, String>>,
 {
     let load = {
-        let mut requests = registry.lock().unwrap();
+        let mut requests = registry.lock().unwrap_or_else(|e| e.into_inner());
         requests.retain(|_, request| request.strong_count() > 0);
         if let Some(load) = requests.get(&key).and_then(Weak::upgrade) {
             load
@@ -38,14 +38,13 @@ where
     };
     let result = load.get_or_init(fetch).await.clone();
     if result.is_err() {
-        if let Ok(mut requests) = registry.lock() {
-            if requests
-                .get(&key)
-                .and_then(Weak::upgrade)
-                .is_some_and(|request| Arc::ptr_eq(&request, &load))
-            {
-                requests.remove(&key);
-            }
+        let mut requests = registry.lock().unwrap_or_else(|e| e.into_inner());
+        if requests
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .is_some_and(|request| Arc::ptr_eq(&request, &load))
+        {
+            requests.remove(&key);
         }
     }
     result
@@ -313,6 +312,13 @@ fn dir_bytes_recursive(dir: &Path, depth: usize) -> u64 {
     total
 }
 
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "android"
+))]
 fn remove_dir_contents_best_effort(dir: &Path, skip_top_names: &[&str]) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

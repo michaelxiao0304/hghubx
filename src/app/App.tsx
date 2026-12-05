@@ -1,19 +1,21 @@
 import { LiquidIndicator, Loader } from "../shared/ui/ios/effects";
 import { Button } from "../shared/ui/ios/controls";
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useStore, type Page, type Tab } from "../shared/model/store";
 import { PageCoveredContext } from "../shared/model/pageVisibility";
 import { isMobile, selfTest } from "../shared/api/api";
 import { invoke } from "@tauri-apps/api/core";
 import { runBack, subscribeNativeBack, syncOhosBackIntercept, useHasBackConsumer } from "../shared/lib/back";
 import { useEdgeSwipeBack } from "../shared/ui/hooks/useEdgeSwipeBack";
+import { useLongPress } from "../shared/ui/hooks/useLongPress";
 import { exitApp } from "../shared/lib/appLifecycle";
 import { exitDocumentFullscreen, getFullscreenElement } from "../shared/lib/fullscreen";
 import { initMobileHaptics, triggerHaptic } from "../shared/lib/haptics";
 import Home from "../features/feed/Home";
-import { HomeNavIdleContext, type HomeNavIdle } from "../features/feed/fsIdle";
+import { DuoSeatedDeckContext, HomeNavIdleContext, type HomeNavIdle } from "../features/feed/fsIdle";
 import LoginModal from "../features/account/LoginModal";
 import { Empty, ToastHost } from "../shared/ui/ui";
+import ErrorBoundary from "../shared/ui/ErrorBoundary";
 import { DesktopRail, DesktopTitleBar } from "./shell/DesktopChrome";
 import ResizeHandles from "./shell/ResizeHandles";
 import { tracePlayback } from "../shared/diagnostics/playbackDiagnostics";
@@ -34,6 +36,8 @@ const Category = lazy(() => import("../features/category/Category"));
 const ChannelPage = lazy(() => import("../features/category/Category").then(module => ({ default: module.ChannelPage })));
 const Profile = lazy(() => import("../features/account/Profile"));
 const SettingsPage = lazy(() => import("../features/settings/Settings"));
+const SourceQuickSwitcher = lazy(() => import("../features/settings/SourceQuickSwitcher"));
+const SourceManager = lazy(() => import("../features/settings/SourceManager"));
 const PostsPage = lazy(() => import("../features/posts/Posts").then(module => ({ default: module.PostsPage })));
 const PostDetail = lazy(() => import("../features/posts/Posts").then(module => ({ default: module.PostDetail })));
 const TopicsPage = lazy(() => import("../features/discover/Discover").then(module => ({ default: module.TopicsPage })));
@@ -46,6 +50,21 @@ const UserPage = lazy(() => import("../features/account/User").then(module => ({
 
 function PageLoading() {
   return <div className="absolute inset-0 grid place-items-center bg-bg"><Loader label={tr("页面加载中")} /></div>;
+}
+
+function OverlayLoading({ label }: { label: string }) {
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={label}
+      className="fixed inset-0 z-[260] grid place-items-center bg-black/45 backdrop-blur-sm"
+    >
+      <div className="rounded-(--r-lg) bg-s1 px-6 py-5 elev-2">
+        <Loader label={label} />
+      </div>
+    </div>
+  );
 }
 
 const SELECTABLE_TEXT = 'input, textarea, [contenteditable="true"], .select-text, .article-body';
@@ -105,7 +124,12 @@ function sameTabList(a: readonly Tab[], b: readonly Tab[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i]);
 }
 
-function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge; homeIdle?: HomeNavIdle | null; duoEdge?: DuoBarEdge }) {
+function TabBar({ swipe, homeIdle, duoEdge = "bottom", onOpenSourceSwitcher }: {
+  swipe: TabSwipeBridge;
+  homeIdle?: HomeNavIdle | null;
+  duoEdge?: DuoBarEdge;
+  onOpenSourceSwitcher?: () => void;
+}) {
   const { tab, setTab } = useStore();
   const availableTabs = useAvailableTabs();
   const allItems = [
@@ -119,7 +143,8 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
   const searchItem = duoVertical ? allAvailable.find(item => item.key === "search") : undefined;
   const items = searchItem ? allAvailable.filter(item => item.key !== "search") : allAvailable;
   const tabKeys = items.map(item => item.key);
-  const index = Math.max(0, items.findIndex(item => item.key === tab));
+  const activeIndex = items.findIndex(item => item.key === tab);
+  const index = Math.max(0, activeIndex);
   const glassRef = useRef<HTMLDivElement>(null);
   const dropRef = useRef<HTMLDivElement>(null);
   const glowRef = useRef<HTMLSpanElement>(null);
@@ -147,6 +172,26 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
   const [dragState, setDragState] = useState<{ active: boolean; previewIndex: number }>({
     active: false,
     previewIndex: index,
+  });
+
+  const cancelBarDrag = useCallback(() => {
+    dragRef.current = null;
+    if (dragRafRef.current) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = 0;
+    }
+    pendingDragRef.current = null;
+    if (glowRef.current) glowRef.current.style.opacity = "0";
+    setDragState({ active: false, previewIndex: index });
+    homeIdle?.onActivity();
+  }, [homeIdle, index]);
+
+  const homeLongPress = useLongPress({
+    enabled: Boolean(onOpenSourceSwitcher),
+    onLongPress: () => onOpenSourceSwitcher?.(),
+    onLongPressStart: cancelBarDrag,
+    allowContextMenu: false,
+    allowKeyboardMenu: true,
   });
 
   const moveGlow = (x: number, visible: boolean) => {
@@ -238,6 +283,7 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
     }
     if (!drag.dragging) {
       if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.1) return;
+      homeLongPress.cancel();
       drag.dragging = true;
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       swipe.startDrag(drag.startIndex, tabKeys);
@@ -311,7 +357,7 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
     e.stopPropagation();
   };
 
-  const previewIndex = dragState.active ? dragState.previewIndex : index;
+  const previewIndex = dragState.active ? dragState.previewIndex : activeIndex;
   const overVideo = tab === "home";
   const [keyboardFocus, setKeyboardFocus] = useState(false);
   const idlePhase = homeIdle && (keyboardFocus || dragState.active ? "visible" : homeIdle.phase);
@@ -342,9 +388,12 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
         {items.map(({ key, label, Icon, Active }, i) => {
           const isHighlighted = previewIndex === i;
           const Glyph = isHighlighted ? Active : Icon;
+          const isHome = key === "home";
           return <Button key={key} className="ios-mobile-nav-item"
             data-preview={dragState.active && isHighlighted ? "true" : undefined}
-            onClick={() => {
+            {...(isHome ? homeLongPress.bind : {})}
+            onClick={(event) => {
+              if (isHome && homeLongPress.consumeSuppressedClick(event)) return;
               if (key === "home" && tab === "home") {
                 window.dispatchEvent(new Event("hg:home-refresh"));
                 return;
@@ -387,11 +436,20 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
 
 /* ============ 堆栈页面 ============ */
 function StackPage(props: Parameters<typeof StackPageContent>[0]) {
-  return <Suspense fallback={<PageLoading />}><StackPageContent {...props} /></Suspense>;
+  return (
+    <ErrorBoundary
+      name={`stack:${props.page.kind}`}
+      edition="standard"
+      resetKeys={[props.page.key]}
+      onBack={props.onBack}
+    >
+      <Suspense fallback={<PageLoading />}><StackPageContent {...props} /></Suspense>
+    </ErrorBoundary>
+  );
 }
 
-function StackPageContent({ page, onBack, wide, top, bottomInset, loginOpen }: {
-  page: Page; onBack: () => void; wide: boolean; top: boolean; bottomInset: number; loginOpen: boolean;
+function StackPageContent({ page, onBack, wide, top, bottomInset, overlayOpen }: {
+  page: Page; onBack: () => void; wide: boolean; top: boolean; bottomInset: number; overlayOpen: boolean;
 }) {
   const { capabilities } = useStore();
   const unsupported = <Empty icon={<IGrid size={26} />} title={tr("当前视频源不支持该功能")} action={tr("返回")} onAction={onBack} />;
@@ -399,14 +457,14 @@ function StackPageContent({ page, onBack, wide, top, bottomInset, loginOpen }: {
     return (
       <Feed videoIds={page.videoIds} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
         startEp={page.startEp} startTime={page.startTime}
-        mode="context" active={top && !loginOpen} bottomInset={bottomInset} onBack={onBack} />
+        mode="context" active={top && !overlayOpen} bottomInset={bottomInset} onBack={onBack} />
     );
   }
   if (page.kind === "channel") return <ChannelPage cate={page.cate} name={page.name} onBack={onBack} wide={wide} />;
   if (page.kind === "ranks") return capabilities.catalog.rankings ? <RankPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "settings") return <SettingsPage onBack={onBack} wide={wide} initialSection={page.section} />;
   if (page.kind === "posts") return capabilities.posts ? <PostsPage onBack={onBack} wide={wide} /> : unsupported;
-  if (page.kind === "post") return capabilities.posts ? <PostDetail id={page.id} onBack={onBack} active={top && !loginOpen} /> : unsupported;
+  if (page.kind === "post") return capabilities.posts ? <PostDetail id={page.id} onBack={onBack} active={top && !overlayOpen} /> : unsupported;
   if (page.kind === "topics") return capabilities.catalog.topics ? <TopicsPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "topic") return capabilities.catalog.topics ? <TopicPage slug={page.slug} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "tags") return capabilities.catalog.tags ? <TagsPage onBack={onBack} wide={wide} /> : unsupported;
@@ -516,9 +574,10 @@ function MainTabs({ wide, pageActive, covered, bottomInset, swipe }: {
   bottomInset: number;
   swipe?: TabSwipeBridge;
 }) {
-  const { tab, activeSource } = useStore();
+  const { tab, setTab, activeSource } = useStore();
   const sourceScope = activeSource?.id ?? "";
   const availableTabs = useAvailableTabs();
+  const defaultTab = availableTabs[0] ?? "profile";
   const [visited, setVisited] = useState<ReadonlySet<Tab>>(() => new Set());
   useEffect(() => {
     if (pageActive && availableTabs.includes(tab)) setVisited(previous => previous.has(tab) ? previous : new Set([...previous, tab]));
@@ -612,15 +671,18 @@ function MainTabs({ wide, pageActive, covered, bottomInset, swipe }: {
   // DialogFrame's syncBackground() owns modal inertness so portals inside fullscreenElement never inherit ancestor inert.
   return (
     <LayerBox hidden={covered} inert={covered} ariaHidden={covered} className="absolute inset-0">
-      <div ref={setPaneRef("home")} data-tab-pane="home" data-visited={visited.has("home") ? "true" : undefined} className={paneClass("home")} inert={covered || tab !== "home"} aria-hidden={!pageActive || tab !== "home"}>{mounted("home") && <Home key={sourceScope} active={pageActive && tab === "home" && !swiping} bottomInset={bottomInset} />}</div>
-      <div ref={setPaneRef("search")} data-tab-pane="search" data-visited={visited.has("search") ? "true" : undefined} className={`${paneClass("search")} duo-page-safe-pad`} inert={covered || tab !== "search"} aria-hidden={!pageActive || tab !== "search"}>{mounted("search") && <Suspense fallback={<PageLoading />}><Search key={sourceScope} active={pageActive && tab === "search" && !swiping} wide={wide} /></Suspense>}</div>
-      <div ref={setPaneRef("category")} data-tab-pane="category" data-visited={visited.has("category") ? "true" : undefined} className={`${paneClass("category")} duo-page-safe-pad`} inert={covered || tab !== "category"} aria-hidden={!pageActive || tab !== "category"}>{mounted("category") && <Suspense fallback={<PageLoading />}><Category key={sourceScope} wide={wide} active={pageActive && tab === "category" && !swiping} /></Suspense>}</div>
-      <div ref={setPaneRef("profile")} data-tab-pane="profile" data-visited={visited.has("profile") ? "true" : undefined} className={`${paneClass("profile")} duo-page-safe-pad`} inert={covered || tab !== "profile"} aria-hidden={!pageActive || tab !== "profile"}>{mounted("profile") && <Suspense fallback={<PageLoading />}><Profile key={sourceScope} wide={wide} active={pageActive && tab === "profile" && !swiping} /></Suspense>}</div>
+      <div ref={setPaneRef("home")} data-tab-pane="home" data-visited={visited.has("home") ? "true" : undefined} className={paneClass("home")} inert={covered || tab !== "home"} aria-hidden={!pageActive || tab !== "home"}>{mounted("home") && <ErrorBoundary name="tab:home" edition="standard" resetKeys={[sourceScope]} onHome={defaultTab !== "home" ? () => setTab(defaultTab) : undefined}><Home key={sourceScope} active={pageActive && tab === "home" && !swiping} bottomInset={bottomInset} /></ErrorBoundary>}</div>
+      <div ref={setPaneRef("search")} data-tab-pane="search" data-visited={visited.has("search") ? "true" : undefined} className={`${paneClass("search")} duo-page-safe-pad`} inert={covered || tab !== "search"} aria-hidden={!pageActive || tab !== "search"}>{mounted("search") && <ErrorBoundary name="tab:search" edition="standard" resetKeys={[sourceScope]} onHome={defaultTab !== "search" ? () => setTab(defaultTab) : undefined}><Suspense fallback={<PageLoading />}><Search key={sourceScope} active={pageActive && tab === "search" && !swiping} wide={wide} /></Suspense></ErrorBoundary>}</div>
+      <div ref={setPaneRef("category")} data-tab-pane="category" data-visited={visited.has("category") ? "true" : undefined} className={`${paneClass("category")} duo-page-safe-pad`} inert={covered || tab !== "category"} aria-hidden={!pageActive || tab !== "category"}>{mounted("category") && <ErrorBoundary name="tab:category" edition="standard" resetKeys={[sourceScope]} onHome={defaultTab !== "category" ? () => setTab(defaultTab) : undefined}><Suspense fallback={<PageLoading />}><Category key={sourceScope} wide={wide} active={pageActive && tab === "category" && !swiping} /></Suspense></ErrorBoundary>}</div>
+      <div ref={setPaneRef("profile")} data-tab-pane="profile" data-visited={visited.has("profile") ? "true" : undefined} className={`${paneClass("profile")} duo-page-safe-pad`} inert={covered || tab !== "profile"} aria-hidden={!pageActive || tab !== "profile"}>{mounted("profile") && <ErrorBoundary name="tab:profile" edition="standard" resetKeys={[sourceScope]} onHome={defaultTab !== "profile" ? () => setTab(defaultTab) : undefined}><Suspense fallback={<PageLoading />}><Profile key={sourceScope} wide={wide} active={pageActive && tab === "profile" && !swiping} /></Suspense></ErrorBoundary>}</div>
     </LayerBox>
   );
 }
 
-function AppBody() {
+function AppBody({ sourceOverlayOpen, onOpenSourceSwitcher }: {
+  sourceOverlayOpen: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
   const { platform, tab, setTab, stack, pop, loginOpen, setLoginOpen, fs, setFs, clean, locked, activeSource } = useStore();
   const duo = useIosDuoLayout(platform === "ios");
   useIosDuoRootSync(duo, platform === "ios");
@@ -628,6 +690,7 @@ function AppBody() {
   const mainRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(false);
   const [homeNavIdle, setHomeNavIdle] = useState<HomeNavIdle | null>(null);
+  const [homeSeatedMounted, setHomeSeatedMounted] = useState(false);
   const [shortLandscape, setShortLandscape] = useState(false);
   const tabSwipePanesRef = useRef<Partial<Record<Tab, HTMLDivElement | null>>>({});
   const tabSwipePosRef = useRef(0);
@@ -774,9 +837,10 @@ function AppBody() {
     return () => window.removeEventListener("keydown", fn);
   }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs, availableTabs]);
 
-  const pageActive = stack.length === 0 && !loginOpen;
+  const pageActive = stack.length === 0 && !loginOpen && !sourceOverlayOpen;
   const duoSideNav = duo.active && duo.barEdge !== "bottom";
-  const bottomInset = fs || clean || locked || duoSideNav || (duo.pose === "inner-seated" && tab === "home") ? 0 : (shortLandscape ? 56 : 78);
+  const hideSeatedTabBar = duo.pose === "inner-seated" && tab === "home" && homeSeatedMounted;
+  const bottomInset = fs || clean || locked || duoSideNav || hideSeatedTabBar ? 0 : (shortLandscape ? 56 : 78);
   /* 栈页（从搜索/分类/我的进入的播放页、图文页）没有底栏，
      底部只让出安全区。之前多留了 20px，视频底边会露出一条
      「底栏」似的窄缝（底部的压暗渐变到不了屏幕最底）。 */
@@ -789,24 +853,27 @@ function AppBody() {
         {showDemoBanner && <DemoSourceBanner />}
         <div className="relative flex-1 min-h-0 overflow-hidden" style={showDemoBanner ? ({ "--sat": "0px" } as CSSProperties) : undefined}>
           <HomeNavIdleContext.Provider value={setHomeNavIdle}>
-            <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={bottomInset} swipe={tabSwipe} />
+            <DuoSeatedDeckContext.Provider value={setHomeSeatedMounted}>
+              <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={bottomInset} swipe={tabSwipe} />
+            </DuoSeatedDeckContext.Provider>
           </HomeNavIdleContext.Provider>
 
           {stack.map((p, i) => {
             const top = i === stack.length - 1;
+            const overlayOpen = loginOpen || sourceOverlayOpen;
             return (
-              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
+              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || overlayOpen}
                 className="absolute inset-0 bg-bg isolate"
                 enterClass={platform === "android" && p.kind === "feed" ? undefined : "a-page-in"}
                 style={{ zIndex: 30 + i }}
-                swipeBack={p.kind === "feed" ? undefined : { enabled: top && !loginOpen && !fs, onBack: pop }}>
-                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={stackInset} loginOpen={loginOpen} />
+                swipeBack={p.kind === "feed" ? undefined : { enabled: top && !overlayOpen && !fs, onBack: pop }}>
+                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={stackInset} overlayOpen={overlayOpen} />
               </LayerBox>
             );
           })}
 
-          {!fs && !clean && !locked && stack.length === 0 && !(duo.pose === "inner-seated" && tab === "home") &&
-            <TabBar swipe={tabSwipe} duoEdge={duo.active ? duo.barEdge : "bottom"} homeIdle={pageActive && tab === "home" ? homeNavIdle : null} />}
+          {!fs && !clean && !locked && stack.length === 0 && !hideSeatedTabBar &&
+            <TabBar swipe={tabSwipe} duoEdge={duo.active ? duo.barEdge : "bottom"} homeIdle={pageActive && tab === "home" ? homeNavIdle : null} onOpenSourceSwitcher={onOpenSourceSwitcher} />}
         </div>
       </div>
     </div>
@@ -814,7 +881,10 @@ function AppBody() {
 }
 
 /* ============ 桌面窗口壳（Windows / macOS / Linux）============ */
-function DesktopShell() {
+function DesktopShell({ sourceOverlayOpen, onOpenSourceSwitcher }: {
+  sourceOverlayOpen: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 1100);
   useEffect(() => {
     const query = matchMedia("(max-width: 1099px)");
@@ -827,7 +897,7 @@ function DesktopShell() {
     <div className={`absolute inset-0 flex flex-col bg-canvas win-root plat-${platform}`}>
       <DesktopTitleBar collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />
       <div className="relative flex-1 min-h-0">
-        <ShellInner collapsed={collapsed || theater} theater={theater} />
+        <ShellInner collapsed={collapsed || theater} theater={theater} sourceOverlayOpen={sourceOverlayOpen} onOpenSourceSwitcher={onOpenSourceSwitcher} />
       </div>
       {/* 边缘缩放热区只对无边框窗口（Windows / Linux）有效，macOS 走原生窗口边框 */}
       {(platform === "windows" || platform === "linux") && <ResizeHandles />}
@@ -835,7 +905,12 @@ function DesktopShell() {
   );
 }
 
-function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boolean }) {
+function ShellInner({ collapsed, theater, sourceOverlayOpen, onOpenSourceSwitcher }: {
+  collapsed: boolean;
+  theater: boolean;
+  sourceOverlayOpen: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
   const { stack, pop, loginOpen, setLoginOpen, tab, setTab, platform, fs, setFs, setTheater, clean, locked, activeSource } = useStore();
   const availableTabs = useAvailableTabs();
   const mainRef = useRef<HTMLDivElement>(null);
@@ -877,23 +952,24 @@ function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boole
     return () => window.removeEventListener("keydown", fn);
   }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs, theater, setTheater, availableTabs]);
 
-  const pageActive = stack.length === 0 && !loginOpen;
+  const pageActive = stack.length === 0 && !loginOpen && !sourceOverlayOpen;
   const showDemoBanner = isDemoOfflineSource(activeSource) && !fs && !clean && !locked;
 
   return (
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
-      {!theater && <DesktopRail collapsed={collapsed} />}
+      {!theater && <DesktopRail collapsed={collapsed} onOpenSourceSwitcher={onOpenSourceSwitcher} />}
       <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main flex flex-col ${theater ? "is-theater-main" : ""}`}>
         {showDemoBanner && <DemoSourceBanner />}
         <div className="relative flex-1 min-h-0 overflow-hidden">
           <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={14} />
           {stack.map((p, i) => {
             const top = i === stack.length - 1;
+            const overlayOpen = loginOpen || sourceOverlayOpen;
             return (
-              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
+              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || overlayOpen}
                 className="absolute inset-0 bg-bg isolate" enterClass="win-page-in"
                 style={{ zIndex: 30 + i }}>
-                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} loginOpen={loginOpen} />
+                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} overlayOpen={overlayOpen} />
               </LayerBox>
             );
           })}
@@ -906,7 +982,10 @@ function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boole
 const supportsCssMax = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("top", "max(1px, 2px)");
 
 /* ============ 移动端（无壳） ============ */
-function MobileShell() {
+function MobileShell({ sourceOverlayOpen, onOpenSourceSwitcher }: {
+  sourceOverlayOpen: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
   const { platform } = useStore();
   const duo = useIosDuoLayout(platform === "ios");
   const duoSide = duo.active && duo.barEdge !== "bottom";
@@ -929,7 +1008,7 @@ function MobileShell() {
     <div className={`absolute inset-0 flex flex-col bg-canvas plat-${platform}`}
       style={safeStyle as React.CSSProperties}>
       <div className="relative flex-1 min-h-0">
-        <AppBody />
+        <AppBody sourceOverlayOpen={sourceOverlayOpen} onOpenSourceSwitcher={onOpenSourceSwitcher} />
       </div>
     </div>
   );
@@ -941,6 +1020,17 @@ export default function App() {
   const { platform, loginOpen, setLoginOpen, tab, setTab, stack, pop, fs, setFs, capabilities, sourceStateStatus, activeSource } = useStore();
   const availableTabs = useAvailableTabs();
   const defaultTab = availableTabs[0] ?? "profile";
+  const sourceSwitchAvailable = sourceStateStatus === "ready";
+  const [sourceSwitcherOpen, setSourceSwitcherOpen] = useState(false);
+  const [sourceSwitcherVisited, setSourceSwitcherVisited] = useState(false);
+  const [sourceManagerOpen, setSourceManagerOpen] = useState(false);
+  const [sourceManagerVisited, setSourceManagerVisited] = useState(false);
+  const openSourceSwitcher = useCallback(() => {
+    if (!sourceSwitchAvailable) return;
+    setSourceSwitcherVisited(true);
+    setSourceSwitcherOpen(true);
+  }, [sourceSwitchAvailable]);
+  const sourceOverlayOpen = sourceSwitcherOpen || sourceManagerOpen;
   useEffect(() => {
     if (!availableTabs.includes(tab)) setTab(defaultTab);
   }, [availableTabs, tab, defaultTab, setTab]);
@@ -1013,9 +1103,29 @@ export default function App() {
 
   return (
     <>
-      {isMobile ? <MobileShell /> : <DesktopShell />}
+      {isMobile
+        ? <MobileShell sourceOverlayOpen={sourceOverlayOpen} onOpenSourceSwitcher={sourceSwitchAvailable ? openSourceSwitcher : undefined} />
+        : <DesktopShell sourceOverlayOpen={sourceOverlayOpen} onOpenSourceSwitcher={sourceSwitchAvailable ? openSourceSwitcher : undefined} />}
       {capabilities.account && <SessionNotice />}
       {capabilities.account && <LoginModal />}
+      {sourceSwitchAvailable && sourceSwitcherVisited && (
+        <Suspense fallback={sourceSwitcherOpen ? <OverlayLoading label={tr("切换视频源")} /> : null}>
+          <SourceQuickSwitcher
+            open={sourceSwitcherOpen}
+            onClose={() => setSourceSwitcherOpen(false)}
+            onManage={() => {
+              setSourceSwitcherOpen(false);
+              setSourceManagerVisited(true);
+              setSourceManagerOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
+      {sourceSwitchAvailable && sourceManagerVisited && (
+        <Suspense fallback={sourceManagerOpen ? <OverlayLoading label={tr("管理视频源")} /> : null}>
+          <SourceManager open={sourceManagerOpen} onClose={() => setSourceManagerOpen(false)} />
+        </Suspense>
+      )}
       <ToastHost />
     </>
   );

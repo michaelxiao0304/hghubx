@@ -7,6 +7,7 @@ export const SOURCE_GROUP_NAME_LIMIT = 32;
 
 export type SourceGroup = { id: string; name: string };
 export type SourceOrganizationEntry = { pinned: boolean; note: string; groupId: string | null };
+export type SourceCheckStatus = "passed" | "unreachable" | "failed";
 export type SourceOrganization = {
   groups: readonly SourceGroup[];
   entries: ReadonlyMap<string, SourceOrganizationEntry>;
@@ -16,6 +17,7 @@ export type SourceOrganizationUpdate = (current: SourceOrganization) => SourceOr
 export const EMPTY_ORGANIZATION: SourceOrganization = { groups: [], entries: new Map() };
 const EMPTY_ENTRY: SourceOrganizationEntry = { pinned: false, note: "", groupId: null };
 export const organizationEntry = (state: SourceOrganization, sourceId: string) => state.entries.get(sourceId) ?? EMPTY_ENTRY;
+export const isSourceCheckFailed = (entry?: { result: SourceCheckStatus }) => !!entry && entry.result !== "passed";
 
 export class SourceOrganizationInputError extends Error {}
 
@@ -93,12 +95,22 @@ export function deleteSourceGroup(state: SourceOrganization, id: string): Source
   return { groups: state.groups.filter(g => g.id !== id), entries };
 }
 
-export function filterOrganizedSources(sources: readonly InstalledSourceSummary[], state: SourceOrganization, filter: string, query: string) {
+export function filterOrganizedSources(
+  sources: readonly InstalledSourceSummary[],
+  state: SourceOrganization,
+  filter: string,
+  query: string,
+  checkResultFor?: (source: InstalledSourceSummary) => { result: SourceCheckStatus } | undefined,
+) {
   const kw = query.trim().toLowerCase();
   const groups = new Map(state.groups.map(g => [g.id, g.name]));
   const matches = sources.filter(source => {
     const entry = organizationEntry(state, source.id);
-    if (filter === "pinned" ? !entry.pinned
+    if (filter === "check-failed") {
+      if (!isSourceCheckFailed(checkResultFor?.(source))) return false;
+    } else if (filter === "check-passed") {
+      if (checkResultFor?.(source)?.result !== "passed") return false;
+    } else if (filter === "pinned" ? !entry.pinned
       : filter === "ungrouped" ? entry.groupId !== null
         : filter !== "all" && entry.groupId !== filter) return false;
     return !kw || [source.name, source.id, entry.note, groups.get(entry.groupId ?? "") ?? "", ...source.origins]

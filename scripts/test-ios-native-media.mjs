@@ -3,6 +3,7 @@ import { access } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -10,13 +11,14 @@ const ORIGIN = "http://127.0.0.1:34789/fixture-capability";
 const UPSTREAM = "https://media.fixture.invalid/play?id=7&u=https%3A%2F%2Fother.fixture.invalid%2Fmovie";
 const local = platform => platform === "ios" || platform === "macos" ? "hg://localhost"
   : platform === "linux" ? "http://127.0.0.1:17650" : "http://hg.localhost";
-const agents = {
-  ios: "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 Version/15.0 Mobile Safari/604.1",
-  macos: "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/605.1.15 Version/16.0 Safari/605.1.15",
-  linux: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
-  windows: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
-  android: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36",
-};
+  const agents = {
+    ios: "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 Version/15.0 Mobile Safari/604.1",
+    macos: "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/605.1.15 Version/16.0 Safari/605.1.15",
+    linux: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+    linuxWebKit: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+    windows: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+    android: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36",
+  };
 let vite, browser;
 let passed = 0;
 const pageErrors = [];
@@ -24,7 +26,7 @@ const pageErrors = [];
 try {
   // The parent playback runner can have its own Vite server alive with real hls.js.
   // Keep this mocked dependency graph out of that server's optimized-dependency cache.
-  vite = await createServer({ root, cacheDir: join(root, "node_modules/.vite-ios-native"), resolve: { alias: [{ find: /^hls\.js$/, replacement: join(root, "tests/ios-native-hls.ts") }] }, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  vite = await createServer({ root, cacheDir: join(root, "node_modules/.vite-ios-native"), resolve: { alias: [{ find: /^hls\.js$/, replacement: join(root, "tests/ios-native-hls.ts") }] }, server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false } });
   await vite.listen();
   const origin = vite.resolvedUrls.local[0];
   let executablePath = process.env.BROWSER_EXECUTABLE;
@@ -80,7 +82,12 @@ try {
   }
   const snapshot = page => page.evaluate(() => {
     const fixture = window.nativeMediaFixture;
-    return { src: document.querySelector("video")?.getAttribute("src") ?? null, assignments: fixture.assignments, origins: fixture.origins, hls: fixture.hls, errors: fixture.errors, plays: fixture.plays };
+    const video = document.querySelector("video");
+    return {
+      src: video?.getAttribute("src") ?? null,
+      crossorigin: video?.getAttribute("crossorigin") ?? null,
+      assignments: fixture.assignments, origins: fixture.origins, hls: fixture.hls, errors: fixture.errors, plays: fixture.plays,
+    };
   });
   const settle = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   async function advance(page, ms) { await page.clock.fastForward(ms); await page.clock.runFor(500); await settle(page); }
@@ -176,6 +183,7 @@ try {
       await settle(page);
       const state = await snapshot(page);
       assert.equal(state.src, `${ORIGIN}/hls?u=${encodeURIComponent(UPSTREAM)}`, `${component}: iOS native uses HTTP capability transport, preserving extensionless upstream URL and its ?u=`);
+      assert.equal(state.crossorigin, "anonymous", `${component}: iOS native /hls sets crossorigin="anonymous" before src assignment`);
       assert.equal(state.origins, 1);
       assert.equal(state.hls.length, 0);
       assert.ok(!state.assignments.some(url => url.startsWith("hg:")));
@@ -191,6 +199,7 @@ try {
         assert.equal(state.origins, hls ? 0 : 1);
         assert.equal(state.hls.length, hls ? 1 : 0);
         assert.equal(hls ? state.hls[0].source : state.src, hls ? src : src.replace(local("ios"), ORIGIN), `${component}: preserve pre-proxied /${route} and use actual engine selection`);
+        assert.equal(state.crossorigin, "anonymous", `${component}: /${route} (${hls ? "hls.js" : "native"}) keeps crossorigin="anonymous"`);
         if (hls) {
           await render(page, { muted: false, active: false });
           await render(page, { active: true });
@@ -214,8 +223,26 @@ try {
         const state = await snapshot(page);
         assert.equal(state.origins, 0, `${component}: ${platform} must not start iOS HTTP transport`);
         assert.equal(supported ? state.hls[0].source : state.src, `${local(platform)}/hls?u=${encodeURIComponent(UPSTREAM)}`);
+        assert.equal(state.crossorigin, "anonymous", `${component}: ${platform} sets crossorigin="anonymous"`);
         passed++; await context.close();
       }
+    }
+    {
+      const src = `${local("linux")}/seg?u=${encodeURIComponent(UPSTREAM)}`;
+      const { context, page } = await open(component, { platform: "linux", supported: false, src });
+      await settle(page);
+      const state = await snapshot(page);
+      assert.equal(state.src, src);
+      assert.equal(state.crossorigin, "anonymous", `${component}: /seg MP4 sets crossorigin="anonymous"`);
+      passed++; await context.close();
+    }
+    {
+      const { context, page } = await open(component, { platform: "linuxWebKit", supported: false });
+      await settle(page);
+      const state = await snapshot(page);
+      assert.equal(state.src, `${local("linux")}/hls?u=${encodeURIComponent(UPSTREAM)}`);
+      assert.equal(state.crossorigin, null, `${component}: Linux WebKitGTK omits crossorigin`);
+      passed++; await context.close();
     }
     {
       const { context, page } = await open(component, { hold: true });

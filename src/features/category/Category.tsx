@@ -15,6 +15,7 @@ import { IAward, IBack, IChevR, IClock, IFilm, IFlame, ILayers, ISearch, ISpark,
 import { tr } from "../../shared/i18n";
 import { useTabSwipe } from "../../shared/ui/hooks/useTabSwipe";
 import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
+import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
 
 export const CHANNELS: readonly { cate: string; name: string; Icon: typeof IFilm }[] = [];
@@ -224,6 +225,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
   const totalChannels = channels.length + (showDefaultPosts ? 1 : 0);
   const hasShortcuts = declaredShortcuts.length > 0 || capabilities.catalog.topics || capabilities.catalog.tags || capabilities.catalog.authors;
   const [scrolled, setScrolled] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   return (
     <div className="ios-page absolute inset-0 bg-bg flex flex-col">
@@ -234,7 +236,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
         </div>
       </div>
 
-      <div className="flex-1 scroll-y pb-24 pt-2" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 4)}>
+      <div ref={scrollRef} className="flex-1 scroll-y pb-24 pt-2" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 4)}>
         {hasShortcuts && (
           <CollectionLinks className="ios-category-links mb-6">
             {declaredShortcuts.map((sc, idx) => {
@@ -318,6 +320,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
 
         <div className="text-center text-[12px] text-dim pt-1">{tr("— 已展示全部频道 —")}</div>
       </div>
+      <ScrollEdgeButtons target={scrollRef} inset="tab" active={active} />
       {wide && <div />}
     </div>
   );
@@ -619,6 +622,7 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
           <div className="text-center text-[12px] text-dim py-3">{tr("— 已经到底啦 —")}</div>
         )}
       </div>
+      <ScrollEdgeButtons target={scrollContainer} inset="page" active={!searching} />
       {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索 · {0}", name) })} />}
     </div>
   );

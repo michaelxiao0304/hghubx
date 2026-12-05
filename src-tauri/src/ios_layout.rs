@@ -2,9 +2,104 @@
 use std::ffi::c_void;
 
 use objc2::{msg_send, rc::Retained};
-use objc2_ui_kit::{UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIView};
+use objc2_ui_kit::{UICoordinateSpace, UIScreen, UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIView};
 use objc2_web_kit::WKWebViewConfiguration;
 use tauri::Manager;
+
+extern "C" {
+    fn hghubx_observe_duo_fold(webview: *mut c_void, refresh: std::ffi::c_int);
+    fn hghubx_install_ios_file_open_hook(callback: extern "C" fn());
+    fn hghubx_drain_ios_file_open_urls(
+        visitor: extern "C" fn(*const std::ffi::c_char, *mut c_void),
+        ctx: *mut c_void,
+    );
+}
+
+static FILE_OPEN_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+extern "C" fn on_ios_pending_file_urls() {
+    if let Some(app) = FILE_OPEN_APP.get() {
+        drain_cold_start_file_urls(app);
+    }
+}
+
+extern "C" fn collect_ios_file_url(raw: *const std::ffi::c_char, ctx: *mut c_void) {
+    if raw.is_null() || ctx.is_null() {
+        return;
+    }
+    unsafe {
+        if let Ok(text) = std::ffi::CStr::from_ptr(raw).to_str() {
+            let out = &mut *(ctx as *mut Vec<String>);
+            out.push(text.to_owned());
+        }
+    }
+}
+
+/// Hooks `TaoSceneDelegate`'s `scene:willConnectToSession:options:` after `Builder::build`
+/// registers the class and before `UIApplicationMain` connects the initial scene.
+pub(crate) fn install_cold_start_file_open_hook() {
+    unsafe {
+        hghubx_install_ios_file_open_hook(on_ios_pending_file_urls);
+    }
+}
+
+/// Stores the `AppHandle` during `setup` and drains any cold-start file URLs already captured.
+pub(crate) fn bind_file_open_app(app: tauri::AppHandle) {
+    let _ = FILE_OPEN_APP.set(app.clone());
+    drain_cold_start_file_urls(&app);
+}
+
+fn drain_cold_start_file_urls(app: &tauri::AppHandle) {
+    let mut urls: Vec<String> = Vec::new();
+    unsafe {
+        hghubx_drain_ios_file_open_urls(
+            collect_ios_file_url,
+            (&mut urls as *mut Vec<String>).cast::<c_void>(),
+        );
+    }
+    for raw in urls {
+        if let Ok(parsed) = url::Url::parse(&raw) {
+            crate::source::file_import::enqueue_file_url(app, &parsed);
+        }
+    }
+}
+
+/// Wraps a local file read on iOS with `NSURL` security-scoped resource access when granted.
+pub(crate) fn with_security_scoped_file<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> T {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct ScopeGuard(Option<Retained<AnyObject>>);
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            if let Some(url) = self.0.take() {
+                objc2::rc::autoreleasepool(|_| unsafe {
+                    let _: () = msg_send![&*url, stopAccessingSecurityScopedResource];
+                });
+            }
+        }
+    }
+
+    let guard = CString::new(path.as_os_str().as_bytes())
+        .ok()
+        .and_then(|c_path| {
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let ns_string_cls = AnyClass::get(c"NSString")?;
+                let ns_url_cls = AnyClass::get(c"NSURL")?;
+                let ns_path: Option<Retained<AnyObject>> =
+                    msg_send![ns_string_cls, stringWithUTF8String: c_path.as_ptr()];
+                let ns_path = ns_path?;
+                let file_url: Option<Retained<AnyObject>> =
+                    msg_send![ns_url_cls, fileURLWithPath: &*ns_path];
+                let file_url = file_url?;
+                let started: Bool = msg_send![&*file_url, startAccessingSecurityScopedResource];
+                started.as_bool().then_some(file_url)
+            })
+        });
+    let _scope = ScopeGuard(guard);
+    f()
+}
 
 /// iOS 14.5+：WKWebView 长按会弹出系统文本选择放大镜（loupe）。
 /// 纯 CSS `-webkit-user-select:none` 挡不住它；唯一可靠开关是
@@ -29,6 +124,47 @@ fn set_text_interaction(inner: *mut c_void, enabled: bool) {
         prefs.setTextInteractionEnabled(enabled);
         let _: () = msg_send![view, setAllowsLinkPreview: false];
     }
+}
+
+/// 同步 iOS 全屏播放时的原生系统栏可见性与底部边缘手势延缓。
+/// `TaoUIViewController` 已在 `UIWindow.rootViewController` 上声明这三个 setter
+/// 并在赋值后自动触发 UIKit 外观与手势更新，无需额外 method swizzling。
+pub(crate) fn set_immersive_on_webview(webview: &tauri::Webview, enabled: bool) {
+    let _ = webview.with_webview(move |platform| unsafe {
+        use objc2::runtime::{AnyObject, Bool};
+
+        let Some(view) = platform.inner().cast::<UIView>().as_ref() else {
+            return;
+        };
+        let Some(ui_window) = view.window() else {
+            return;
+        };
+        let root_vc: Option<Retained<AnyObject>> = msg_send![&*ui_window, rootViewController];
+        let Some(root_vc) = root_vc else {
+            return;
+        };
+
+        let hidden = Bool::new(enabled);
+        let sel_status = objc2::sel!(setPrefersStatusBarHidden:);
+        let responds_status: Bool = msg_send![&*root_vc, respondsToSelector: sel_status];
+        if responds_status.as_bool() {
+            let _: () = msg_send![&*root_vc, setPrefersStatusBarHidden: hidden];
+        }
+
+        let sel_home = objc2::sel!(setPrefersHomeIndicatorAutoHidden:);
+        let responds_home: Bool = msg_send![&*root_vc, respondsToSelector: sel_home];
+        if responds_home.as_bool() {
+            let _: () = msg_send![&*root_vc, setPrefersHomeIndicatorAutoHidden: hidden];
+        }
+
+        let sel_edges = objc2::sel!(setPreferredScreenEdgesDeferringSystemGestures:);
+        let responds_edges: Bool = msg_send![&*root_vc, respondsToSelector: sel_edges];
+        if responds_edges.as_bool() {
+            // UIRectEdgeBottom = 1 << 2 = 4；UIRectEdgeNone = 0
+            let edges: usize = if enabled { 4 } else { 0 };
+            let _: () = msg_send![&*root_vc, setPreferredScreenEdgesDeferringSystemGestures: edges];
+        }
+    });
 }
 
 pub(crate) fn apply(webview: &tauri::Webview, nudge_frame: bool) {
@@ -118,14 +254,18 @@ pub(crate) fn apply(webview: &tauri::Webview, nudge_frame: bool) {
                 view.layoutIfNeeded();
             }
 
+            hghubx_observe_duo_fold(platform.inner(), nudge_frame as std::ffi::c_int);
+
             // Push live window geometry, asymmetric safe-area insets, and (on iOS 27+)
             // UITraitCollection.verticalBarEdge to JS for experimental iPhone Duo layout.
-            let wf = win.frame();
+            let mut wf = win.frame();
             let safe = win.safeAreaInsets();
             let mut screen_bounds = wf;
-            let screen: Option<Retained<objc2::runtime::AnyObject>> = msg_send![&**win, screen];
+            let screen: Option<Retained<UIScreen>> = msg_send![&**win, screen];
             if let Some(screen) = screen {
-                screen_bounds = msg_send![&*screen, bounds];
+                screen_bounds = screen.bounds();
+                let screen_space = screen.coordinateSpace();
+                wf = win.convertRect_toCoordinateSpace(win.bounds(), &screen_space);
             }
             let tc: Option<Retained<objc2::runtime::AnyObject>> = msg_send![view, traitCollection];
             let bar_edge = if let Some(tc) = tc {
@@ -390,4 +530,178 @@ pub(crate) fn present_share_sheet(
             ];
         })
         .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy)]
+enum IosHapticSpec {
+    Selection,
+    Impact { style: isize, intensity: f64 },
+}
+
+fn haptic_spec(kind: &str, level: &str) -> Option<IosHapticSpec> {
+    // UIImpactFeedbackStyle: Light = 0, Medium = 1, Heavy = 2, Soft = 3, Rigid = 4
+    match (kind, level) {
+        ("tick", "light") => Some(IosHapticSpec::Selection),
+        ("tick", "medium") => Some(IosHapticSpec::Impact {
+            style: 0,
+            intensity: 0.65,
+        }),
+        ("tick", "strong") => Some(IosHapticSpec::Impact {
+            style: 4,
+            intensity: 0.85,
+        }),
+        ("tap", "light") => Some(IosHapticSpec::Impact {
+            style: 0,
+            intensity: 0.50,
+        }),
+        ("tap", "medium") => Some(IosHapticSpec::Impact {
+            style: 1,
+            intensity: 0.75,
+        }),
+        ("tap", "strong") => Some(IosHapticSpec::Impact {
+            style: 2,
+            intensity: 0.95,
+        }),
+        ("medium", "light") => Some(IosHapticSpec::Impact {
+            style: 0,
+            intensity: 0.75,
+        }),
+        ("medium", "medium") => Some(IosHapticSpec::Impact {
+            style: 1,
+            intensity: 0.90,
+        }),
+        ("medium", "strong") => Some(IosHapticSpec::Impact {
+            style: 2,
+            intensity: 1.0,
+        }),
+        ("heavy", "light") => Some(IosHapticSpec::Impact {
+            style: 1,
+            intensity: 0.75,
+        }),
+        ("heavy", "medium") => Some(IosHapticSpec::Impact {
+            style: 2,
+            intensity: 0.90,
+        }),
+        ("heavy", "strong") => Some(IosHapticSpec::Impact {
+            style: 2,
+            intensity: 1.0,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct HapticGenerators {
+    view: Option<objc2::rc::Weak<UIView>>,
+    selection: Option<objc2::rc::Weak<objc2::runtime::AnyObject>>,
+    impacts: [Option<objc2::rc::Weak<objc2::runtime::AnyObject>>; 5],
+}
+
+thread_local! {
+    static HAPTIC_CACHE: std::cell::RefCell<HapticGenerators> =
+        std::cell::RefCell::new(HapticGenerators::default());
+}
+
+/// 在 iOS 主线程触发原生 UIKit 触觉反馈。
+/// iOS 17.5+ 优先使用 view 绑定工厂方法并按当前 WKWebView 弱引用复用，避免重复追加 UIInteraction 造成泄漏；
+/// 旧版本 iOS 回退 `alloc`/`init` 临时实例，使用完毕由 `Retained` 自动释放。
+pub(crate) fn trigger_haptic(app: &tauri::AppHandle, kind: &str, level: &str) {
+    use objc2::rc::{Allocated, Weak};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    let Some(spec) = haptic_spec(kind, level) else {
+        return;
+    };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.with_webview(move |platform| unsafe {
+        let Some(view) = platform.inner().cast::<UIView>().as_ref() else {
+            return;
+        };
+        if view.window().is_none() {
+            return;
+        }
+        let generator: Option<Retained<AnyObject>> = HAPTIC_CACHE.with(|cell| unsafe {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let same_view = cache
+                .view
+                .as_ref()
+                .and_then(Weak::load)
+                .is_some_and(|loaded| std::ptr::eq(Retained::as_ptr(&loaded), view));
+            if !same_view {
+                cache.view = Some(Weak::new(view));
+                cache.selection = None;
+                cache.impacts = [None, None, None, None, None];
+            }
+            match spec {
+                IosHapticSpec::Selection => {
+                    if let Some(existing) = cache.selection.as_ref().and_then(Weak::load) {
+                        return Some(existing);
+                    }
+                    let cls = AnyClass::get(c"UISelectionFeedbackGenerator")?;
+                    let sel_for_view = objc2::sel!(feedbackGeneratorForView:);
+                    let supports_view: Bool = msg_send![cls, respondsToSelector: sel_for_view];
+                    if supports_view.as_bool() {
+                        let created: Option<Retained<AnyObject>> =
+                            msg_send![cls, feedbackGeneratorForView: view];
+                        if let Some(ref g) = created {
+                            cache.selection = Some(Weak::from_retained(g));
+                        }
+                        created
+                    } else {
+                        let allocated: Allocated<AnyObject> = msg_send![cls, alloc];
+                        let created: Option<Retained<AnyObject>> = msg_send![allocated, init];
+                        created
+                    }
+                }
+                IosHapticSpec::Impact { style, .. } => {
+                    let idx = usize::try_from(style).ok().filter(|&i| i < 5)?;
+                    if let Some(existing) = cache.impacts[idx].as_ref().and_then(Weak::load) {
+                        return Some(existing);
+                    }
+                    let cls = AnyClass::get(c"UIImpactFeedbackGenerator")?;
+                    let sel_for_view = objc2::sel!(feedbackGeneratorWithStyle:forView:);
+                    let supports_view: Bool = msg_send![cls, respondsToSelector: sel_for_view];
+                    if supports_view.as_bool() {
+                        let created: Option<Retained<AnyObject>> = msg_send![
+                            cls,
+                            feedbackGeneratorWithStyle: style,
+                            forView: view
+                        ];
+                        if let Some(ref g) = created {
+                            cache.impacts[idx] = Some(Weak::from_retained(g));
+                        }
+                        created
+                    } else {
+                        let allocated: Allocated<AnyObject> = msg_send![cls, alloc];
+                        let created: Option<Retained<AnyObject>> =
+                            msg_send![allocated, initWithStyle: style];
+                        created
+                    }
+                }
+            }
+        });
+        let Some(generator) = generator else {
+            return;
+        };
+        let _: () = msg_send![&*generator, prepare];
+        match spec {
+            IosHapticSpec::Selection => {
+                let _: () = msg_send![&*generator, selectionChanged];
+            }
+            IosHapticSpec::Impact { intensity, .. } => {
+                let sel_intensity = objc2::sel!(impactOccurredWithIntensity:);
+                let supports_intensity: Bool =
+                    msg_send![&*generator, respondsToSelector: sel_intensity];
+                if supports_intensity.as_bool() {
+                    let _: () = msg_send![&*generator, impactOccurredWithIntensity: intensity];
+                } else {
+                    let _: () = msg_send![&*generator, impactOccurred];
+                }
+            }
+        }
+    });
 }

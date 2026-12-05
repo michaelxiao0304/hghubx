@@ -548,12 +548,22 @@ fn classify_probe_stream(list: &[Value]) -> ProbeStreamCandidate {
 // Note: the reason literals returned by `short_probe_error` and `probe_maccms_site`
 // are mapped as i18n dictionary keys in `src/features/settings/SubscriptionPicker.tsx`; keep them in sync.
 fn short_probe_error(err: &str, prefix: &str) -> String {
+    if err.contains("重定向目标不在") {
+        return format!("{prefix}跨域跳转");
+    }
+    if err.contains("重定向次数超出上限")
+        || err.contains("重定向缺少")
+        || err.contains("重定向地址无效")
+        || err.contains("禁止 HTTPS 降级重定向")
+    {
+        return format!("{prefix}不可达");
+    }
     let lower = err.to_ascii_lowercase();
     if err.contains("超时") || lower.contains("timeout") || lower.contains("timed out") {
         format!("{prefix}超时")
     } else if err.contains("DNS") || lower.contains("dns") {
         format!("{prefix}DNS 失败")
-    } else if err.contains("超出上限") {
+    } else if err.contains("响应体超出上限") {
         format!("{prefix}响应过大")
     } else {
         format!("{prefix}不可达")
@@ -1285,5 +1295,19 @@ mod tests {
             .await
             .expect("playback resolves episode 2");
         assert_eq!(play_res["video_url"], json!("https://cdn.example.com/ep2.m3u8"));
+    }
+
+    #[test]
+    fn short_probe_error_prioritizes_redirect_whitelist_and_loop_errors() {
+        assert_eq!(
+            short_probe_error("重定向目标不在 manifest.network 白名单内：https://dns.timeout.example", ""),
+            "跨域跳转"
+        );
+        assert_eq!(short_probe_error("重定向次数超出上限", ""), "不可达");
+        assert_eq!(short_probe_error("重定向次数超出上限", "片源"), "片源不可达");
+        assert_eq!(short_probe_error("响应体超出上限（1024 KB）", ""), "响应过大");
+        assert_eq!(short_probe_error("响应体超出上限（256 KB）", "片源"), "片源响应过大");
+        assert_eq!(short_probe_error("请求超时", ""), "超时");
+        assert_eq!(short_probe_error("DNS 解析失败", ""), "DNS 失败");
     }
 }

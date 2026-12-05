@@ -1,26 +1,9 @@
-## What changed
+<!-- 仅关联 issue 时保留：Closes #N -->
 
-<!-- The behavior, not the files. Name the user-visible before/after. -->
+## 变更概览
+1. **行为标题**
+   - 用户可见的前后变化；涉及文件用反引号路径；如涉及契约变化，在此说明同步更新的 `docs/subsystems/` 页面或 `docs/lessons.md`。
 
-## Affected subsystem
-
-- [ ] `docs/subsystems/` page updated in this PR, or this is a pure move that preserves its contracts
-- Page:
-
-## Verification
-
-- Command:
-- Input / scenario:
-- Literal result and exit status:
-- Which test fails without this change? (name it and say what it printed)
-
-## Rollback
-
-<!-- The commit or change to revert, and what returns to its previous behavior. -->
-
-## Checklist
-
-- [ ] One change, one goal; pure moves and behavior changes are separate PRs
-- [ ] No new network origin, no weakened CSP/origin check, no secret in logs
-- [ ] A behavior change comes with a test that fails on the old code
-- [ ] No size budget was raised without moving a concern out first
+## 验证记录
+- `命令` -> 字面结果（exit `0`）。
+- 若经维护者同意新增了常驻回归（见 `AGENTS.md` 不变量 11），补充先红后绿证据表：`| 用例 | 旧代码失败现象 | 修复后 |`；未获批新增常驻测试时写明实测方式与「常驻回归待核实」。

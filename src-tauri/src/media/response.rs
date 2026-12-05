@@ -8,9 +8,9 @@ use super::hls::rewrite_playlist;
 // regrow it without bound. Other platforms lack that safe clearing path here;
 // keep the original WebKit disk-cache fallback for native HLS and seeks.
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-pub(super) const PROXIED_MEDIA_CACHE_CONTROL: &str = "no-store";
+pub(crate) const PROXIED_MEDIA_CACHE_CONTROL: &str = "no-store";
 #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
-pub(super) const PROXIED_MEDIA_CACHE_CONTROL: &str = "public, max-age=3600";
+pub(crate) const PROXIED_MEDIA_CACHE_CONTROL: &str = "public, max-age=3600";
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(super) const PROXIED_IMAGE_CACHE_CONTROL: &str = "no-store";
@@ -19,7 +19,7 @@ pub(super) const PROXIED_IMAGE_CACHE_CONTROL: &str = "public, max-age=86400";
 
 /* ───────────────────────── 协议响应 ───────────────────────── */
 
-pub(super) fn respond(status: u16, ctype: &str, body: Vec<u8>, cache: &str) -> Response<Vec<u8>> {
+pub(crate) fn respond(status: u16, ctype: &str, body: Vec<u8>, cache: &str) -> Response<Vec<u8>> {
     let len = body.len().to_string();
     Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
@@ -94,8 +94,8 @@ pub(super) fn apply_byte_range(mut response: Response<Vec<u8>>, range: Option<&s
         format!("bytes */{len}")
     };
     let length = response.body().len().to_string();
-    response.headers_mut().insert("Content-Length", HeaderValue::from_str(&length).unwrap());
-    response.headers_mut().insert("Content-Range", HeaderValue::from_str(&content_range).unwrap());
+    if let Ok(v) = HeaderValue::from_str(&length) { response.headers_mut().insert("Content-Length", v); }
+    if let Ok(v) = HeaderValue::from_str(&content_range) { response.headers_mut().insert("Content-Range", v); }
     response
 }
 
@@ -106,7 +106,7 @@ pub(super) fn is_playlist(ctype: Option<&str>, bytes: &[u8]) -> bool {
 }
 
 /// 主清单的子清单也经 /seg 返回：必须继续改写，不能把内层 URL 原样交给播放器。
-pub(super) fn segment_response(
+pub(crate) fn segment_response(
     target: &str,
     ctype: Option<&str>,
     bytes: Vec<u8>,

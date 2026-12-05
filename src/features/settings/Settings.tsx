@@ -1,8 +1,11 @@
 import { Button, SegmentedControl, Surface, TextArea } from "../../shared/ui/ios/controls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, APP_VERSION, hostOf, isMobile, logLine, platform, type CacheStatsReport } from "../../shared/api/api";
+import { api, APP_VERSION, hostOf, isMobile, isPictureEnhanceSupported, logLine, platform, type CacheStatsReport } from "../../shared/api/api";
 import { useStore } from "../../shared/model/store";
+import { clearFavoriteSnapshots } from "../../shared/model/favoriteDetailCache";
+import ProjectFeedbackButton from "../../shared/ui/ProjectFeedbackButton";
 import { Modal, Toggle } from "../../shared/ui/ui";
+import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import LinePicker from "./LinePicker";
 import ProxySettings from "./ProxySettings";
 import SourceManager from "./SourceManager";
@@ -15,7 +18,7 @@ import { useAppUpdate } from "../../shared/model/appUpdater";
 import { UsageAgreementText } from "../../shared/ui/UsageAgreement";
 import { USAGE_AGREEMENT_VERSION } from "../../shared/storage/usageAgreement";
 import { autoLineEnabled, setAutoLine } from "../../shared/network/autoLine";
-import { copyPlaybackLog, formatLogSize, initPlaybackLog, setPlaybackLog, sharePlaybackLog, tracePlayback, usePlaybackLog } from "../../shared/diagnostics/playbackDiagnostics";
+import { clearPlaybackLog, copyPlaybackLog, formatLogSize, initPlaybackLog, LOG_LIMIT_TIERS, refreshPlaybackLogStatus, setPlaybackLog, setPlaybackLogLimit, sharePlaybackLog, tracePlayback, usePlaybackLog } from "../../shared/diagnostics/playbackDiagnostics";
 import { formatNetDiag, shortVerdict } from "../../shared/diagnostics/netDiagReport";
 import { copyText } from "../../shared/lib/clipboard";
 import { HAPTIC_LEVELS, setHapticLevel, triggerHaptic, useHapticLevel, type HapticLevel } from "../../shared/lib/haptics";
@@ -24,14 +27,15 @@ import { isBalanceVolumeSupported } from "../playback/balanceVolume";
 import { PictureEnhanceSetting } from "../playback/PictureEnhanceSetting";
 import SkipIntroOutroSetting from "./SkipIntroOutroSetting";
 import IdleControlsSetting from "./IdleControlsSetting";
+import PlaybackControlSettings from "./PlaybackControlSettings";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
-import { IBack, IBoltF, IBroom, IChevR, ICompress, IClose, IFileText, IFilm, IFilter, IGlobe, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, IScan, IShare, ISpark, ISun, IVol, IVolMute, Logo } from "../../shared/ui/icons";
+import { IBack, IBoltF, IBroom, IChevR, ICompress, IClose, IFileText, IFilm, IFilter, IGlobe, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, IScan, ISettings, IShare, ISpark, ISun, IVol, IVolMute, Logo } from "../../shared/ui/icons";
 import { LOCALE_OPTIONS, N_, setLocale, tr, useLocale, type Locale } from "../../shared/i18n";
-import { setSystemFont, useSystemFont } from "../../shared/ui/systemFont";
 
 const SETTING_GROUP_TITLES = {
   general: N_("通用"),
   playback: N_("播放"),
+  controls: N_("播放控件"),
   content: N_("内容偏好"),
   sources: N_("视频源与连接"),
   storage: N_("存储与缓存"),
@@ -45,9 +49,8 @@ const CACHE_LIMIT_TIERS = [128, 256, 512, 1024, 0] as const;
 export default function Settings({ onBack, initialSection }: { onBack: () => void; wide: boolean; initialSection?: "内容偏好" | "网络" }) {
   const locale = useLocale();
   const hapticLevel = useHapticLevel();
-  const systemFont = useSystemFont();
   const [localeBusy, setLocaleBusy] = useState(false);
-  const { theme, themePreference, setTheme, favs, history, muteOnStartup, setMuteOnStartup, preferHevc, setPreferHevc, balanceVolume, setBalanceVolume, startupTab, setStartupTab, ambientGlow, setAmbientGlow, skipIntroSecs, skipOutroSecs, oledGuard, setOledGuard, strictSecurity, strictSecurityReady, securityPending, setStrictSecurity, toast, capabilities, activeSource, stack } = useStore();
+  const { theme, themePreference, setTheme, favs, history, muteOnStartup, setMuteOnStartup, preferHevc, setPreferHevc, balanceVolume, setBalanceVolume, startupTab, setStartupTab, ambientGlow, setAmbientGlow, skipIntroSecs, skipOutroSecs, hiddenPlaybackButtons, oledGuard, setOledGuard, strictSecurity, strictSecurityReady, securityPending, setStrictSecurity, toast, capabilities, activeSource, stack } = useStore();
   const { preferences: contentPrefs } = useContentPreferences();
   const [scrolled, setScrolled] = useState(false);
   const canCategory = capabilities.catalog.categories || capabilities.catalog.tags || capabilities.catalog.rankings || capabilities.catalog.authors || capabilities.posts || Boolean(activeSource?.catalog?.channels?.some((c) => (c.kind === "post" ? capabilities.posts : capabilities.catalog.categories)));
@@ -78,12 +81,18 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
   const [sharingLog, setSharingLog] = useState(false);
+  const [logSavingLimit, setLogSavingLimit] = useState(false);
+  const [clearLogOpen, setClearLogOpen] = useState(false);
+  const [clearingLog, setClearingLog] = useState(false);
+  const [clearLogError, setClearLogError] = useState("");
+  const clearLogBusy = useRef(false);
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagReport, setDiagReport] = useState<string | null>(null);
   const [copyingReport, setCopyingReport] = useState(false);
   const initialGroup: SettingGroup | undefined = initialSection === "内容偏好" ? "content" : initialSection === "网络" ? "sources" : undefined;
   const [openGroups, setOpenGroups] = useState(() => new Set<SettingGroup>(initialGroup ? [initialGroup] : []));
   const contentRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!initialGroup) return;
     const frame = requestAnimationFrame(() => {
@@ -95,11 +104,15 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
   }, [initialGroup]);
   const section = (group: SettingGroup, icon: ReactNode, summary: string | undefined, children: ReactNode) => <SettingsSection
     key={group} group={group} title={SETTING_GROUP_TITLES[group]} icon={icon} summary={summary}
-    open={openGroups.has(group)} onToggle={() => setOpenGroups(previous => {
-      const next = new Set(previous);
-      if (next.has(group)) next.delete(group); else next.add(group);
-      return next;
-    })}>{children}</SettingsSection>;
+    open={openGroups.has(group)} onToggle={() => {
+      const opening = !openGroups.has(group);
+      if (opening && group === "diagnostics") void refreshPlaybackLogStatus();
+      setOpenGroups(previous => {
+        const next = new Set(previous);
+        if (next.has(group)) next.delete(group); else next.add(group);
+        return next;
+      });
+    }}>{children}</SettingsSection>;
 
   useEffect(() => { void initPlaybackLog(); }, []);
 
@@ -160,7 +173,11 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
     ? `${formatCacheBytes(cacheInfo.usedBytes)} / ${formatCacheLimitLabel(cacheLimitMb)}`
     : tr("{0} 部收藏 · {1} 条观看记录", favs.length, history.length);
   const sourceSummary = sourceHint || (lineBase ? hostOf(lineBase) : tr("未设置"));
-  const diagSummary = playbackLog.enabled ? tr("详细日志已开启") : tr("仅基础日志");
+  const logLimitMb = playbackLog.unlimited || playbackLog.limitMb === 0 ? 0 : playbackLog.limitMb;
+  const logUnlimited = logLimitMb === 0;
+  const diagSummary = playbackLog.ready && playbackLog.usedBytes > 0
+    ? `${playbackLog.enabled ? tr("详细日志已开启") : tr("仅基础日志")} · ${formatLogSize(playbackLog.usedBytes)}`
+    : (playbackLog.enabled ? tr("详细日志已开启") : tr("仅基础日志"));
 
   return (
     <div className="ios-page ios-settings-page absolute inset-0 bg-bg flex flex-col">
@@ -178,9 +195,9 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
           </div>
         </div>
       )}
-      <div data-settings-scroll className="ios-page-body flex-1 min-h-0 scroll-y pt-3" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 4)}>
+      <div ref={scrollRef} data-settings-scroll className="ios-page-body flex-1 min-h-0 scroll-y pt-3" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 4)}>
         <div ref={contentRef} className="ios-settings-column ios-settings-content">
-          {section("general", <ISpark size={16} />, `${themeSummary} · ${localeSummary}${systemFont ? ` · ${tr("系统字体")}` : ""}`, <>
+          {section("general", <ISpark size={16} />, `${themeSummary} · ${localeSummary}`, <>
             <div className="ios-appearance-row items-center">
               <span className="ios-setting-icon">{themePreference === "system" ? <IRefresh size={16} /> : theme === "dark" ? <IMoon size={16} /> : <ISun size={16} />}</span>
               <div className="flex-1">
@@ -216,16 +233,6 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
                   </Button>
                 ))}
               </SegmentedControl>
-            </div>
-            <div className="ios-settings-row">
-              <span className="ios-setting-icon"><IFileText size={16} /></span>
-              <div className="flex-1 min-w-0">
-                <div className="text-[14px] text-on">{tr("使用系统字体")}</div>
-                <div className="text-[12px] text-mut">{tr("开启后使用系统默认界面字体")}</div>
-              </div>
-              <Toggle desktop on={systemFont} onChange={(on) => {
-                if (!setSystemFont(on)) toast(tr("字体已生效，保存失败，请重试"), "info");
-              }} label={tr("使用系统字体")} />
             </div>
             {isMobile && <div className="ios-settings-row flex-wrap">
               <span className="ios-setting-icon"><IBoltF size={16} /></span>
@@ -272,7 +279,7 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               </div>
               <Toggle desktop on={preferHevc} onChange={setPreferHevc} label={tr("优先高清")} />
             </div>
-            <PictureEnhanceSetting />
+            {isPictureEnhanceSupported() && <PictureEnhanceSetting />}
             {isAmbientGlowSupported() && <div className="ios-settings-row">
               <span className="ios-setting-icon"><ISun size={16} /></span>
               <div className="flex-1 min-w-0">
@@ -281,7 +288,7 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               </div>
               <Toggle desktop on={ambientGlow} onChange={setAmbientGlow} label={tr("微光效果")} />
             </div>}
-            {isMobile && isBalanceVolumeSupported() && <div className="ios-settings-row">
+            {isBalanceVolumeSupported() && <div className="ios-settings-row">
               <span className="ios-setting-icon"><IVol size={16} /></span>
               <div className="flex-1 min-w-0">
                 <div className="text-[14px] text-on">{tr("平衡音量")}</div>
@@ -299,6 +306,8 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
             </div>
             <IdleControlsSetting />
           </>)}
+
+          {isMobile && section("controls", <ISettings size={16} />, hiddenPlaybackButtons.length > 0 ? tr("已隐藏 {0} 个", hiddenPlaybackButtons.length) : tr("全部显示"), <PlaybackControlSettings />)}
 
           {section("content", <IFilter size={16} />, contentSummary, <ContentPreferencesSettings />)}
 
@@ -456,6 +465,7 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
                 toast(tr("网络诊断失败：{0}", detail), "info");
               } finally {
                 setDiagnosing(false);
+                void refreshPlaybackLogStatus();
               }
             }} className="ios-settings-row text-left pressable disabled:opacity-60">
               <span className="ios-setting-icon"><ILink size={16} /></span>
@@ -502,12 +512,58 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
                 toast((e as Error).message ? tr((e as Error).message) : tr("分享日志失败"), "info");
               } finally {
                 setSharingLog(false);
+                void refreshPlaybackLogStatus();
               }
             }} className="ios-settings-row text-left pressable disabled:opacity-60">
               <span className="ios-setting-icon"><IShare size={16} /></span>
               <div className="flex-1 min-w-0">
                 <div className="text-[14px] text-on">{sharingLog ? tr("正在导出…") : tr("分享全量诊断日志")}</div>
                 <div className="text-[12px] text-mut">{(isMobile || platform === "harmony") ? tr("导出完整日志（含轮转与错误记录），直接调起系统分享") : tr("导出完整日志到下载目录并打开位置，不受剪贴板长度限制")}</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </Button>
+            <div className="ios-settings-row flex-wrap">
+              <span className="ios-setting-icon"><ICompress size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("日志上限")}</div>
+                <div className="text-[12px] text-mut">{logUnlimited
+                  ? tr("当前不限制日志大小，建议空间充足时使用")
+                  : tr("超出 {0} 后自动轮转旧日志", formatCacheLimitLabel(logLimitMb))}</div>
+              </div>
+              <SegmentedControl className="w-full" aria-label={tr("日志上限")}
+                activeIndex={LOG_LIMIT_TIERS.indexOf(logLimitMb as typeof LOG_LIMIT_TIERS[number])}>
+                {LOG_LIMIT_TIERS.map((mb) => (
+                  <Button key={mb} type="button" disabled={!playbackLog.ready || playbackLog.pending || logSavingLimit} aria-pressed={logLimitMb === mb}
+                    onClick={() => {
+                      if (!playbackLog.ready || playbackLog.pending || logSavingLimit || logLimitMb === mb) return;
+                      setLogSavingLimit(true);
+                      void setPlaybackLogLimit(mb)
+                        .then(() => {
+                          toast(mb === 0
+                            ? tr("日志上限已设为无上限")
+                            : tr("日志上限已设为 {0}", formatCacheLimitLabel(mb)), "ok");
+                        })
+                        .catch((e) => toast(e instanceof Error && e.message ? tr(e.message) : tr("保存失败，请重试"), "info"))
+                        .finally(() => setLogSavingLimit(false));
+                    }}>
+                    {formatCacheLimitLabel(mb)}
+                  </Button>
+                ))}
+              </SegmentedControl>
+            </div>
+            <Button disabled={!playbackLog.ready || playbackLog.pending || clearingLog}
+              onClick={() => { setClearLogError(""); void refreshPlaybackLogStatus(); setClearLogOpen(true); }}
+              className="ios-settings-row text-left pressable disabled:opacity-60">
+              <span className="ios-setting-icon"><IBroom size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("清理日志")}</div>
+                <div className="text-[12px] text-mut">{playbackLog.usedBytes > 0
+                  ? (logUnlimited
+                      ? tr("当前已占用 {0} · 无上限", formatLogSize(playbackLog.usedBytes))
+                      : tr("当前已占用 {0} / {1}", formatLogSize(playbackLog.usedBytes), formatCacheLimitLabel(logLimitMb)))
+                  : (logUnlimited
+                      ? tr("当前无日志占用 · 上限无上限")
+                      : tr("当前无日志占用 · 上限 {0}", formatCacheLimitLabel(logLimitMb)))}</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </Button>
@@ -538,6 +594,11 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
           {isMobile && <div className="text-center text-[12px] text-dim mt-5">{tr("HGhubX {0} · {1} 客户端", APP_VERSION, platform === "android" ? "Android" : platform === "ios" ? "iOS" : platform === "harmony" ? "HarmonyOS" : platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows")}</div>}
         </div>
       </div>
+      <ScrollEdgeButtons
+        target={scrollRef}
+        inset="page"
+        active={!about && !agreementOpen && !clearOpen && !clearLogOpen && !lineOpen && !sourceOpen && !qrOpen && diagReport === null}
+      />
 
       {capabilities.lines && <LinePicker open={lineOpen} onClose={() => { setLineOpen(false); readLine(); }} />}
       <SourceManager open={sourceOpen} onClose={() => { setSourceOpen(false); readSource(); }} />
@@ -594,6 +655,7 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               <span className="text-[13px] text-on/85">github.com/zxsos/HGhubX</span>
               <span className="ml-auto text-[12px] text-primary">{tr("打开")}</span>
             </Button>
+            <ProjectFeedbackButton channel="telegram" />
             <div className="flex items-center gap-2 py-2.5">
               <IInfo size={15} className="text-mut" />
               <span className="text-[13px] text-on/85">PolyForm Noncommercial 1.0.0</span>
@@ -622,6 +684,7 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               setClearing(true); setClearError("");
               try {
                 const res = await api.clearCache();
+                clearFavoriteSnapshots();
                 await readCache();
                 setClearOpen(false);
                 toast(
@@ -635,6 +698,40 @@ export default function Settings({ onBack, initialSection }: { onBack: () => voi
               } finally { clearBusy.current = false; setClearing(false); }
             }} className="flex-1 min-h-11 font-semibold">
               {clearing ? tr("清理中…") : tr("确定清理")}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal label={tr("清理日志")} open={clearLogOpen} onClose={() => { if (!clearLogBusy.current) setClearLogOpen(false); }} width={330}>
+        <div className="p-5">
+          <div className="text-[15px] font-bold text-on">{tr("清理日志")}</div>
+          <p className="text-[13px] text-mut leading-relaxed mt-2">
+            {logUnlimited
+              ? tr("将清理本机保存的播放诊断日志、基础错误日志及临时导出文件，释放占用空间。当前上限为无上限；诊断开关、上限设置与账号数据均会保留。")
+              : tr("将清理本机保存的播放诊断日志、基础错误日志及临时导出文件，释放占用空间。超出 {0} 时也会自动轮转旧日志；诊断开关、上限设置与账号数据均会保留。", formatCacheLimitLabel(logLimitMb))}
+          </p>
+          {clearLogError && <p role="alert" className="text-[13px] text-danger mt-3">{clearLogError}</p>}
+          <div className="flex gap-2 mt-5">
+            <Button variant="secondary" disabled={clearingLog} onClick={() => setClearLogOpen(false)} className="flex-1 min-h-11">{tr("取消")}</Button>
+            <Button variant="primary" disabled={clearingLog} onClick={async () => {
+              if (clearLogBusy.current) return;
+              clearLogBusy.current = true;
+              setClearingLog(true); setClearLogError("");
+              try {
+                const res = await clearPlaybackLog();
+                setClearLogOpen(false);
+                toast(
+                  res.freedBytes > 0
+                    ? tr("日志已清理，释放 {0}", formatLogSize(res.freedBytes))
+                    : tr("日志已清理"),
+                  "ok",
+                );
+              } catch (error) {
+                setClearLogError(error instanceof Error ? error.message : String(error || tr("清理失败，请重试")));
+              } finally { clearLogBusy.current = false; setClearingLog(false); }
+            }} className="flex-1 min-h-11 font-semibold">
+              {clearingLog ? tr("清理中…") : tr("确定清理")}
             </Button>
           </div>
         </div>

@@ -4,6 +4,7 @@ import { PlaybackFeedback } from "../playback/PlaybackFeedback";
 import { fmt, fmtTime } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
 import { useStore, type Toast } from "../../shared/model/store";
+import { isPlaybackButtonAlwaysVisible, type PlaybackButton } from "../../shared/model/playbackControls";
 import { PlaybackProgress, playbackLockRightInset, type PlaybackClock } from "../playback";
 import {
   IBack, IChevR, IChevronDown, IChevronUp, IComment, IExpand, IFileText,
@@ -103,9 +104,15 @@ export default function FeedItemChrome({
   muted, onToggleMuted, swipeEnabled, swipeEp, onToggleSwipe, onLock,
   onBarDown, onBarMove, onBarUp, onRetryStream, toast,
 }: Props) {
-  const { capabilities } = useStore();
+  const { capabilities, hiddenPlaybackButtons } = useStore();
+  const isHidden = (button: PlaybackButton) => !isDesktop
+    && !isPlaybackButtonAlwaysVisible(button)
+    && hiddenPlaybackButtons.includes(button);
   const playbackDisabled = kind === "video" && !hasPlaybackCapability(capabilities);
   const episodes = meta.episodes;
+  const showEpisodeControl = kind !== "video" || !capabilities.detail.episodes || !isHidden("episodePicker");
+  const showPlaybackDock = showEpisodeControl || !isHidden("mute") ||
+    (swipeEnabled && capabilities.detail.episodes && !isHidden("swipeEpisode")) || !isHidden("fullscreen");
   const activePct = barPct ?? (scrub ? scrub.pct / 100 : null);
   const scrubbing = isActive && activePct !== null;
 
@@ -130,8 +137,8 @@ export default function FeedItemChrome({
             <small>{index + 1} / {effectiveLength}</small>
           </div>
         ) : (
-          <div className="mobile-idle-chrome absolute inset-x-0 z-20 flex items-center gap-2 pointer-events-none"
-            style={{ top: "calc(var(--sat, 0px) + 8px)", paddingLeft: "calc(var(--sal, 0px) + 10px)", paddingRight: "calc(var(--sar, 0px) + 164px)" }}>
+          <div className="mobile-idle-chrome feed-context-top-bar absolute inset-x-0 z-20 flex items-center gap-2 pointer-events-none"
+            style={{ top: "calc(var(--sat, 0px) + 8px)", paddingLeft: "calc(var(--sal, 0px) + 10px)", paddingRight: "calc(var(--feed-sar, var(--sar, 0px)) + 164px)" }}>
             <Button onClick={onBack} aria-label={tr("返回")} className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1 pointer-events-auto"><IBack size={20} /></Button>
             <span className="text-[15px] font-semibold hg-ink hg-ov-shadow truncate">{title}</span>
           </div>
@@ -143,10 +150,10 @@ export default function FeedItemChrome({
           {index + 1} / {effectiveLength}
         </span>
       )}
-      {/* Fullscreen lock belongs to the auto-hiding control group; non-fullscreen clean mode keeps it visible. */}
-      {!isDesktop && kind === "video" && !controlsLocked && (fs ? !idle : clean) && (
+      {/* Non-fullscreen clean mode keeps the floating side lock; fullscreen lock lives in FeedMobileTopTools. */}
+      {!isDesktop && !fs && clean && (kind === "video" || !!post?.video_url) && !controlsLocked && !isHidden("lockControls") && (
         <Button aria-label={tr("锁定屏幕")} title={tr("锁定屏幕")} onClick={onLock} className="mobile-clean-lock"
-          style={{ right: playbackLockRightInset(rotated, fs) }}>
+          style={{ right: playbackLockRightInset(rotated, false) }}>
           <ILockF size={19} />
         </Button>
       )}
@@ -154,9 +161,9 @@ export default function FeedItemChrome({
       {/* Pinch-zoom reset stays available; fill and rotate shortcuts are intentionally removed
           because fill lives in playback settings and fullscreen has its own bottom-right control. */}
       {!isDesktop && isActive && capsuleOn && zoom.s > 1.05 && (
-        <div className="mobile-idle-chrome absolute z-30"
+        <div className="mobile-idle-chrome feed-zoom-reset absolute z-30"
           style={{
-            right: "calc(var(--sar, 0px) + 12px)",
+            right: "calc(var(--feed-sar, var(--sar, 0px)) + 12px)",
             top: "calc(var(--sat, 0px) + 56px)",
           }}>
           <div className="flex flex-col items-stretch gap-1 p-1 rounded-[18px] backdrop-blur-xl elev-2"
@@ -171,16 +178,16 @@ export default function FeedItemChrome({
       {/* Mobile social actions and the playback settings entry. */}
       {!fs && !clean && !isDesktop && (
         <div className="mobile-idle-chrome mobile-video-action-rail absolute z-30 flex flex-col items-center gap-[10px]"
-          style={{ right: "calc(var(--sar, 0px) + 12px)", bottom: `calc(var(--mobile-feed-sab, var(--sab, 0px)) + ${bottomInset}px + var(--mobile-action-rail-clearance, 108px))` }}>
-          <Button onClick={() => void onLike()} disabled={likePending} aria-busy={likePending} className="mobile-action-like flex flex-col items-center gap-1 pressable" aria-pressed={liked} aria-label={tr("点赞")}>
+          style={{ right: "calc(var(--feed-sar, var(--sar, 0px)) + 12px)", bottom: `calc(var(--mobile-feed-sab, var(--sab, 0px)) + ${bottomInset}px + var(--mobile-action-rail-clearance, 108px))` }}>
+          {!isHidden("like") && <Button onClick={() => void onLike()} disabled={likePending} aria-busy={likePending} className="mobile-action-like flex flex-col items-center gap-1 pressable" aria-pressed={liked} aria-label={tr("点赞")}>
             {liked ? <IHeartF size={27} className="text-neon" /> : <IHeart size={27} className="hg-ink hg-ov-shadow" />}
             <span className="text-[12px] text-white/90 tabular-nums">{fmt(likeCount)}</span>
-          </Button>
-          <Button onClick={() => void onFav()} disabled={collectPending} aria-busy={collectPending} className="mobile-action-favorite flex flex-col items-center gap-1 pressable" aria-pressed={collected} aria-label={tr("收藏")}>
+          </Button>}
+          {!isHidden("favorite") && <Button onClick={() => void onFav()} disabled={collectPending} aria-busy={collectPending} className="mobile-action-favorite flex flex-col items-center gap-1 pressable" aria-pressed={collected} aria-label={tr("收藏")}>
             {collected ? <IStarF size={27} className="hg-gold" /> : <IStar size={27} className="hg-ink hg-ov-shadow" />}
             <span className="text-[12px] text-white/90 tabular-nums">{fmt(collectCount)}</span>
-          </Button>
-          {capabilities.detail.comments && (
+          </Button>}
+          {capabilities.detail.comments && !isHidden("comments") && (
             <Button onClick={() => setPanel("comments")} className="mobile-action-comments flex flex-col items-center gap-1 pressable" aria-label={tr("评论 {0} 条", fmt(meta.comment))}>
               <IComment size={27} className="hg-ink hg-ov-shadow" />
               <span className="text-[12px] text-white/90 tabular-nums">{fmt(meta.comment)}</span>
@@ -287,7 +294,7 @@ export default function FeedItemChrome({
                 height: 36,
                 touchAction: "none",
                 marginLeft: "calc(var(--sal, 0px) + 16px)",
-                marginRight: "calc(var(--sar, 0px) + 16px)",
+                marginRight: "calc(var(--feed-sar, var(--sar, 0px)) + 16px)",
               }}
               onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)}>
               <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 rounded-full overflow-hidden"
@@ -321,23 +328,23 @@ export default function FeedItemChrome({
                 </div>
               )}
             </div>}
-            {!clean && <div className={mode === "home" && kind === "video" ? "mobile-playback-dock mobile-playback-dock-home" : "mobile-playback-dock"}>
-              {kind === "video" && capabilities.detail.episodes ? <Button aria-label={episodes.length ? tr("选集，共 {0} 集", episodes.length) : tr("选集")} onClick={() => setPanel("episodes")} className="mobile-playback-episodes">
+            {!clean && showPlaybackDock && <div className={mode === "home" && kind === "video" ? "mobile-playback-dock mobile-playback-dock-home" : "mobile-playback-dock"}>
+              {showEpisodeControl && (kind === "video" && capabilities.detail.episodes ? <Button aria-label={episodes.length ? tr("选集，共 {0} 集", episodes.length) : tr("选集")} onClick={() => setPanel("episodes")} className="mobile-playback-episodes">
                 <IList size={18} /><span>{tr("选集{0}", episodes.length > 0 ? tr(" · 全{0}集", episodes.length) : "")}</span><IChevronUp size={16} />
               </Button> : kind === "video" ? <Button aria-label={tr("视频详情")} onClick={() => setPanel("detail")} className="mobile-playback-episodes">
                 <IFileText size={18} /><span>{tr("详情与标签")}</span><IChevronUp size={16} />
-              </Button> : <Button aria-label={tr("图文详情")} onClick={() => setPanel("detail")} className="mobile-playback-episodes">
+              </Button> : <Button aria-label={tr("图文详情")} onClick={() => setPanel(post?.video_url ? "detail" : "article")} className="mobile-playback-episodes">
                 <IFileText size={18} /><span>{tr("图文详情")}</span><IChevronUp size={16} />
-              </Button>}
-              <Button disabled={playbackDisabled} onClick={onToggleMuted} aria-label={muted ? tr("取消静音") : tr("静音")} aria-pressed={muted}
+              </Button>)}
+              {!isHidden("mute") && <Button disabled={playbackDisabled} onClick={onToggleMuted} aria-label={muted ? tr("取消静音") : tr("静音")} aria-pressed={muted}
                 className={`mobile-playback-quick ${playbackDisabled ? "opacity-40 cursor-not-allowed" : ""}`}>
                 {muted ? <IVolMute size={18} /> : <IVol size={18} />}
-              </Button>
-              {swipeEnabled && capabilities.detail.episodes && <Button disabled={playbackDisabled} onClick={onToggleSwipe} aria-label={swipeEp ? tr("关闭上下划切集") : tr("开启上下划切集")} aria-pressed={swipeEp}
+              </Button>}
+              {swipeEnabled && capabilities.detail.episodes && !isHidden("swipeEpisode") && <Button disabled={playbackDisabled} onClick={onToggleSwipe} aria-label={swipeEp ? tr("关闭上下划切集") : tr("开启上下划切集")} aria-pressed={swipeEp}
                 className={`mobile-playback-quick ${swipeEp ? "is-on" : ""} ${playbackDisabled ? "opacity-40 cursor-not-allowed" : ""}`}>
                 <IVertSwap size={18} />
               </Button>}
-              <Button disabled={playbackDisabled} aria-label={tr("全屏")} onClick={() => enterFs(landscapeVideo)} className={`mobile-playback-fullscreen ${playbackDisabled ? "opacity-40 cursor-not-allowed" : ""}`}><IExpand size={19} /></Button>
+              {!isHidden("fullscreen") && <Button disabled={playbackDisabled} aria-label={tr("全屏")} onClick={() => enterFs(landscapeVideo)} className={`mobile-playback-fullscreen ${playbackDisabled ? "opacity-40 cursor-not-allowed" : ""}`}><IExpand size={19} /></Button>}
             </div>}
           </div>
         </div>

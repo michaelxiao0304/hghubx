@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { createServer as createViteServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const scriptScenarios = {
@@ -119,7 +120,8 @@ async function balanceVolumeChecks(page) {
     localStorage.setItem("hghubx_mobile_hold_guide_v2", "1");
   });
   await loadPlayer(page);
-  await page.getByRole("button", { name: "取消静音", exact: true }).click();
+  await page.mouse.move(450, 270);
+  await page.getByRole("button", { name: "开启声音", exact: true }).click();
   await page.waitForFunction(() => document.querySelector("video")?.dataset.balanceVolume === "on", null, { timeout: 10000 });
   assert.equal(await page.locator("video").evaluate(video => video.dataset.balanceVolume), "on", "Balance volume must attach after the first user gesture");
   await page.evaluate(() => window.playerSeekFixture.setActive(false));
@@ -294,7 +296,7 @@ async function gestureChecks(page) {
     surface.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 92, pointerType: 'touch', button: 0, clientX: bounds.x + 220, clientY: bounds.y + 220 }));
   });
   await page.waitForFunction(() => !document.querySelector('[data-seek-bar]')?.dataset.scrubbing);
-  // 用真实触摸在同一次长按中先下移，再跨到屏幕右上方；不需要对准提示。
+  // 用真实触摸全屏任意处长按 280ms 零位移直接进入 2x，左右滑调 1.5–3x，支持顶部 36% 锁定区与单手相对上滑 >= 64px 锁定。
   await centerPlay.click();
   await page.waitForFunction(() => !document.querySelector("video").paused);
   const surface = page.locator('[data-mobile-hold-target]').first();
@@ -305,9 +307,10 @@ async function gestureChecks(page) {
   const holdPoint = { x: holdBox.x + holdBox.width * .25, y: holdBox.y + holdBox.height * .48 };
   const downPoint = { ...holdPoint, y: viewport.height * .65 };
   const upperRight = { x: viewport.width * .87, y: viewport.height * .25 };
-  const upperLeft = { x: viewport.width * .12, y: viewport.height * .22 };
-  const slidePoint = { x: holdPoint.x + 48, y: holdPoint.y + 36 };
-  const reversePoint = { ...slidePoint, x: holdPoint.x + 18 };
+  const upperLeft = { x: viewport.width * .28, y: viewport.height * .22 };
+  const lowerPoint = { x: holdBox.x + holdBox.width * .5, y: viewport.height * .72 };
+  const slidePoint = { x: downPoint.x + 64, y: downPoint.y + 24 };
+  const reversePoint = { ...slidePoint, x: slidePoint.x - 36 };
   const initialVideo = await video.elementHandle();
   const getScrollTop = () => surface.evaluate(el => el.closest("section").parentElement.scrollTop);
   const scrollTop = await getScrollTop();
@@ -317,15 +320,21 @@ async function gestureChecks(page) {
     touchPoints: point ? [{ x: Math.round(point.x), y: Math.round(point.y), id: 0 }] : [],
   });
   const lockedHudTop = {};
+  const target = page.locator('[data-speed-lock-target]');
   let touching = false;
   try {
     await touch("touchStart", holdPoint);
     touching = true;
-    await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 2);
-    const target = page.locator('[data-speed-lock-target]');
-    assert.equal(await target.getAttribute("data-armed"), "false", "A stationary hold must not arm the lock");
+    await target.waitFor({ state: "visible", timeout: 3000 });
+    assert.equal(await page.locator('.playback-wheel-dial').count(), 0, "Playback wheel must not render on long press");
+    assert.equal(await video.evaluate(el => el.playbackRate), 2, "Direct 280ms long-press must immediately enter 2x speed");
+    assert.equal(await target.getAttribute("data-armed"), "false", "Initial direct hold must stay unlocked");
     await touch("touchMove", downPoint);
     assert.equal(await target.getAttribute("data-armed"), "false", "Moving down must keep the hold unlocked");
+    await touch("touchMove", slidePoint);
+    await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 3);
+    await touch("touchMove", reversePoint);
+    await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 2.5);
     await touch("touchMove", upperRight);
     await page.locator('[data-speed-lock-target][data-armed="true"]').waitFor({ state: "visible", timeout: 3000 });
     assert.equal(await initialVideo.evaluate(el => el === document.querySelector("video")), true,
@@ -333,23 +342,36 @@ async function gestureChecks(page) {
     assert.ok(Math.abs(await getScrollTop() - scrollTop) <= 1, "A speed-lock drag must not scroll the feed");
     await touch("touchMove", holdPoint);
     await page.locator('[data-speed-lock-target][data-armed="false"]').waitFor({ state: "visible" });
-    await touch("touchMove", slidePoint);
-    await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 2.5);
-    await touch("touchMove", reversePoint);
-    await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 2);
+    assert.equal(await video.evaluate(el => el.playbackRate), 2.5, "Retreating from the lock zone must not switch speed detents");
     await touch("touchEnd");
     touching = false;
     await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 1);
+    assert.equal(await page.locator('[data-speed-lock-active]').count(), 0, "Releasing after retreat must leave the rate unlocked");
 
-    // 从上方起手不自动锁，先横滑调速，再短距离上移，松手固定当前档位。
+    // 单手友好相对上滑 >= 64px：下半屏起手无需拖到顶部 36% 即可待锁，回拉 >= 24px 取消待锁。
+    await touch("touchStart", lowerPoint);
+    touching = true;
+    await target.waitFor({ state: "visible", timeout: 3000 });
+    assert.equal(await video.evaluate(el => el.playbackRate), 2);
+    await touch("touchMove", { x: lowerPoint.x, y: lowerPoint.y - 72 });
+    await page.locator('[data-speed-lock-target][data-armed="true"]').waitFor({ state: "visible", timeout: 3000 });
+    await touch("touchMove", { x: lowerPoint.x, y: lowerPoint.y - 36 });
+    await page.locator('[data-speed-lock-target][data-armed="false"]').waitFor({ state: "visible", timeout: 3000 });
+    await touch("touchEnd");
+    touching = false;
+    await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 1);
+    assert.equal(await page.locator('[data-speed-lock-active]').count(), 0, "Canceling relative upward lift must leave speed unlocked");
+
+    // 在顶部 36% 锁定区内直接长按也不自动锁，先横滑调速，再短距离上移，松手固定当前档位。
     await touch("touchStart", upperLeft);
     touching = true;
-    await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 2);
-    assert.equal(await target.getAttribute("data-armed"), "false", "Starting inside the upper zone must not arm a stationary hold");
+    await target.waitFor({ state: "visible", timeout: 3000 });
+    assert.equal(await target.getAttribute("data-armed"), "false", "Holding inside the upper zone must not lock without an upward swipe");
+    await touch("touchMove", { ...upperLeft, x: upperLeft.x + 20 });
     const tuneInside = { ...upperLeft, x: upperLeft.x + 36 };
     await touch("touchMove", tuneInside);
     await page.waitForFunction(() => document.querySelector("video")?.playbackRate === 2.5);
-    await touch("touchMove", { ...tuneInside, y: tuneInside.y - 16 });
+    await touch("touchMove", { ...tuneInside, y: tuneInside.y - 18 });
     await page.locator('[data-speed-lock-target][data-armed="true"]').waitFor({ state: "visible", timeout: 3000 });
     await touch("touchEnd");
     touching = false;
@@ -505,6 +527,29 @@ async function fullscreenIdentityCheck(page) {
     const box = active?.parentElement;
     return box && Math.abs(box.scrollTop - box.clientHeight) <= 1;
   });
+  const setViewportAndSettle = async (width, height) => {
+    await page.evaluate(({ w, h }) => {
+      window.__viewportCleanup?.();
+      window.__viewportSettled = false;
+      const finish = () => requestAnimationFrame(() => requestAnimationFrame(() => { window.__viewportSettled = true; }));
+      if (window.innerWidth === w && window.innerHeight === h) { finish(); return; }
+      const onResize = () => {
+        if (window.innerWidth !== w || window.innerHeight !== h) return;
+        window.removeEventListener("resize", onResize);
+        window.__viewportCleanup = undefined;
+        finish();
+      };
+      window.__viewportCleanup = () => window.removeEventListener("resize", onResize);
+      window.addEventListener("resize", onResize);
+    }, { w: width, h: height });
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(({ w, h }) =>
+      window.__viewportSettled === true
+      && window.innerWidth === w
+      && window.innerHeight === h
+      && window.matchMedia("(orientation: landscape)").matches === (w > h),
+    { w: width, h: height });
+  };
   const exit = page.getByRole("button", { name: "退出全屏", exact: true });
   const fixture = "&portrait-fit=1&rotation-keep=1";
   await loadPlayer(page, false, fixture);
@@ -527,18 +572,22 @@ async function fullscreenIdentityCheck(page) {
   await page.locator(".player-root.fs-landscape").waitFor();
   await assertSameVideo("iOS manual landscape");
   await page.waitForFunction(() => window.__fullscreenCommands.some(([cmd, args]) => cmd === "set_orientation" && args.landscape));
-  await page.setViewportSize({ width: 844, height: 390 });
+  await setViewportAndSettle(844, 390);
   await page.locator(".player-root.fs-immersive").waitFor();
   await assertSameVideo("iOS native viewport after CSS fallback");
   await exit.click();
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator(".player-root:not(.fs-immersive):not(.fs-landscape)").waitFor();
+  // Wait for the browser resize event and viewport state sync before flipping back to landscape;
+  // CSS scroll anchoring can update scrollTop before the next frame delivers resize.
+  await setViewportAndSettle(390, 844);
   await assertScrollAnchor();
   await assertSameVideo("iOS return to portrait");
 
-  await page.setViewportSize({ width: 844, height: 390 });
+  await setViewportAndSettle(844, 390);
   await page.locator(".player-root.fs-immersive").waitFor();
   await assertSameVideo("automatic landscape");
-  await page.setViewportSize({ width: 390, height: 844 });
+  await setViewportAndSettle(390, 844);
+  await page.locator(".player-root:not(.fs-immersive):not(.fs-landscape)").waitFor();
   await assertScrollAnchor();
   await assertSameVideo("automatic return to portrait");
 
@@ -730,14 +779,123 @@ async function episodeToastChecks(page, dir) {
   return { stageDropped: audit.stageDropped, portraitFlashes: audit.portraitToasts.length, boundaryReplaces: true, rotatedBottom: true, noPortraitEpisodeBadge: true, host: "rotated-stage", pauseHint: { text: pauseHintText, sticky: true, dismissOnResume: true, rotatedBottom: true }, text: (await lastToast.innerText().catch(() => "当前已是最后一集")).trim(), box: lastBox, portraitAfterExit };
 }
 
-// Super resolution is a hidden WebGL2 overlay. It must upscale a low-res
-// source, keep the native video as fallback, and leave no canvas when disabled.
+async function assertCanvasHasRenderedPixels(page, selector, label) {
+  let clip = null;
+  try {
+    clip = await page.evaluate(sel => new Promise(resolve => {
+      const canvas = document.querySelector(sel);
+      if (!(canvas instanceof HTMLCanvasElement) || getComputedStyle(canvas).display === "none" || canvas.width <= 0 || canvas.height <= 0) {
+        resolve(null);
+        return;
+      }
+      const rect = canvas.getBoundingClientRect();
+      const left = Math.max(0, Math.ceil(rect.left));
+      const top = Math.max(0, Math.ceil(rect.top));
+      const right = Math.min(window.innerWidth, Math.floor(rect.right));
+      const bottom = Math.min(window.innerHeight, Math.floor(rect.bottom));
+      const rawW = right - left;
+      const rawH = bottom - top;
+      if (rawW <= 0 || rawH <= 0) {
+        resolve(null);
+        return;
+      }
+      const saved = [];
+      const overrideStyle = (el, prop, val) => {
+        saved.push({
+          el,
+          prop,
+          value: el.style.getPropertyValue(prop),
+          priority: el.style.getPropertyPriority(prop),
+        });
+        el.style.setProperty(prop, val, "important");
+      };
+      overrideStyle(document.documentElement, "background", "#000000");
+      let node = canvas;
+      while (node && node !== document.documentElement) {
+        if (node !== canvas) overrideStyle(node, "background", "#000000");
+        const parent = node.parentElement;
+        if (parent) {
+          for (const sib of parent.children) {
+            if (sib !== node && sib instanceof HTMLElement) {
+              overrideStyle(sib, "visibility", "hidden");
+            }
+          }
+        }
+        node = parent;
+      }
+      window.__peRestoreIsolation = () => {
+        for (let i = saved.length - 1; i >= 0; i -= 1) {
+          const { el, prop, value, priority } = saved[i];
+          if (value) el.style.setProperty(prop, value, priority);
+          else el.style.removeProperty(prop);
+        }
+      };
+      const insetX = rawW > 4 ? 1 : 0;
+      const insetY = rawH > 4 ? 1 : 0;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        resolve({
+          x: left + insetX,
+          y: top + insetY,
+          width: rawW - insetX * 2,
+          height: rawH - insetY * 2,
+        });
+      }));
+    }), selector);
+    assert.ok(clip && clip.width > 0 && clip.height > 0, `${label} visible clip must be non-empty: ${JSON.stringify(clip)}`);
+    const png = await page.screenshot({ clip });
+    const stats = await page.evaluate(dataUrl => new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const probe = document.createElement("canvas");
+        probe.width = img.width;
+        probe.height = img.height;
+        const ctx = probe.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const { data } = ctx.getImageData(0, 0, probe.width, probe.height);
+        let nonBlack = 0;
+        const colors = new Set();
+        const stride = Math.max(1, Math.floor((probe.width * probe.height) / 4000));
+        for (let i = 0; i < probe.width * probe.height; i += stride) {
+          const idx = i * 4;
+          const r = data[idx];
+          const g = data[idx + 1];
+          const b = data[idx + 2];
+          const a = data[idx + 3];
+          if (a > 0 && (r > 12 || g > 12 || b > 12)) nonBlack += 1;
+          colors.add(`${r >> 4},${g >> 4},${b >> 4}`);
+        }
+        resolve({ width: probe.width, height: probe.height, nonBlack, distinctColors: colors.size });
+      };
+      img.onerror = () => reject(new Error("Failed to decode canvas screenshot"));
+      img.src = dataUrl;
+    }), `data:image/png;base64,${png.toString("base64")}`);
+    assert.ok(stats.width > 0 && stats.height > 0, `${label} screenshot must be non-empty: ${JSON.stringify(stats)}`);
+    assert.ok(stats.nonBlack > 0, `${label} must render non-black pixels: ${JSON.stringify(stats)}`);
+    assert.ok(stats.distinctColors > 1, `${label} must not render a solid flat frame: ${JSON.stringify(stats)}`);
+    return stats;
+  } finally {
+    await page.evaluate(() => {
+      window.__peRestoreIsolation?.();
+      delete window.__peRestoreIsolation;
+    }).catch(() => {});
+  }
+}
+
+// The player preference enables the common renderer. The original video is
+// still available when graphics are unavailable or the preference is off.
 
 async function superResolutionChecks(page, dir) {
   // The fixture is a 320x180 HLS stream. The mobile portrait viewport must
   // still upscale it into the overlay instead of silently falling back.
-  await page.addInitScript(() => localStorage.setItem("hghubx_mobile_hold_guide_v2", "1"));
-  await loadPlayer(page, false, "&sr=1");
+  await page.addInitScript(() => {
+    localStorage.setItem("hghubx_mobile_hold_guide_v2", "1");
+    if (new URLSearchParams(location.search).has("picture-enhancement-test")) {
+      localStorage.setItem("hghubx_app_v1", JSON.stringify({ enhanceMode: "detail" }));
+    } else {
+      localStorage.removeItem("hghubx_app_v1");
+    }
+  });
+  await loadPlayer(page, false, "&picture-enhancement-test=1");
   const guideDone = page.locator(".mobile-hold-guide-done").first();
   if (await guideDone.count()) {
     await guideDone.click({ timeout: 5000 }).catch(() => {});
@@ -747,63 +905,94 @@ async function superResolutionChecks(page, dir) {
     video.playbackRate = 1;
     await video.play().catch(() => {});
   });
-  await page.waitForFunction(() => Number(document.querySelector(".hg-super-resolution-canvas")?.dataset.frames || 0) > 0);
+  await page.waitForFunction(() => {
+    const canvas = document.querySelector("canvas[data-picture-enhancement]");
+    return canvas?.dataset.pictureEnhancement === "enhanced" && Number(canvas.dataset.frames || 0) > 0;
+  });
   const on = await page.locator(".hg-super-resolution-canvas").evaluate(canvas => ({
     width: canvas.width,
     height: canvas.height,
-    frames: Number(canvas.dataset.frames),
+    frames: Number(canvas.dataset.frames || 0),
     scale: canvas.dataset.scale,
     cpuMs: Number(canvas.dataset.cpuMs),
     active: canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && getComputedStyle(canvas).display,
   }));
   const source = await page.locator("video").evaluate(video => ({ width: video.videoWidth, height: video.videoHeight }));
   const gpu = await page.locator(".hg-super-resolution-canvas").evaluate(canvas => {
-    const gl = canvas.getContext("webgl2");
+    const gl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
     const info = gl?.getExtension("WEBGL_debug_renderer_info");
     return info ? gl?.getParameter(info.UNMASKED_RENDERER_WEBGL) : "unknown";
   });
   assert.ok(on.width > source.width && on.height > source.height, `Super resolution must upscale: ${JSON.stringify({ source, on })}`);
-  assert.ok(on.frames > 0, "Super resolution must draw real video frames");
+  assert.ok(on.frames > 0, `Picture enhancement must count rendered frames: ${JSON.stringify(on)}`);
   assert.equal(on.active, "block", "Super resolution canvas must be visible when active");
   const fpsStarted = Date.now();
   const framesStarted = on.frames;
   await page.waitForTimeout(1500);
-  const framesAfter = await page.locator(".hg-super-resolution-canvas").evaluate(canvas => Number(canvas.dataset.frames));
-  const fps = Math.round(((framesAfter - framesStarted) * 1000) / (Date.now() - fpsStarted) * 10) / 10;
+  const framesAfter = await page.locator(".hg-super-resolution-canvas").evaluate(canvas => Number(canvas.dataset.frames || 0));
+  const fps = Math.round(((framesAfter - framesStarted) * 1000) / Math.max(1, Date.now() - fpsStarted) * 10) / 10;
+  if (!(framesAfter > framesStarted && fps >= 5)) {
+    const modeLogs = (await getLogs(page)).filter(l => l.event === "picture_enhancement.mode");
+    assert.fail(`Picture enhancement must sustain output fps: ${JSON.stringify({ framesStarted, framesAfter, fps, modeLogs })}`);
+  }
+  assert.equal(await page.locator(".hg-super-resolution-canvas").getAttribute("data-picture-enhancement"), "enhanced", "The supported enhancement path must sustain playback");
+
+  // ratechange must keep enhancement active without re-probing.
+  await page.evaluate(() => { document.querySelector("video").playbackRate = 2; });
+  await page.waitForTimeout(300);
+  const afterRate = await page.locator(".hg-super-resolution-canvas").evaluate(canvas => ({
+    mode: canvas.dataset.pictureEnhancement,
+    display: getComputedStyle(canvas).display,
+    frames: Number(canvas.dataset.frames || 0),
+  }));
+  assert.equal(afterRate.mode, "enhanced", "ratechange must not drop picture enhancement back to probing");
+  assert.equal(afterRate.display, "block", "ratechange must keep enhanced canvas visible");
+  assert.ok(afterRate.frames > framesAfter, `ratechange must continue advancing enhanced frames: ${JSON.stringify({ framesAfter, afterRate })}`);
+  await page.evaluate(() => { document.querySelector("video").playbackRate = 1; });
+
+  // Pause + seek must redraw the paused seeked frame without re-probing.
+  const framesBeforeSeek = afterRate.frames;
   await page.evaluate(() => {
     const video = document.querySelector("video");
     video.pause();
     video.currentTime = Number.isFinite(video.duration) ? Math.min(6, video.duration * 0.5) : 6;
   });
-  await page.waitForTimeout(500);
+  await page.waitForFunction(prev => {
+    const video = document.querySelector("video");
+    const canvas = document.querySelector(".hg-super-resolution-canvas");
+    return Boolean(video && !video.seeking && canvas && canvas.dataset.pictureEnhancement === "enhanced"
+      && getComputedStyle(canvas).display === "block" && Number(canvas.dataset.frames || 0) > prev);
+  }, framesBeforeSeek);
+  const captureTime = await page.locator("video").evaluate(video => video.currentTime);
   await page.screenshot({ path: join(dir, "super-resolution-on.png") });
   await page.evaluate(() => { document.querySelector("video").style.visibility = "hidden"; });
   await page.waitForTimeout(150);
   await page.screenshot({ path: join(dir, "super-resolution-canvas-only.png") });
+  const canvasPixels = await assertCanvasHasRenderedPixels(page, ".hg-super-resolution-canvas", "picture enhancement canvas");
   await page.evaluate(() => { document.querySelector("video").style.visibility = ""; });
 
   await loadPlayer(page);
-  await page.evaluate(() => {
+  await page.evaluate(time => {
     const video = document.querySelector("video");
     video.pause();
-    video.currentTime = Number.isFinite(video.duration) ? Math.min(6, video.duration * 0.5) : 6;
-  });
+    video.currentTime = time;
+  }, captureTime);
   await page.waitForTimeout(500);
-  assert.equal(await page.locator(".hg-super-resolution-canvas").count(), 0, "The hidden switch must leave native video untouched when off");
+  assert.equal(await page.locator(".hg-super-resolution-canvas").count(), 0, "The playback preference must leave the native video untouched when off");
   await page.screenshot({ path: join(dir, "super-resolution-off.png") });
 
   await page.addInitScript(() => {
     const getContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (type, ...args) {
-      if (type === "webgl2") return null;
+      if (type === "webgl2" || type === "webgl") return null;
       return getContext.call(this, type, ...args);
     };
   });
-  await loadPlayer(page, false, "&sr=1");
-  await page.waitForTimeout(500);
-  assert.equal(await page.locator(".hg-super-resolution-canvas").count(), 0, "Super resolution must fall back when WebGL2 is unavailable");
+  await loadPlayer(page, false, "&picture-enhancement-test=1");
+  await page.waitForFunction(() => document.querySelector("canvas[data-picture-enhancement]")?.dataset.pictureEnhancement === "original");
+  assert.equal(await page.locator(".hg-super-resolution-canvas").isVisible(), false, "The renderer must leave the original video visible without WebGL");
   await page.screenshot({ path: join(dir, "super-resolution-fallback.png") });
-  return { source, on, fps, gpu, fallback: true, cpu_ms: on.cpuMs };
+  return { source, on, fps, canvasPixels, gpu, fallback: true };
 }
 
 async function superResolutionQualityChecks(page, dir, variant = "fsr", detailGain = 1, portraitContrast = 0, deblock = 0, grain = 0, faceMask = 0) {
@@ -856,11 +1045,17 @@ async function superResolutionQualityChecks(page, dir, variant = "fsr", detailGa
     video.pause();
     video.currentTime = Number.isFinite(video.duration) ? Math.min(6, video.duration * 0.5) : 6;
   });
-  await page.waitForTimeout(500);
+  await page.waitForFunction(() => {
+    const video = document.querySelector("video");
+    const canvas = document.querySelector(".hg-super-resolution-canvas");
+    return Boolean(video && !video.seeking && canvas && canvas.dataset.active === "on" && getComputedStyle(canvas).display === "block");
+  });
+  await page.waitForTimeout(200);
   await page.screenshot({ path: join(dir, `super-resolution-2x-${variant}-on.png`) });
   await page.evaluate(() => { document.querySelector("video").style.visibility = "hidden"; });
   await page.waitForTimeout(150);
   await page.screenshot({ path: join(dir, `super-resolution-2x-${variant}-canvas-only.png`) });
+  const qualityPixels = await assertCanvasHasRenderedPixels(page, ".hg-super-resolution-canvas", `super resolution 2x ${variant} canvas`);
   await page.evaluate(() => { document.querySelector("video").style.visibility = ""; });
 
   await loadPlayer(page);
@@ -881,7 +1076,7 @@ async function superResolutionQualityChecks(page, dir, variant = "fsr", detailGa
   await page.waitForTimeout(500);
   assert.equal(await page.locator(".hg-super-resolution-canvas").count(), 0, "2x native path must not create a canvas");
   await page.screenshot({ path: join(dir, "super-resolution-2x-off.png") });
-  return { source, on, quality: true, test_ui_removed: true };
+  return { source, on, quality: true, qualityPixels, test_ui_removed: true };
 }
 
 async function ambientGlowChecks(page) {
@@ -1026,9 +1221,8 @@ async function portraitFitChecks(page, dir) {
     await settingsDialog.waitFor({ state: "hidden" });
   }
 
-  // Rotated landscape fullscreen: the lock entry and the shutdown unlock
-  // must occupy the same stage-local anchor even when the phone has a bottom
-  // safe-area inset. The rotated stage maps --sab to its right edge.
+  // Rotated landscape fullscreen: top-right tools (HD/SD, mute, lock, more) and the unlock button
+  // must both respect the bottom safe-area inset mapped to the rotated right edge (`--sab + 12px`).
   await page.locator(".player-root").evaluate(el => {
     el.style.setProperty("--sab", "34px");
     el.style.setProperty("--sar", "0px");
@@ -1038,15 +1232,16 @@ async function portraitFitChecks(page, dir) {
   await page.getByRole("button", { name: "全屏", exact: true }).click();
   await page.waitForFunction(() => document.querySelector(".player-root")?.classList.contains("fs-landscape"));
   await page.waitForTimeout(250);
+  const topToolsBox = await page.locator(".feed-mobile-top-tools").boundingBox();
   const qualityBox = await page.locator(".feed-current-quality").boundingBox();
-  assert(qualityBox, "Quality indicator must be visible with the fullscreen controls");
-  const cleanLock = page.getByRole("button", { name: "锁定屏幕", exact: true });
+  assert(topToolsBox && qualityBox, "Top tools and quality indicator must be visible with the fullscreen controls");
+  const cleanLock = page.locator(".feed-mobile-top-tools").getByRole("button", { name: "锁定屏幕", exact: true });
   await cleanLock.waitFor();
   const cleanBox = await cleanLock.boundingBox();
   await cleanLock.click();
   const unlock = page.getByRole("button", { name: "解锁屏幕", exact: true });
   await page.getByText("已锁定屏幕", { exact: true }).waitFor();
-  assert.equal(await page.locator(".mobile-clean-lock").count(), 0, "Locking must hide the clean lock icon");
+  assert.equal(await page.locator(".feed-mobile-top-tools").count(), 0, "Locking must hide the fullscreen top-right tools");
   assert.equal(await unlock.count(), 0, "Unlock control must stay hidden until the first tap");
   assert.equal(await page.locator(".a-toast").count(), 1, "Locking must show exactly one status toast");
   await page.screenshot({ path: join(dir, "lock-hidden.png") });
@@ -1062,19 +1257,20 @@ async function portraitFitChecks(page, dir) {
   await page.mouse.click(40, 120);
   await unlock.waitFor();
   const unlockBox = await unlock.boundingBox();
-  assert(cleanBox && unlockBox, "Both the clean lock and unlock controls must be measurable");
-  const anchorDelta = Math.hypot(cleanBox.x - unlockBox.x, cleanBox.y - unlockBox.y);
-  assert(anchorDelta < 1, `Clean lock must keep the unlock anchor in rotated fullscreen (delta ${anchorDelta.toFixed(1)}px)`);
+  assert(cleanBox && unlockBox, "Both the fullscreen lock and unlock controls must be measurable");
   const center = box => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 });
-  const cleanCenter = center(cleanBox), qualityCenter = center(qualityBox);
-  // After the 90-degree stage rotation, stage Y is the upright X axis.
-  const qualityAlignDelta = Math.abs(cleanCenter.y - qualityCenter.y);
-  assert(qualityAlignDelta < 1, `Lock and quality indicator must share the upright right edge (delta ${qualityAlignDelta.toFixed(1)}px)`);
+  const cleanCenter = center(cleanBox), qualityCenter = center(qualityBox), unlockCenter = center(unlockBox);
+  // After the 90-degree stage rotation, stage top maps to viewport X and stage right maps to viewport bottom (y + height).
+  const rowAlignDelta = Math.abs(cleanCenter.x - qualityCenter.x);
+  assert(rowAlignDelta < 1, `Fullscreen lock and quality button must align on the same top row (delta ${rowAlignDelta.toFixed(1)}px)`);
+  const rightEdgeDelta = Math.abs((topToolsBox.y + topToolsBox.height) - (unlockBox.y + unlockBox.height));
+  assert(rightEdgeDelta < 1, `Fullscreen top tools and unlock button must share the rotated right safe-area edge (delta ${rightEdgeDelta.toFixed(1)}px)`);
+  assert(Math.abs(unlockCenter.x - 390 / 2) < 2, `Unlock button must stay vertically centered in rotated fullscreen (x=${unlockCenter.x.toFixed(1)})`);
   await unlock.click();
   await page.getByText("已解锁", { exact: true }).waitFor();
   await unlock.waitFor({ state: "hidden" });
   assert.equal(await page.locator(".a-toast").count(), 1, "Unlocking must replace the hint instead of stacking");
-  assert.equal(await page.getByRole("button", { name: "锁定屏幕", exact: true }).count(), 1, "Unlock restores the fullscreen controls and their lock entry");
+  assert.equal(await page.locator(".feed-mobile-top-tools").getByRole("button", { name: "锁定屏幕", exact: true }).count(), 1, "Unlock restores the fullscreen top-right lock entry");
   return { viewport: "390x844", portrait_source: "360x640", portrait_object_fit: portrait.objectFit,
     landscape_default_fit: "contain", landscape_toggle: ["contain", "cover", "contain"], floating_fit_rotate: 0 };
 }
@@ -1552,7 +1748,7 @@ try {
       temporaryMedia = await mkdtemp(join(tmpdir(), "hghubx-playback-")); mediaDir = temporaryMedia;
       try { generateHlsFixture(mediaDir, "320x180"); } catch { throw new Error("Cannot generate HLS fixture: install FFmpeg (libx264/AAC), set FFMPEG_PATH, or pass --media-dir DIR"); }
     }
-    vite = await createViteServer({ root, server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, open: false } });
+    vite = await createViteServer({ root, server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false, hmr: false, open: false } });
     await vite.listen(); report.ui = `http://127.0.0.1:${vite.httpServer.address().port}`;
     media = await serveMedia(mediaDir); report.media = `http://127.0.0.1:${media.address().port}`;
     if (scenarios.includes("portrait-fit") || scenarios.includes("ambient")) {
@@ -1646,7 +1842,7 @@ try {
       }
       continue;
     }
-    const mobileContext = name === "rotation" || name === "resume" || name === "gesture" || name === "fullscreen-identity" || name === "portrait-fit" || name === "episode-toast" || name === "ambient" || name === "balance-volume" || name === "super-resolution";
+    const mobileContext = name === "rotation" || name === "resume" || name === "gesture" || name === "fullscreen-identity" || name === "portrait-fit" || name === "episode-toast" || name === "ambient" || name === "super-resolution";
     const qualityContext = name === "super-resolution-2x" || name === "super-resolution-cas" || name === "super-resolution-detail" || name === "super-resolution-detail-balanced" || name === "super-resolution-detail-strong" || name === "super-resolution-detail-ai";
     const context = await browser.newContext({ ...(mobileContext ? {userAgent:"Mozilla/5.0 (iPhone; CPU iPhone OS 17_1_1 like Mac OS X) AppleWebKit/605.1.15 Version/17.1 Mobile/15E148 Safari/604.1",hasTouch:true} : {}), ...(name === "super-resolution" ? { deviceScaleFactor: 2 } : {}), viewport: qualityContext ? { width: 1000, height: 900 } : mobileContext ? { width: 390, height: 844 } : { width: 1000, height: 900 } });
     await context.exposeBinding("collectPlaybackLogs", (_source, entries) => {

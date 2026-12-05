@@ -1,7 +1,7 @@
 import { tr } from "../../shared/i18n";
 import { IChevronUp, IChevR, ILockF } from "../../shared/ui/icons";
 import { Button } from "../../shared/ui/ios/controls";
-import { HOLD_SPEED_STEPS, type MobileGestureCue } from "./mobileHold";
+import type { MobileGestureCue } from "./mobileHold";
 
 export default function MobileGestureFeedback({ cue, lockedRate, onUnlock }: {
   cue: MobileGestureCue | null;
@@ -20,9 +20,9 @@ export default function MobileGestureFeedback({ cue, lockedRate, onUnlock }: {
       {cue?.kind === "fast" ? (
         <div data-speed-lock-target data-armed={cue.armed} className="mobile-speed-pill" role="status"
           aria-label={`${tr("临时 {0} 倍速", cue.rate)} · ${cue.armed ? tr("松手锁定") : tr("上滑锁定")}`}>
-          {!cue.armed && <IChevR size={14} className={`rotate-180 ${cue.rate <= HOLD_SPEED_STEPS[0] ? "opacity-30" : ""}`} />}
+          {!cue.armed && <IChevR size={14} className={`rotate-180 ${!cue.canDecrease ? "opacity-30" : ""}`} />}
           <span className="mobile-speed-pick">{cue.rate}×</span>
-          {!cue.armed && <IChevR size={14} className={cue.rate >= HOLD_SPEED_STEPS[HOLD_SPEED_STEPS.length - 1] ? "opacity-30" : ""} />}
+          {!cue.armed && <IChevR size={14} className={!cue.canIncrease ? "opacity-30" : ""} />}
           <span className="mobile-speed-lock-caption">
             {cue.armed ? <ILockF size={14} /> : <IChevronUp size={14} />}
             {cue.armed ? tr("松手锁定") : tr("上滑锁定")}

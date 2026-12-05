@@ -19,8 +19,8 @@
 移动文件/函数时，Tauri command 名、参数名、Serde JSON 形状、前端调用名、HTTP 路由和 m3u8
 改写规则都不变。Rust handler 移动后先改 `src-tauri/src/lib.rs` 的 `generate_handler!`，再编译。
 
-例：`src-tauri/src/api/mod.rs` 用 `pub use account::*` 等 re-export 保住命令注册；`api/mod.rs`
-顶部明确写“Tauri command names stay unchanged”。`src-tauri/src/media/mod.rs` 的 `LOCAL_ORIGIN`
+例：`src-tauri/src/api/mod.rs` 用 `pub use account::*` 等 re-export 并配合 `src-tauri/src/lib.rs`
+的 `generate_handler!` 保住命令注册不变。`src-tauri/src/media/mod.rs` 的 `LOCAL_ORIGIN`
 和 `src/shared/api/api.ts` 的 `LOCAL` 是跨语言契约，移动时只能改 import，不能改值。
 
 检查：移动前后跑同一组命令/fixture；`git diff -w` 只应看到路径和 `use`。
@@ -33,7 +33,7 @@
 例：`src/shared/model/accountData.ts` 的 `favoritesKnown` 只有在 `api_me` 返回
 `interactions.favorite_video_ids` 数组时才置 true；失败或缺字段保持 false。
 `src/features/account/Profile.tsx` 用 `favoriteStateUnknown` 显示“收藏状态未知”，绝不显示“还没有收藏”。
-回归是 `scripts/test-account-sync-empty-state.mjs` 的五个场景。
+回归是 `scripts/test-account-sync-empty-state.mjs` 的 9 组场景（覆盖 `favoritesKnown` 未知/失败/空态、401 静默重登、已缓存收藏刷新与批量取消切号中止）。
 
 检查：新增状态时问“失败和成功空结果是否可区分”；测试必须覆盖失败、缺字段、同步中和真正空。
 
@@ -45,7 +45,7 @@
 
 例：`src/features/feed/useFeedDetails.ts` 的 single-flight key 是
 `` `${accountScope}:${lineEpoch}:${id}` ``；`Feed.tsx` 的 `actionContext` 比较
-`accountScope/lineEpoch/id/ep/kind`；`src-tauri/src/api/mod.rs` 的 `account_request()` 在请求后
+`accountScope/lineEpoch/id/ep/kind`；`src-tauri/src/api/mod.rs` 的 `account_source_call()` 在请求后
 再检查 `base()` 和 `SessionStore::is_current()`。`dc74ff0` 修的就是 `lineEpoch` 已存在却没被
 请求 key 使用，导致切线路后失败数据不重拉。
 
@@ -62,17 +62,15 @@
 
 检查：用配额不足、`SecurityError`、损坏 JSON 三种 fixture 复现；刷新后旧数据仍在。
 
-## 6. 行为修复必须先有一个会失败的测试
+## 6. 行为修复必须先有旧代码可复现的验证（新增常驻测试须先获批）
 
-先写能在旧代码上失败的回归，再做最小修复。测试要断言用户可见行为或契约，不是实现细节；
-如果旧代码也能过，这个测试没有证明力。
+行为修复必须先在旧代码上建立可复现的失败验证（优先复核或适配既有测试，或通过临时复现验证红→绿），再做最小修复；验证应断言用户可见行为或契约，而不是实现细节。**新增常驻测试文件、场景或用例前必须先经维护者明确同意**（见 [`AGENTS.md`](../AGENTS.md) 不变量 11）；未获批时在 PR 验证记录中写明实测复现方式与「常驻回归待核实」。
 
 例：`73c6610` 修“seek 后无条件续播”，回归在 `tests/player-seek.tsx` 断言原本暂停时 seek 后仍
 暂停；`scripts/test-account-sync-empty-state.mjs` 先验证同步中/失败不能显示“还没有收藏”。
-提交/PR 描述写清“没有这个改动时哪条断言失败、失败信息是什么”。
+PR 验证记录写清“没有这个改动时的失败现象与修复后的实际结果”。
 
-检查：在临时 stash/旧 commit 上跑新测试应失败；恢复修复后应通过。不要把“跑过测试”当成
-“测试会在旧代码上失败”。
+检查：在未修复代码上能稳定复现失败，应用修复后通过；新增常驻测试前已确认维护者授权。不要把“跑过测试”当成“已证明在旧代码上会失败”。
 
 ## 7. 测试不访问上游网络，fixture 要接近真实形状
 
@@ -80,11 +78,9 @@
 `#[ignore]`，通过显式环境变量运行。fixture 要保留真实信封/字段/错误形状，不能只造一个
 `{items: []}` 让测试过。
 
-例：`src-tauri/src/net/tests.rs` 的代理探测测试构造真实的
-`{"status":1,"data":{"items":[...],"pagination":{...}}}`，并验证 POST 信封、无 Authorization；
+例：`src-tauri/src/net_diag.rs` 的代理探测测试使用本地回环桩验证 GET 探测、状态码与重定向检查，并确认草稿探测不修改已保存配置；
 `media/mod.rs` 的 `live_play_chain` 标 `#[ignore]`，因为依赖上游实时地址；
-`scripts/test-smoke.mjs` 只跑不需要 ffmpeg/真实 Tauri/上游的七个套件：`api-loading`、
-`storage-migration`、`line-selection`、`diagnostic-copy`、`ui-feedback`、`home-controls`、`account-sync`（最后运行）。
+`scripts/test-smoke.mjs` 只跑不需要 ffmpeg/真实 Tauri/上游的 24 个稳定浏览器套件（含 `api-loading`、`storage-migration`、`line-selection`、`diagnostic-copy`、`ui-feedback`、`home-controls`、`account-sync`、`favorite-status-counts`、`i18n` 等）。
 
 检查：测试进程是否能离线通过；fixture 是否包含 `status` 包装、分页、可选字段缺失和错误页。
 
@@ -110,7 +106,7 @@ Rust 或只改前端。
 
 例：`src-tauri/src/cache.rs` 的 `CacheClearReport` 用
 `#[serde(rename_all = "camelCase")]`，测试断言 `webCache` 而不是 `web_cache`；
-`src/shared/api/api.ts` 的 `clearCache` 返回 `{webCache, platform}`。`src-tauri/src/api/mod.rs` 的
+`src/shared/api/api.ts` 的 `clearCache` 返回 `{webCache, platform, freedBytes, remainingBytes}`。`src-tauri/src/api/mod.rs` 的
 re-export 让命令名在目录化后保持不变。
 
 检查：`pnpm build` 的测试 tsconfig 能否发现前端类型漂移；Rust 序列化测试是否断言实际 JSON 键。
@@ -151,3 +147,20 @@ Range 截断；`src-tauri/tauri.conf.json` 的 CSP 只允许本地 scheme 和 IP
 
 检查：PR 是否包含 owning page 的 diff；`grep` 是否还有指向已移动文件的旧链接；新命令是否
 写进验证段。
+
+## 13. 禁止无底层限制的单端功能割裂
+
+用户可见的功能、控件、设置项与交互兜底最多按桌面端／手机端（及独立 TV 版）区分，不得以
+`platform === "android"` 等单一系统分支人为隐藏或锁死其他同形态平台。确实存在已核实的系统、
+WebView 或硬件底层限制时，优先使用能力探测函数排除，并同步在对应子系统页记录具体限制依据。
+
+例：`FeedItemChrome.tsx`、`FeedPlayerShellChrome.tsx` 与 `PlaybackControlSettings.tsx` 统一按
+`!isDesktop`／`isMobile` 开放移动端「画面按钮」显隐与恢复，不再锁死 `platform === "android"`；
+`LoginModal.tsx` 对全体移动端开启 `avoidNativeKeyboard`，由 Android 原生注入 `--native-ime-overlap`
+与各移动端的 `ResizeObserver` 面板滚动共同兜底；相对地，Linux WebKitGTK 禁开「画面增强」与
+「微光效果」因存在已核实的 GStreamer／DMABUF 硬件解码限制，通过 `isPictureEnhanceSupported()`
+与 `isAmbientGlowSupported()` 能力门控并在 `playback.md`、`platform-shells.md` 注明原因。
+
+检查：评审含 `platform ===`、`isAndroid`/`isIos`/`isHarmony` 或 `.plat-*` 的改动时，核实是否
+属于已记录的系统／WebView／硬件差异；非底层差异改为桌面／移动统一实现（如 `isMobile`／`!isDesktop`），
+并确认无遗漏的移动端平台选择器（如 `.plat-harmony`）。

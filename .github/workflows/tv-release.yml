@@ -118,8 +118,8 @@ jobs:
           PREFIX="HGhubX-TV"
           KS="$RUNNER_TEMP/release.keystore"
           echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
-          BT="$(ls "$ANDROID_SDK_ROOT/build-tools" | sort -V | tail -1)"
-          APKSIGNER="$ANDROID_SDK_ROOT/build-tools/$BT/apksigner"
+          BT="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          APKSIGNER="$ANDROID_HOME/build-tools/$BT/apksigner"
           mkdir -p artifacts
           found=0
           for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
@@ -135,7 +135,7 @@ jobs:
           done
           rm -f "$KS"
           if [ "$found" -eq 0 ]; then echo "::error::没有找到 release APK"; exit 1; fi
-          AAPT2="$(ls "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | sort -V | tail -1)"
+          AAPT2="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
           for a in artifacts/*.apk; do "$AAPT2" dump badging "$a" | grep -m1 "^package:"; done
           ls -lh artifacts
       - uses: actions/upload-artifact@v7
@@ -156,6 +156,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -164,6 +166,25 @@ jobs:
         with:
           name: android-tv
           path: artifacts
+      - name: 生成 TV 产物 SHA-256 校验清单
+        run: |
+          set -euo pipefail
+          rm -f artifacts/SHA256SUMS.txt
+          (
+            cd artifacts
+            LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\0' \
+              | sort -z \
+              | xargs -0 -r sha256sum
+          ) > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          mv SHA256SUMS.txt artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS.txt
+          (cd artifacts && sha256sum -c SHA256SUMS.txt)
+      - name: 生成构建溯源证明（SLSA Provenance）
+        if: github.repository == 'zxsos/HGhubX'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: artifacts/*
       - name: 列出待发布 TV 产物
         run: ls -lh artifacts
       - name: 创建或更新 TV GitHub Release（不抢占 Latest）

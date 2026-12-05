@@ -29,7 +29,7 @@ export interface SourceCapabilities {
   search: true;
   catalog?: { categories?: boolean; topics?: boolean; tags?: boolean; rankings?: boolean; authors?: boolean };
   detail: { episodes: true; related?: boolean; comments?: boolean };
-  /** 声明任意 network origin 的包至少要支持 hls、mp4 之一。 */
+  /** 声明任意 network origin 的包至少要支持 hls、mp4 之一；subtitles 为保留字段，当前暂未启用。 */
   playback?: { hls?: boolean; mp4?: boolean; subtitles?: boolean };
   posts?: boolean;
   account?: boolean;
@@ -37,14 +37,17 @@ export interface SourceCapabilities {
 }
 
 export type CatalogSort = string | { key: string; name: string; default?: boolean };
+/** 客户端内置识别的 8 个图标名，未命中时回退为 "film"。 */
+export type CatalogIcon = "clock" | "star" | "spark" | "award" | "flame" | "film" | "layers" | "trophy" | (string & {});
 export interface CatalogShortcut {
   id: string;
   label: string;
-  icon?: string;
+  icon?: CatalogIcon;
   sorts?: CatalogSort[];
 }
 export interface CatalogChannel extends CatalogShortcut {
-  kind?: string;
+  /** "post" 表示图文频道（受 capabilities.posts 控制），其余视为视频频道。 */
+  kind?: "video" | "post" | (string & {});
   preview?: { limit?: number; cate?: string; moreLabel?: string; moreCate?: string; moreName?: string; moreKind?: "channel" | "ranks" };
 }
 
@@ -93,15 +96,18 @@ export interface HostInfo {
 export interface SourceHost {
   readonly info: HostInfo;
   readonly auth: { readonly token: string | null };
-  /** 同步；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。 */
+  /** 同步；timeoutMs 默认 10000 且转秒后夹紧至 2~20 秒；body 仅 POST/PUT/DELETE 发送；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。 */
   fetch(input: HostFetchRequest): HostFetchResponse;
   htmlQuery(html: string, selector: string): { text: string; html: string; attrs: Record<string, string> }[];
   readonly crypto: {
     sha256Hex(text: string): string;
+    /** len 会被夹紧至 1~256 字节，默认 16。 */
     randomBytes(len?: number): { b64: string; b64url: string };
     base64Encode(text: string): { b64: string; b64url: string };
     base64Decode(b64: string): string;
+    /** 单次脚本执行最多创建 16 个临时密钥对。 */
     ecdhP256Create(): { handle: number; publicKeyB64Url: string; publicKeyB64: string };
+    /** handle 为一次性消费（派生后立即销毁）；infos 限 1~8 项。 */
     ecdhP256Derive(handle: number, peerPubB64Url: string, saltB64Url: string, infos: string[]): string[];
     aes256GcmEncrypt(input: { keyB64: string; nonceB64: string; plaintextB64?: string; plaintextUtf8?: string; aadUtf8?: string }): {
       ciphertextB64: string; ciphertextB64Url: string;
@@ -140,6 +146,8 @@ export interface SourceVideoCard {
   id: SourceId;
   title: string;
   cover: string;
+  /** 主封面加载失败时客户端按序尝试的备选 HTTPS 封面地址。 */
+  cover_fallbacks?: string[];
   description?: string;
   tags: string[];
   score: number;
@@ -164,6 +172,7 @@ export interface SourceVideoDetail {
   title: string;
   description: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   tag_links?: { name: string; url: string }[];
   score: number;
@@ -189,9 +198,10 @@ export interface SourcePlayback {
   id: SourceId | string;
   ep?: number | string;
   ep_num?: number | string;
+  /** 视频时长（秒）；未知时建议返回 0。 */
   duration?: number;
   title: string;
-  /** 可播放时必须有非空地址；也可经 video_url_hevc 或 streams.main / streams.hevc 返回。 */
+  /** 可播放时必须有非空上游 HTTPS 地址（勿写本地协议前缀）；也可经 video_url_hevc 或 streams.main / streams.hevc 返回。 */
   video_url?: string;
   video_url_hevc?: string;
   streams?: { main?: string; hevc?: string; preview?: string };
@@ -203,6 +213,7 @@ export interface SourcePost {
   desc?: string;
   content?: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   hot: number;
   video_url?: string;
@@ -228,6 +239,7 @@ export interface SourceRankItem {
   video_id: SourceId;
   title: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   score: number;
   cate_name: string;
@@ -235,6 +247,7 @@ export interface SourceRankItem {
   is_finished: boolean;
   metric_label: string;
   metric_value: number;
+  /** 前端排行榜排序与展示使用，建议提供完整四项数值。 */
   metrics?: { collect: number; comment: number; like: number; play: number };
 }
 export interface SourceTopic {
@@ -242,12 +255,14 @@ export interface SourceTopic {
   title: string;
   slug: string;
   cover: string;
+  cover_fallbacks?: string[];
   intro?: string;
   video_count?: number;
 }
 export interface SourceTopicDetail { topic: SourceTopic; videos: SourcePage<SourceVideoCard>; related?: SourceTopic[] }
 export interface SourceTag {
   id: SourceId;
+  /** 标准版「全部标签」点击与空标签探测均以 name 作为 tagVideos 的入参 tag。 */
   name: string;
   slug: string;
   cate_id?: number;
@@ -256,6 +271,7 @@ export interface SourceTag {
   is_hot?: boolean;
   sort?: number;
   trend?: number;
+  /** 省略时，标准版「全部标签」页会并发调用 tagVideos(name, 1, 1) 探测是否有作品。 */
   video_count?: number;
 }
 export interface SourceTagGroup { code?: string; id?: SourceId; name: string; sort?: number; tags: SourceTag[] }
@@ -339,6 +355,7 @@ export interface SourcePlugin {
   topic?: SourceMethod<SourcePageRequest & { slug: string }, SourceTopicDetail>;
   tags?: SourceMethod<NoInput, { categories: SourceTagGroup[] }>;
   hotTags?: SourceMethod<NoInput, SourceItems<{ name: string; slug: string }>>;
+  /** 标准版「全部标签」页传入的 tag 为 SourceTag.name（显示名），而非 id 或 slug。 */
   tagVideos?: SourceMethod<SourcePageRequest & { tag: string; sort?: string | null }, SourcePage<SourceVideoCard>>;
   rank?: SourceMethod<{ kind: "hot" | "recommend" | "potential" }, SourceItems<SourceRankItem> & { type: string }>;
   searchHot?: SourceMethod<NoInput, SourceItems<{ video_id: SourceId; title: string; plays: string }>>;

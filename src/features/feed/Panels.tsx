@@ -9,6 +9,7 @@ import type { Comment, CommentPage, Episode } from "../../shared/api/types";
 import { useStore } from "../../shared/model/store";
 import { copyText } from "../../shared/lib/clipboard";
 import { Avatar, Empty } from "../../shared/ui/ui";
+import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { IClose, IComment, IHeart, ISendF } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 
@@ -58,8 +59,9 @@ export function EpisodesPanel({ episodes, current, onPick, onClose, bare = false
 }
 
 /* ================= 评论 ================= */
-export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onTotalChange }: {
+export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onTotalChange, bare = false }: {
   videoId: number; ep: number; total: number; kind?: "video" | "post"; onClose: () => void; onTotalChange?: (total: number) => void;
+  bare?: boolean;
 }) {
   const { user, setLoginOpen, toast, accountScope, lineEpoch, capabilities } = useStore();
   const [items, setItems] = useState<Comment[]>([]);
@@ -173,15 +175,18 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="shrink-0 flex items-center gap-2 px-4 py-2.5 min-h-[54px] border-b border-[var(--ios-edge)]">
-        <span className="text-[14px] font-bold text-on">{tr("评论")}</span>
-        <span className="text-[12px] text-mut">{fmt(Math.max(loadedTotal ?? total, items.length))}{kind === "video" ? tr(" · 第 {0} 集", ep) : tr(" 条")}</span>
-        <Button onClick={onClose} aria-label={tr("关闭")} className="ml-auto ios-icon-button">
-          <IClose size={15} />
-        </Button>
-      </div>
+      {!bare && (
+        <div className="shrink-0 flex items-center gap-2 px-4 py-2.5 min-h-[54px] border-b border-[var(--ios-edge)]">
+          <span className="text-[14px] font-bold text-on">{tr("评论")}</span>
+          <span className="text-[12px] text-mut">{fmt(Math.max(loadedTotal ?? total, items.length))}{kind === "video" ? tr(" · 第 {0} 集", ep) : tr(" 条")}</span>
+          <Button onClick={onClose} aria-label={tr("关闭")} className="ml-auto ios-icon-button">
+            <IClose size={15} />
+          </Button>
+        </div>
+      )}
 
-      <div ref={scrollRef} className="flex-1 min-h-0 scroll-y px-4" aria-busy={loading} onScroll={checkNearBottom} data-testid="comments-scroll">
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div ref={scrollRef} className="flex-1 min-h-0 scroll-y px-4" aria-busy={loading} onScroll={checkNearBottom} data-testid="comments-scroll">
         {items.length ? items.map((c, idx) => (
           <div key={c.id ?? `comment-${idx}`} className="flex gap-2.5 py-3 border-b border-[var(--ios-edge)] last:border-0" data-testid="comment-item">
             <Avatar size={32} name={c.nickname} hue={Number.isFinite(c.user_id) ? (c.user_id * 37) % 360 : 210} />
@@ -215,6 +220,8 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
               : <span className="text-[12px] text-mut">{tr("— 到底啦 —")}</span>}
           </div>
         )}
+        </div>
+        <ScrollEdgeButtons target={scrollRef} inset="panel" />
       </div>
 
       {kind === "video" && capabilities.account && (
@@ -237,11 +244,13 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
   );
 }
 /* ================= 图文正文 ================= */
-export function ArticlePanel({ title, html, cover, hot, onClose }: {
-  title: string; html: string; cover?: string; hot?: number; onClose: () => void;
+export function ArticlePanel({ title, html, cover, hot, onClose, bare = false }: {
+  title: string; html: string; cover?: string; hot?: number; onClose: () => void; bare?: boolean;
 }) {
   const { toast, strictSecurity, push, activeSource } = useStore();
+  const scrollRef = useRef<HTMLDivElement>(null);
   const safeHtml = useMemo(() => sanitizeHtml(html), [html, strictSecurity]);
+  const articleHtml = useMemo(() => ({ __html: safeHtml }), [safeHtml]);
   const openSafeLink = (url: string) => {
     const videoId = parseInternalVideoId(url, activeSource?.origins ?? [], activeSource?.links?.videoIdPathPattern);
     if (videoId !== null) {
@@ -253,19 +262,26 @@ export function ArticlePanel({ title, html, cover, hot, onClose }: {
     });
   };
   return (
-    <div className="flex flex-col h-full">
-      <div className="shrink-0 flex items-center gap-2 px-4 py-2 min-h-[52px]">
-        <span className="text-[14px] font-bold text-on">{tr("图文详情")}</span>
-        {hot ? <span className="text-[12px] text-mut">{tr("{0} 热度", fmt(hot))}</span> : null}
-        <Button onClick={onClose} aria-label={tr("关闭")} className="ml-auto ios-icon-button">
-          <IClose size={15} />
-        </Button>
-      </div>
-      <div className="flex-1 scroll-y px-4 pb-6">
-        {cover && <Image src={imageCover(cover)} alt="" className="w-full rounded-(--r-md) mb-3 object-cover" />}
-        <h2 className="text-[16px] font-bold text-on leading-snug">{title}</h2>
-        <div className="article-body mt-3" onClick={(e) => handleArticleClick(e, openSafeLink)} dangerouslySetInnerHTML={{ __html: safeHtml }} />
-        {!safeHtml && <p className="text-[13px] text-dim mt-4">{tr("这篇内容没有正文，可能只有图片或视频。")}</p>}
+    <div className="flex flex-col h-full min-h-0">
+      {bare ? (
+        hot ? <div className="shrink-0 px-4 pt-3 text-[12px] text-mut">{tr("{0} 热度", fmt(hot))}</div> : null
+      ) : (
+        <div className="shrink-0 flex items-center gap-2 px-4 py-2 min-h-[52px]">
+          <span className="text-[14px] font-bold text-on">{tr("图文详情")}</span>
+          {hot ? <span className="text-[12px] text-mut">{tr("{0} 热度", fmt(hot))}</span> : null}
+          <Button onClick={onClose} aria-label={tr("关闭")} className="ml-auto ios-icon-button">
+            <IClose size={15} />
+          </Button>
+        </div>
+      )}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div ref={scrollRef} className="flex-1 min-h-0 scroll-y px-4 pb-6">
+          {cover && <Image src={imageCover(cover)} alt="" className="w-full rounded-(--r-md) mb-3 object-cover" />}
+          <h2 className="text-[16px] font-bold text-on leading-snug">{title}</h2>
+          <div className="article-body mt-3" onClick={(e) => handleArticleClick(e, openSafeLink)} dangerouslySetInnerHTML={articleHtml} />
+          {!safeHtml && <p className="text-[13px] text-dim mt-4">{tr("这篇内容没有正文，可能只有图片或视频。")}</p>}
+        </div>
+        <ScrollEdgeButtons target={scrollRef} inset="panel" />
       </div>
     </div>
   );

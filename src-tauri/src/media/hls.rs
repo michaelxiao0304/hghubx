@@ -4,12 +4,11 @@ use crate::net::fetch_bytes_with_url;
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
-use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Weak};
+use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex};
 
 static PL_CACHE: Lazy<Mutex<crate::cache::LruCache<Arc<String>>>> =
     Lazy::new(|| Mutex::new(crate::cache::LruCache::new(PL_CACHE_MAX, PL_CACHE_MAX_BYTES)));
-static PL_LOADING: Lazy<Mutex<HashMap<String, Weak<tokio::sync::OnceCell<Result<Arc<String>, String>>>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static PL_LOADING: Lazy<Mutex<super::segment::FlightMap<Arc<String>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static PL_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 const PL_CACHE_MAX: usize = 60;
 const PL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -77,12 +76,12 @@ pub async fn load_playlist(url: &str, prefix: &str, refresh: bool) -> Result<Arc
     let generation = PL_CACHE_GENERATION.load(Ordering::Acquire);
     let cache_key = format!("{}:{}:{generation}:{prefix}|{url}", u8::from(req_scope.strict), req_scope.generation);
     if !refresh {
-        if let Some(hit) = PL_CACHE.lock().unwrap().get(&cache_key) { return Ok(hit); }
+        if let Some(hit) = super::lock(&PL_CACHE).get(&cache_key) { return Ok(hit); }
     }
     let flight = format!("{refresh}:{cache_key}");
     crate::cache::coalesce(&PL_LOADING, flight, || async {
         if !refresh {
-            if let Some(hit) = PL_CACHE.lock().unwrap().get(&cache_key) { return Ok(hit); }
+            if let Some(hit) = super::lock(&PL_CACHE).get(&cache_key) { return Ok(hit); }
         }
         let (final_url, _, bytes) = fetch_bytes_with_url(url).await?;
         let text = std::str::from_utf8(&bytes).map_err(|_| "播放列表不是 UTF-8 文本")?;
@@ -93,7 +92,7 @@ pub async fn load_playlist(url: &str, prefix: &str, refresh: bool) -> Result<Arc
             crate::media_prefetch::on_playlist(&final_url, text);
         }
         let arc = Arc::new(rewrite_playlist(&final_url, text, prefix, false));
-        let mut cache = PL_CACHE.lock().unwrap();
+        let mut cache = super::lock(&PL_CACHE);
         // clear_caches advances the epoch first; never let an older in-flight
         // playlist repopulate the cache after that clear.
         if PL_CACHE_GENERATION.load(Ordering::Acquire) == generation && crate::net::request_scope() == req_scope {

@@ -11,10 +11,15 @@
 macOS 文件位于 `~/Library/Application Support/com.hghubx.app/`：
 
 - `playback.log`：当前诊断日志，JSON Lines 格式。
-- `playback.previous.log`：轮转前的日志，若存在，手动取文件时请一并提供。
-- `playback-diagnostics.json`：开关配置，与 `security.json` 独立。
+- `playback.previous.log`：轮转前的播放诊断日志，若存在，手动取文件时请一并提供。
+- `debug.log` / `debug.previous.log`：始终记录的应用错误与自检日志及轮转前副本。
+- `playback-diagnostics.json`：诊断开关与总日志上限配置（`enabled`、`limitMb`，默认 `4` MB，`0` 表示无上限），与 `security.json` 独立。
 
-复制与分享均包含当前与上一份日志。每份上限 2 MiB，总计约 4 MiB，自动轮转。日志只存本机；媒体地址用跨前后端一致的资源编号替代，不记录播放直链、查询参数、密钥内容、账号凭据或响应正文。原有 `debug.log` 仍用于应用异常与旧自检，不受此开关控制。
+设置 → 诊断与日志提供 **日志上限**（`4 MB` 默认／`8 MB`／`16 MB`／`32 MB`／`无上限`）与 **清理日志** 入口：
+
+- 有限档位按总上限自动分配并轮转播放诊断日志（3/4，当前与轮转各半）与基础 `debug.log`（1/4，当前与轮转各半），确保总占用不超过所选上限；调低上限时立即按行边界裁剪并保留最新记录。设为「无上限」后不再按大小自动轮转，全量文件导出仍保留单文件内存保护尾部上限。
+- 点击 **清理日志** 经确认后，同时清除本机 `playback.log`、`playback.previous.log`、`debug.log`、`debug.previous.log` 以及应用私有目录下的临时导出文件，并释放空间；不改动诊断开关、日志上限、账号数据或已保存到系统下载目录的文件。
+- 复制与分享均包含当前与轮转前的日志。日志只存本机；媒体地址用跨前后端一致的资源编号替代，不记录播放直链、查询参数、密钥内容、账号凭据或响应正文。原有 `debug.log` 仍用于应用异常与旧自检，不受诊断开关控制，但统一受日志上限与清理管理。
 
 ## 如何读记录
 
@@ -44,9 +49,9 @@ hls.js 固定为 **1.6.19**，包含 [macOS/iOS 27 ManagedMediaSource 跳转恢�
 
 `web.hls.attached`/状态快照记录 MediaSource 类型与偏好；`web.mms.startstreaming/endstreaming`、分片加载/缓冲、非致命和致命 HLS 错误也会记录。`protocol.request` 包含原请求的 Range 和 Origin 分类；`proxy.begin/end` 与 `network.begin/end` 通过 `resource` 和请求编号关联代理耗时、HTTP 状态、字节数与每次重试。`network.target_failed`、`security.origin_denied`、`web.security.csp_violation` 用于识别安全拒绝，不需要关闭安全保护。
 
-业务接口也受同一个日志开关控制：`api.begin/end` 记录请求编号 `request`、每次尝试 `attempt`、操作类型 `operation`（首页/分类/播放地址等）、逻辑方法、所选线路 `line_host`、重定向后目标 `target_host`、HTTP 状态、响应头/总耗时、响应类型与网关类别。`business_status` 是 HTTP 200 后返回的业务状态；`retryable` 表示当前逻辑请求及错误是否允许重试。通过 `(pid, request, attempt)` 关联一次尝试，结合 `line.changed` 和每行的 `strict` 判断是否与切换线路或安全模式有关。只记录主机名和固定操作名，不记录搜索词、账号、内容 ID、请求体、凭据或响应正文。旧版只有 `[api]` 错误的 `debug.log` 无法事后补出请求时间和线路。
+业务接口在纯壳化后由 QuickJS 源插件通过 `host_http_request()` 执行（默认超时 12 秒，单次区间 2–20 秒；直连遇 DNS 故障可回退 DoH 一次，无 Rust 侧 3 次 `with_retry` 循环）。业务请求异常同样受同一个诊断日志开关控制：前端 [`src/shared/api/api.ts`](../../src/shared/api/api.ts) 在出错或只读自动重试时写入 `web.api.fail`、`web.api.retry`、`web.api.retry_ok`、`web.api.retry_failed`（仅记录脱敏后的错误代号 `code` 与无 URL 摘要，不记录搜索词、账号、内容 ID、请求体、凭据或响应正文），并可结合后端 `line.changed` 与每行的 `strict` 排查是否与切线或安全模式有关。
 
-HTTP 404/其他不可重试的 4xx、权限和安全拒绝直接结束；超时、408/425/429 和 5xx 的逻辑只读请求仍最多尝试三次。每次请求保留原有 20 秒超时，因此持续 5xx/超时时仍可能等待较久；日志会逐次记录。首页失败后显示重试入口；分类首次打开才请求预览，各频道和帖子独立更新、独立报错及重试，避免一个慢请求拖住整页。分片计时尚未就绪时记录 `null`，不再出现负耗时。
+前端对 `READ_ONLY` 只读接口的网络类错误延时 `1200ms` 最多自动重试一次；HTTP 404/其他不可重试 4xx、权限与安全拒绝直接结束。Rust 网络层 `with_retry()`（`src-tauri/src/net/edge.rs`）用于媒体字节下载：总墙钟上限 22 秒、单次尝试上限 11 秒、超时/408/425/429/5xx 最多尝试 3 次，由 `network.begin/end` 逐次记录。首页失败后显示重试入口；分类首次打开才请求预览，各频道和帖子独立更新、独立报错及重试，避免一个慢请求拖住整页。分片计时尚未就绪时记录 `null`，不再出现负耗时。
 
 可运行 `pnpm test:api-loading` 注入首页 404、频道 503、慢频道和空结果。测试使用真实页面及 API 错误处理，替换 Tauri IPC，阻止所有外部请求；检查首页停止转圈并可重试、成功频道与帖子提前显示、失败频道单独重试，以及未打开分类时不预取。结果保存到 `test-results/api-loading/<UTC时间>/`。Rust 网络层另行测试 404/权限/安全拒绝只尝试一次，503/超时可以重试恢复。
 
@@ -98,7 +103,7 @@ CLI 默认选择六个场景；下表描述预期覆盖，具体通过情况以�
 | `proxy` | 代理变化后重建媒体连接，保留同一 video 元素、当前视频、位置和播放/暂停意图；播放地址接口失败后可重试 |
 | `portrait-fit` | 竖屏视频在移动端保持原始比例（contain），横屏视频的铺满/适应切换正常 |
 
-`ios-native`、`recovery`、`review`、`tv` 是额外可选场景，需通过 `--scenarios` 显式选择。`review` 执行当前代码的三项回归（就地搜索返回与焦点、账号同步空态、网络设置交互）；`tv` 执行 TV 版验收（真实 TV bootstrap/Worker/片库，mock IPC）。
+除默认 6 个场景外，还可通过 `--scenarios` 选择 `fullscreen-identity`、`episode-toast`、`ambient`、`balance-volume`、`post-flicker`、`ios-native`、`recovery`、`review`、`tv` 以及 `super-resolution*` 画面增强系列场景（完整清单见 `scripts/test-playback.mjs`）。其中 `review` 执行 `scripts/test-round-review.mjs` 的两项回归（就地搜索返回与焦点、网络设置交互；账号同步空态在 `pnpm test:smoke` 的 `account-sync` 中运行）；`tv` 执行 TV 版验收（真实 TV bootstrap/Worker/片库，mock IPC）。
 
 任何检查失败，命令退出码为 1，仍保留日志和报告。不要把日志采集通过理解成所有播放问题已修复。只运行诊断回归可以选择：
 
@@ -108,6 +113,6 @@ pnpm test:playback --scenarios seek,legacy
 
 其他参数：`--media-dir DIR` 复用已有 `list.m3u8` 与 `seg*.ts`；`--browser-executable PATH` 使用已安装的匹配版本 Chromium；`--output NEW_DIR` 指定新的产物目录。`FFMPEG_PATH` 可指定 FFmpeg 可执行文件。命令拒绝覆盖已经存在的输出目录。
 
-仓库在 `.github/workflows/ci.yml`（`CI`）中提供手动触发的 `mode=playback` 播放诊断，默认运行全部标准版场景（`seek,legacy,lifecycle,gesture,proxy,portrait-fit,ambient,post-flicker,episode-toast,balance-volume,ios-native,recovery,review`），也可通过 `scenarios` 输入指定子集；TV 版验收由独立工作流 `.github/workflows/tv.yml`（`TV CI`）执行。两者的检查任务在失败时仍会上传日志、截图与追踪，保留 7 天。
+仓库在 `.github/workflows/ci.yml`（`CI`）中对非纯文档变更的 PR 与 `main` 推送自动运行 `playback` 矩阵（拆分为 `core` 与 `extended` 两片，默认覆盖 `seek,legacy,lifecycle,gesture,fullscreen-identity,proxy,portrait-fit,ambient,post-flicker,episode-toast,balance-volume,ios-native,recovery,review`），并支持手动 `workflow_dispatch`（`mode=playback` + 可选 `scenarios` 子集）；TV 版验收由独立工作流 `.github/workflows/tv.yml`（`TV CI`）执行。两者的检查任务在失败时仍会上传日志、截图与追踪，保留 7 天。
 
 **覆盖边界：** 这些测试使用真实 React 控件、video、hls.js 与本地 HTTP 分片，但业务 API 和 Tauri 日志 IPC 使用替身。它们不执行真实 Rust 媒体代理，不验证真实 CDN、代理/TUN、Tauri 的 CSP/Origin/DNS 策略，也不能证明 macOS 27 的 ManagedMediaSource 问题已复现或修复。Rust 日志持久化/轮转/脱敏由 Rust 回归覆盖，执行结果以对应 GitHub Actions 记录为准；macOS 特有问题使用实机 `playback.log` 确认。

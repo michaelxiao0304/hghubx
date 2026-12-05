@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(10);
 const SYSTEM_DNS_RACE_DELAY: Duration = Duration::from_millis(900);
-static SYSTEM_PROXY_MATCHER: Lazy<Mutex<Option<(Instant, Arc<hyper_util::client::proxy::matcher::Matcher>)>>> =
-    Lazy::new(|| Mutex::new(None));
+type SystemProxyCache = Option<(Instant, Arc<hyper_util::client::proxy::matcher::Matcher>)>;
+static SYSTEM_PROXY_MATCHER: Lazy<Mutex<SystemProxyCache>> = Lazy::new(|| Mutex::new(None));
 
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -406,6 +406,7 @@ pub fn refresh_client() {
     if let Ok(mut routes) = MEDIA_DNS_ROUTES.lock() {
         *routes = crate::media_dns::Routes::default();
     }
+    crate::media_referer::clear();
 }
 
 pub(crate) fn prefers_public_dns(host: &str) -> bool {
@@ -426,15 +427,6 @@ pub(crate) fn mark_public_dns(host: &str, ok: bool) {
 }
 
 /// 不可信 GET 的统一入口；自动重定向被关闭，每一跳重新检查 URL、DNS 并固定解析地址。
-pub async fn get(
-    raw: &str,
-    timeout: Duration,
-    accept: Option<&str>,
-    referer: Option<&str>,
-) -> Result<reqwest::Response, String> {
-    get_with_dns(raw, timeout, accept, referer, false).await
-}
-
 pub(crate) async fn get_with_dns(
     raw: &str,
     timeout: Duration,

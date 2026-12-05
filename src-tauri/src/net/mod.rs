@@ -41,11 +41,12 @@ pub const DEFAULT_BASE: &str = "";
 struct LineConfig {
     base: String,
     custom: bool,
+    source_id: Option<String>,
 }
 
 impl Default for LineConfig {
     fn default() -> Self {
-        Self { base: DEFAULT_BASE.to_string(), custom: false }
+        Self { base: DEFAULT_BASE.to_string(), custom: false, source_id: None }
     }
 }
 
@@ -70,7 +71,7 @@ static LAST_HEAL: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 #[allow(unused_imports)]
-pub use client::{get, refresh_client, UA};
+pub use client::{refresh_client, UA};
 pub(crate) use client::{
     build_client, client_for_dns, get_with_dns, mark_public_dns, prefers_public_dns, proxy_active,
     request_scope, ProxyRoute, RequestScope,

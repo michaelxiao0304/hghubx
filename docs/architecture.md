@@ -12,8 +12,9 @@ src/
 ├── legacyRuntime.ts          旧版 Chromium / Safari 运行时 API 兼容垫片
 ├── main.tsx                  标准版 React 挂载与启动初始化
 ├── app/
-│   ├── AcceptedApp.tsx      协议确认后的应用装配（AppProvider + 自动选线 + App）
+│   ├── AcceptedApp.tsx      协议确认后的应用装配（AppProvider + SourceGate + 深链/更新监听 + 自动选线 + App）
 │   ├── App.tsx              页面栈、布局、全局返回与键盘处理
+│   ├── DemoSourceBanner.tsx 离线示例源提示条与一键移除入口
 │   ├── shell/               桌面标题栏、侧栏、窗口缩放热区
 │   └── startup/             启动动画、使用协议门与视频源引导（SourceOnboarding）
 ├── features/
@@ -42,14 +43,14 @@ src/
 
 页面与专属组件在同一功能目录，例如设置页与线路选择器放在 `features/settings/`，
 Feed 与评论、选集、详情面板放在 `features/feed/`。跨功能使用的卡片、标签屏蔽菜单和
-使用协议内容放在 `shared/ui/`。`index.css`、`styles/` 保留固定位置和已有导入次序，
-本次没有按功能拆分样式或调整界面。
+使用协议内容放在 `shared/ui/`。全局样式入口 `index.css` 与 `styles/` 保留固定位置和已有导入次序；
+`features/settings/`（如 `release-notes.css`、`source-checkbox.css`、`tv-qr-sync.css`）与 `tv/` 下的少量局部样式随组件就近放置。
 
 ## 依赖与复用
 
-- `main.tsx` 装配启动门、Provider 与 App；`app` 消费 `features` 和 `shared`。
+- `main.tsx` 负责挂载启动门并按需加载 `app/AcceptedApp.tsx`，由后者装配 `AppProvider`、视频源引导门（`SourceGate`）与 `App`；`app` 消费 `features` 和 `shared`。
 - `features` 消费 `shared`。现有功能复用保留：Feed 和图文正文使用 `playback`；
-  分类、发现、图文、用户列表使用 `search/InplaceSearch`。这些调用不经过应用壳。
+  分类、发现、图文、作者、Feed、用户列表使用 `search/InplaceSearch`；设置页复用 `playback` 的画面增强／微光／平衡音量控件；`account/Profile` 复用 `settings/TvQrSyncModal`；`posts/Posts` 复用 `feed/Panels`；`search/Search` 复用 `authors/SearchAuthors`。这些调用不经过应用壳。
 - `shared` 不依赖 `app` 或 `features`。`shared/ui` 中的 Toast、筛选与偏好控件可以消费
   `shared/model`；这里是应用内共享组件，并非对外独立组件库。
 - 懒加载直接指向功能内的页面文件，例如 `app/App.tsx` 动态导入
@@ -73,9 +74,9 @@ external store，由多个页面共享，而非设置页私有状态。
 
 ## Rust 与验证文件
 
-`src-tauri/src/api/`、`net/`、`media/`、`lines/`、`source/` 分别承载命令、网络、媒体协议、
-源驱动线路选择与 QuickJS 视频源沙箱/验签/订阅列表导入（含通用 MacCMS v10 适配器）/局域网推源；`authors.rs` 承载作者目录命令。
-平台壳、会话、缓存和安全策略仍保留在 `src-tauri/src/` 顶层；没有创建 `platform/` 或
+`src-tauri/src/api/`、`net/`、`media/`、`lines/`、`source/`、`updater/` 分别承载业务命令委托、网络、媒体协议、
+源驱动线路选择、QuickJS 视频源沙箱/验签/订阅列表导入（含通用 MacCMS v10 适配器）/局域网推源与 TV 双向同步（`lan_push.rs`、`peer_store.rs`），以及应用内更新下载安装；顶层 `updater.rs`、`net_diag.rs`、`authors.rs` 分别承载更新检查、网络诊断与作者目录命令。
+平台壳（含 `ios_layout.rs`、`ios_media_http.rs`、`ios_duo_fold.m`、`apple_proxy.rs`、`linux_http.rs`、`linux_webview.rs`、`macos_titlebar.rs` 及 `lib.rs` 中的 Windows/Android/HarmonyOS 钩子）、会话、缓存和安全策略仍保留在 `src-tauri/src/` 顶层；没有创建 `platform/` 或
 `state/` 目录。完整调用路径见各子系统页。
 
 浏览器 fixture 仍放在 `tests/`，执行脚本放在 `scripts/`；文件移动时同步修改它们对真实

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 import { installTvFixture } from "../tests/tv-remote-fixture.mjs";
 
@@ -112,7 +113,7 @@ try {
     // Worker-only dependencies otherwise arrive after the first page has mounted
     // and Vite can invalidate its optimized graph in the middle of a scenario.
     optimizeDeps: { include: ["pinyin-pro"] },
-    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, open: false } });
+    server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false, hmr: false, open: false } });
   await vite.listen(); origin = `http://127.0.0.1:${vite.httpServer.address().port}`;
   let executablePath = process.env.BROWSER_EXECUTABLE;
   if (!executablePath) {
@@ -435,6 +436,70 @@ try {
     assert.equal(await page.locator('[data-tv-focus="player:ended-next"]').count(), 0);
     assert((await calls(page, "api_play")).every(call => call.args.id === 1 && call.args.ep === 2));
     return { confirmTwoStages: true, previewCancelCommit: true, finalPartNoOtherWork: true };
+  });
+  await scenario("picture-enhancement-tv-stacking", async () => {
+    const { page } = await open();
+    await activate(page, "nav-settings");
+    const enhanceToggle = page.locator('[data-tv-focus="picture-enhancement"]');
+    await enhanceToggle.waitFor();
+    assert.equal(await enhanceToggle.getAttribute("aria-checked"), "false");
+    await activate(page, "picture-enhancement");
+    assert.equal(await enhanceToggle.getAttribute("aria-checked"), "true");
+
+    await activate(page, "nav-home");
+    await page.locator('[data-tv-region="home-推荐"] [data-tv-focus="video:1"]').waitFor();
+    await activate(page, "video:1");
+    await activate(page, "detail:video:1:part:1");
+    await page.waitForFunction(() => {
+      const video = document.querySelector("video");
+      const canvas = document.querySelector("canvas[data-picture-enhancement]");
+      return Boolean(video && video.currentTime > 0.1 && canvas?.dataset.pictureEnhancement === "enhanced" && Number(canvas.dataset.frames || 0) > 0);
+    }, null, { timeout: 15000 });
+    await page.waitForFunction(() => document.querySelector(".tv-player-controls")?.hidden === true, null, { timeout: 10000 });
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".tv-player-controls")?.hidden === false && document.activeElement?.getAttribute("data-tv-focus") === "player:play");
+    const layout = await page.evaluate(() => {
+      const video = document.querySelector("video");
+      const host = video?.parentElement;
+      const canvas = document.querySelector("canvas[data-picture-enhancement]");
+      const controls = document.querySelector(".tv-player-controls");
+      const playBtn = document.querySelector('[data-tv-focus="player:play"]');
+      const rect = playBtn.getBoundingClientRect();
+      const hitStack = document.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+        .map(el => el.className || el.tagName);
+      const controlsIdx = hitStack.findIndex(name => String(name).includes("tv-player-controls"));
+      const canvasIdx = hitStack.findIndex(name => String(name).includes("hg-super-resolution"));
+      const videoIdx = hitStack.findIndex(name => String(name).includes("tv-player-surface"));
+      return {
+        crossorigin: video?.getAttribute("crossorigin"),
+        hostIsolation: host ? getComputedStyle(host).isolation : null,
+        hostPosition: host ? getComputedStyle(host).position : null,
+        hostHeight: host ? host.getBoundingClientRect().height : 0,
+        canvasMode: canvas?.dataset.pictureEnhancement,
+        canvasFrames: Number(canvas?.dataset.frames || 0),
+        canvasDisplay: canvas ? getComputedStyle(canvas).display : null,
+        controlsZ: controls ? getComputedStyle(controls).zIndex : null,
+        videoZ: video ? getComputedStyle(video).zIndex : null,
+        modal: document.querySelector("[data-tv-modal]")?.getAttribute("data-tv-modal") ?? null,
+        controlsIdx,
+        canvasIdx,
+        videoIdx,
+        hitStack: hitStack.slice(0, 6),
+      };
+    });
+    assert.equal(layout.crossorigin, "anonymous", "TV /seg MP4 must set crossorigin='anonymous'");
+    assert.equal(layout.hostIsolation, "isolate", "VideoSurface host must isolate stacking in TV");
+    assert.equal(layout.hostPosition, "relative");
+    assert.ok(layout.hostHeight > 0, "VideoSurface host must have non-zero height in TV");
+    assert.equal(layout.canvasMode, "enhanced");
+    assert.ok(layout.canvasFrames > 0);
+    assert.equal(layout.canvasDisplay, "block");
+    assert.equal(layout.controlsZ, "2");
+    assert.equal(layout.videoZ, "1");
+    assert.ok(layout.controlsIdx !== -1 && (layout.canvasIdx === -1 || layout.controlsIdx < layout.canvasIdx) && (layout.videoIdx === -1 || layout.controlsIdx < layout.videoIdx),
+      `TV controls must stack above enhanced canvas and video: ${JSON.stringify(layout)}`);
+    await screenshot(page, "player-picture-enhancement-1280x720.png");
+    return layout;
   });
   await scenario("720p-1080p-4k-layout", async () => {
     const { page } = await open(); const measurements = [];

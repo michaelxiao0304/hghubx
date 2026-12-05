@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -15,15 +16,15 @@ const state = {
   searchHist: ["保留搜索记录"], volume: 0.42, muted: false,
   muteOnStartup: false, swipeEp: false, preferHevc: true,
 };
-// Migration fills defaults for new fields (idle-hide seconds, startup tab, ambient glow, balance volume, picture enhancement, skip intro/outro): the old seed omits them and persistence must add them.
-const migrated = { ...state, balanceVolume: false, fsIdleSecs: 3, idleControlsTransparency: 60, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard", skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, oledGuard: false };
+// Migration fills the fields omitted by the old seed.
+const migrated = { ...state, balanceVolume: false, fsIdleSecs: 3, idleControlsTransparency: 60, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard", skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false };
 const oldData = {
   hghub_app_v1: JSON.stringify(state), hghub_swipe_ep_v2: "1", hghub_theme: "light",
 };
 let vite, browser;
 const errors = [];
 try {
-  vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  vite = await createServer({ root, server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false } });
   await vite.listen();
   const origin = vite.resolvedUrls.local[0];
   const html = await vite.transformIndexHtml("/tests/storage-migration.html", fixtureHtml);
@@ -138,13 +139,34 @@ try {
     console.log("PASS: legacy data, swipe opt-out, adaptive and explicit appearance survive migration and restart");
   }
   {
-    const newer = { ...migrated, favs: [99], history: [] };
-    const { context, page } = await open({ ...oldData, hghubx_app_v1: JSON.stringify(newer), hghubx_theme: "dark", hghubx_swipe_ep_v2: "1" });
-    assert.deepEqual(await snapshot(page), { ...newer, theme: "dark" });
+    // Legacy wheel fields are dropped cleanly on upgrade, and non-hideable `settings` plus unknown IDs
+    // are stripped from hiddenPlaybackButtons so users can never be locked out of 「更多」.
+    const legacyWithWheel = {
+      ...migrated,
+      favs: [99],
+      history: [],
+      hiddenPlaybackButtons: ["like", "settings", "nonexistent", "like"],
+      playbackWheelEnabled: true,
+      playbackWheel: [{ action: "rate", weight: 1 }],
+      playbackWheelLandscape: [{ action: null, weight: 1 }],
+      playbackWheelSplit: true,
+      playbackWheelTransparency: 55,
+      playbackWheelHaptics: "strong",
+      playbackWheelSize: 240,
+      playbackWheelEdgeMode: "adaptive",
+    };
+    const { context, page } = await open({ ...oldData, hghubx_app_v1: JSON.stringify(legacyWithWheel), hghubx_theme: "dark", hghubx_swipe_ep_v2: "1" });
+    const normalized = { ...migrated, favs: [99], history: [], hiddenPlaybackButtons: ["like"] };
+    assert.deepEqual(await snapshot(page), { ...normalized, theme: "dark" });
     assert.equal(await page.evaluate(() => window.initialTheme), false);
-    assert.equal((await storage(page)).hghub_app_v1, oldData.hghub_app_v1);
+    const saved = await storage(page);
+    assert.equal(saved.hghub_app_v1, oldData.hghub_app_v1);
+    assert(Object.keys(saved).every(key => key === "hghub_app_v1" || key.startsWith("hghubx_")));
+    assert.deepEqual(JSON.parse(saved.hghubx_app_v1), { ...normalized, _libraryMigration: 2 });
+    await page.evaluate(() => window.storageMigrationFixture.setHiddenPlaybackButtons(["mute", "settings"]));
+    await page.waitForFunction(() => JSON.stringify(JSON.parse(localStorage.getItem("hghubx_app_v1")).hiddenPlaybackButtons) === JSON.stringify(["mute"]));
     await context.close();
-    console.log("PASS: existing upstream values win over stale pre-fork data; library backup is retained");
+    console.log("PASS: new values win over stale old data, legacy wheel fields drop cleanly, and settings stays non-hideable");
   }
   {
     const { context, page } = await open({ hghub_app_v1: JSON.stringify({ ...state, history: [44] }) });

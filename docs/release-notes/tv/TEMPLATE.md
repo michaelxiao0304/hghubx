@@ -10,7 +10,7 @@
 
 ## 安装与兼容提示
 - Android TV 按 ABI 分包提供 `HGhubX-TV_X.Y.Z_arm64.apk`、`HGhubX-TV_X.Y.Z_arm.apk`、`HGhubX-TV_X.Y.Z_x86_64.apk`（`com.hghubx.tv`）。
-- 沿用与既有 `com.hghubx.tv` 相同的签名证书与单调递增 `versionCode`，支持直接覆盖升级，保留本机收藏、观看记录与启动 PIN。
+- 沿用与既有 `com.hghubx.tv` 相同的签名证书与单调递增 `versionCode`，支持直接覆盖升级，保留已导入视频源、本机片库、本机收藏、观看记录与启动 PIN。
 
 ## 致谢
 - 仅代码贡献者用裸 `@username`（勿加反引号，GitHub Release 会据此展示 Contributors 头像栏）；仅提 issue 的反馈者用反引号 `` `username` ``（不带 `@`），避免误入 Contributors；无内容时整段删除。

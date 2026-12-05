@@ -51,6 +51,267 @@ pub struct Session {
     pub revision: u64,
 }
 
+pub struct SessionStore {
+    pub file: Mutex<Option<PathBuf>>,
+    pub current: Mutex<Session>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        Self {
+            file: Mutex::new(None),
+            current: Mutex::new(Session::default()),
+        }
+    }
+
+    pub fn bind(&self, dir: PathBuf) {
+        let mut path = dir;
+        path.push("session.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(sess) = serde_json::from_str::<Session>(&text) {
+                *lock(&self.current) = sess;
+            }
+        }
+        *lock(&self.file) = Some(path);
+    }
+
+    pub fn token(&self, origin: &str) -> Option<String> {
+        let cur = lock(&self.current);
+        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.token.clone())
+    }
+
+    #[cfg(test)]
+    fn user(&self, origin: &str) -> serde_json::Value {
+        let cur = lock(&self.current);
+        if cur.origin == origin && !cur.token.is_empty() {
+            cur.user.clone()
+        } else {
+            serde_json::Value::Null
+        }
+    }
+
+    pub fn snapshot(&self, origin: &str) -> Option<Session> {
+        let cur = lock(&self.current);
+        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.clone())
+    }
+
+    /// Origin of the stored session (if any), regardless of the current line.
+    /// Boot uses this to decide whether a trusted rebase is worth attempting;
+    /// it never exposes the token itself.
+    pub fn stored_origin(&self) -> Option<String> {
+        let cur = lock(&self.current);
+        (!cur.token.is_empty() && !cur.origin.is_empty()).then(|| cur.origin.clone())
+    }
+
+    /// Returns only local profile data; transport authorization remains origin-bound.
+    pub fn boot_session(&self, origin: &str, authorized: bool, custom: bool) -> serde_json::Value {
+        let cur = lock(&self.current);
+        let stored = !cur.token.is_empty() && !cur.origin.is_empty() && !cur.user.is_null();
+        let active = stored && cur.origin == origin && authorized;
+        let pending = stored && !active && !custom;
+        serde_json::json!({
+            "logged_in": active,
+            "user": active.then_some(&cur.user),
+            "library_origin": cur.library_origin.as_deref().filter(|_| active || pending),
+            "pending_session": pending.then(|| serde_json::json!({ "origin": cur.origin, "user": cur.user })),
+        })
+    }
+
+    /// Only a verified pair may move the token. The caller holds the session lock.
+    fn rebase(cur: &mut Session, new_origin: &str, trusted: impl Fn(&str) -> bool) -> bool {
+        if cur.token.is_empty() || cur.origin.is_empty() || !trusted(&cur.origin) || !trusted(new_origin) {
+            return false;
+        }
+        if cur.origin != new_origin {
+            cur.library_origin.get_or_insert_with(|| cur.origin.clone());
+            cur.origin = new_origin.to_owned();
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn rebase_if_trusted(&self, new_origin: &str, trusted: impl Fn(&str) -> bool) -> bool {
+        let ok = Self::rebase(&mut lock(&self.current), new_origin, trusted);
+        if ok { self.persist(); }
+        ok
+    }
+
+    pub fn line_changed(&self, new_origin: &str, custom_boundary: bool, trusted: impl Fn(&str) -> bool) {
+        if custom_boundary {
+            self.clear();
+            return;
+        }
+        let mut cur = lock(&self.current);
+        let revision = cur.revision;
+        let moved = Self::rebase(&mut cur, new_origin, trusted);
+        // A pre-switch login or 401 is stale even while publisher verification is pending.
+        cur.revision = revision.wrapping_add(1);
+        drop(cur);
+        if moved { self.persist(); }
+    }
+
+    pub async fn reconcile_on_boot(&self, origin: &str) {
+        self.reconcile_with(
+            origin,
+            crate::net::base,
+            rebase_trust,
+            |target| async move {
+                let _ = crate::lines::verify_published_origin(&target).await;
+            },
+        )
+        .await;
+    }
+
+    async fn reconcile_with<Cur, Trust, Verify, Fut>(
+        &self,
+        origin: &str,
+        current_base: Cur,
+        trusted: Trust,
+        mut verify: Verify,
+    ) where
+        Cur: Fn() -> String,
+        Trust: Fn(&str) -> bool,
+        Verify: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let rev = self.revision();
+        let stored = self.stored_origin();
+        if self.token(origin).is_none() {
+            if let Some(old) = stored.as_deref().filter(|old| *old != origin) {
+                verify(old.to_owned()).await;
+                verify(origin.to_owned()).await;
+                let moved = {
+                    let mut cur = lock(&self.current);
+                    cur.revision == rev && current_base() == origin && Self::rebase(&mut cur, origin, trusted)
+                };
+                if moved { self.persist(); }
+            }
+        } else if crate::network_policy::strict_security() && !crate::net::trusted_auth_origin(origin) {
+            verify(origin.to_owned()).await;
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        lock(&self.current).revision
+    }
+
+    /// Commit a normalized login response. Manual login may replace the user;
+    /// recovery of an existing session may only replace that user's token.
+    pub fn commit_login(
+        &self,
+        revision: u64,
+        origin: &str,
+        expected_user_id: Option<i64>,
+        token: String,
+        user: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut cur = lock(&self.current);
+        if cur.revision != revision {
+            return Err("登录期间账号状态已变化，请重试".into());
+        }
+        let library_origin = if let Some(id) = expected_user_id {
+            if cur.origin != origin || cur.user["id"].as_i64() != Some(id) || user["id"].as_i64() != Some(id) {
+                return Err("当前线路返回的账号与本地登录不一致，请手动重新登录".into());
+            }
+            cur.library_origin.clone()
+        } else { None };
+        let next = Session {
+            origin: origin.to_owned(), token, user, library_origin,
+            revision: cur.revision.wrapping_add(1),
+        };
+        self.save(&next).map_err(|_| "登录信息未能保存，请检查应用存储空间后重试")?;
+        *cur = next;
+        Ok(())
+    }
+
+    fn same_identity(current: &Session, expected: &Session) -> bool {
+        current.revision == expected.revision
+            && current.origin == expected.origin
+            && current.token == expected.token
+            && current.user.get("id") == expected.user.get("id")
+    }
+
+    pub fn is_current(&self, expected: &Session) -> bool {
+        Self::same_identity(&lock(&self.current), expected)
+    }
+
+    pub fn update_user_if_current(&self, expected: &Session, user: serde_json::Value) -> bool {
+        {
+            let mut cur = lock(&self.current);
+            if !Self::same_identity(&cur, expected) || user.get("id") != expected.user.get("id") {
+                return false;
+            }
+            cur.user = user;
+        }
+        self.persist();
+        true
+    }
+
+    pub fn clear_if_current(&self, expected: &Session) -> Result<bool, String> {
+        let mut cur = lock(&self.current);
+        if !Self::same_identity(&cur, expected) { return Ok(false); }
+        let next = Session { revision: cur.revision.wrapping_add(1), ..Session::default() };
+        self.save(&next).map_err(|_| "退出状态未能保存，请检查应用存储空间后重试")?;
+        *cur = next;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub fn set(&self, origin: &str, token: String, user: serde_json::Value) {
+        {
+            let mut cur = lock(&self.current);
+            cur.origin = origin.to_string();
+            cur.library_origin = None;
+            cur.token = token;
+            cur.user = user;
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        self.persist();
+    }
+
+    pub fn clear(&self) {
+        {
+            let mut cur = lock(&self.current);
+            cur.library_origin = None;
+            cur.token.clear();
+            cur.origin.clear();
+            cur.user = serde_json::Value::Null;
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        self.persist();
+    }
+
+    fn persist(&self) {
+        let snapshot = lock(&self.current);
+        let _ = self.save(&snapshot);
+    }
+
+    // Callers hold current until rename so an older writer cannot overwrite a newer login.
+    fn save(&self, session: &Session) -> std::io::Result<()> {
+        use std::io::Write;
+        let bound = lock(&self.file);
+        let path = bound.as_ref().ok_or_else(|| std::io::Error::other("session directory unavailable"))?;
+        let temp = path.with_extension("json.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(&serde_json::to_vec(session)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(temp, path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,262 +574,5 @@ mod tests {
         assert_eq!(pending["pending_session"]["user"]["id"], 9);
         assert_eq!(pending["logged_in"], false);
         assert_eq!(store.boot_session(origin, true, false)["user"]["id"], 9);
-    }
-}
-
-pub struct SessionStore {
-    pub file: Mutex<Option<PathBuf>>,
-    pub current: Mutex<Session>,
-}
-
-impl SessionStore {
-    pub fn new() -> Self {
-        Self {
-            file: Mutex::new(None),
-            current: Mutex::new(Session::default()),
-        }
-    }
-
-    pub fn bind(&self, dir: PathBuf) {
-        let mut path = dir;
-        path.push("session.json");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(sess) = serde_json::from_str::<Session>(&text) {
-                *self.current.lock().unwrap() = sess;
-            }
-        }
-        *self.file.lock().unwrap() = Some(path);
-    }
-
-    pub fn token(&self, origin: &str) -> Option<String> {
-        let cur = self.current.lock().unwrap();
-        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.token.clone())
-    }
-
-    #[cfg(test)]
-    fn user(&self, origin: &str) -> serde_json::Value {
-        let cur = self.current.lock().unwrap();
-        if cur.origin == origin && !cur.token.is_empty() {
-            cur.user.clone()
-        } else {
-            serde_json::Value::Null
-        }
-    }
-
-    pub fn snapshot(&self, origin: &str) -> Option<Session> {
-        let cur = self.current.lock().unwrap();
-        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.clone())
-    }
-
-    /// Origin of the stored session (if any), regardless of the current line.
-    /// Boot uses this to decide whether a trusted rebase is worth attempting;
-    /// it never exposes the token itself.
-    pub fn stored_origin(&self) -> Option<String> {
-        let cur = self.current.lock().unwrap();
-        (!cur.token.is_empty() && !cur.origin.is_empty()).then(|| cur.origin.clone())
-    }
-
-    /// Returns only local profile data; transport authorization remains origin-bound.
-    pub fn boot_session(&self, origin: &str, authorized: bool, custom: bool) -> serde_json::Value {
-        let cur = self.current.lock().unwrap();
-        let stored = !cur.token.is_empty() && !cur.origin.is_empty() && !cur.user.is_null();
-        let active = stored && cur.origin == origin && authorized;
-        let pending = stored && !active && !custom;
-        serde_json::json!({
-            "logged_in": active,
-            "user": active.then_some(&cur.user),
-            "library_origin": cur.library_origin.as_deref().filter(|_| active || pending),
-            "pending_session": pending.then(|| serde_json::json!({ "origin": cur.origin, "user": cur.user })),
-        })
-    }
-
-    /// Only a verified pair may move the token. The caller holds the session lock.
-    fn rebase(cur: &mut Session, new_origin: &str, trusted: impl Fn(&str) -> bool) -> bool {
-        if cur.token.is_empty() || cur.origin.is_empty() || !trusted(&cur.origin) || !trusted(new_origin) {
-            return false;
-        }
-        if cur.origin != new_origin {
-            cur.library_origin.get_or_insert_with(|| cur.origin.clone());
-            cur.origin = new_origin.to_owned();
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        true
-    }
-
-    #[cfg(test)]
-    fn rebase_if_trusted(&self, new_origin: &str, trusted: impl Fn(&str) -> bool) -> bool {
-        let ok = Self::rebase(&mut self.current.lock().unwrap(), new_origin, trusted);
-        if ok { self.persist(); }
-        ok
-    }
-
-    pub fn line_changed(&self, new_origin: &str, custom_boundary: bool, trusted: impl Fn(&str) -> bool) {
-        if custom_boundary {
-            self.clear();
-            return;
-        }
-        let mut cur = self.current.lock().unwrap();
-        let revision = cur.revision;
-        let moved = Self::rebase(&mut cur, new_origin, trusted);
-        // A pre-switch login or 401 is stale even while publisher verification is pending.
-        cur.revision = revision.wrapping_add(1);
-        drop(cur);
-        if moved { self.persist(); }
-    }
-
-    pub async fn reconcile_on_boot(&self, origin: &str) {
-        self.reconcile_with(
-            origin,
-            crate::net::base,
-            rebase_trust,
-            |target| async move {
-                let _ = crate::lines::verify_published_origin(&target).await;
-            },
-        )
-        .await;
-    }
-
-    async fn reconcile_with<Cur, Trust, Verify, Fut>(
-        &self,
-        origin: &str,
-        current_base: Cur,
-        trusted: Trust,
-        mut verify: Verify,
-    ) where
-        Cur: Fn() -> String,
-        Trust: Fn(&str) -> bool,
-        Verify: FnMut(String) -> Fut,
-        Fut: std::future::Future<Output = ()>,
-    {
-        let rev = self.revision();
-        let stored = self.stored_origin();
-        if self.token(origin).is_none() {
-            if let Some(old) = stored.as_deref().filter(|old| *old != origin) {
-                verify(old.to_owned()).await;
-                verify(origin.to_owned()).await;
-                let moved = {
-                    let mut cur = self.current.lock().unwrap();
-                    cur.revision == rev && current_base() == origin && Self::rebase(&mut cur, origin, trusted)
-                };
-                if moved { self.persist(); }
-            }
-        } else if crate::network_policy::strict_security() && !crate::net::trusted_auth_origin(origin) {
-            verify(origin.to_owned()).await;
-        }
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.current.lock().unwrap().revision
-    }
-
-    /// Commit a normalized login response. Manual login may replace the user;
-    /// recovery of an existing session may only replace that user's token.
-    pub fn commit_login(
-        &self,
-        revision: u64,
-        origin: &str,
-        expected_user_id: Option<i64>,
-        token: String,
-        user: serde_json::Value,
-    ) -> Result<(), String> {
-        let mut cur = self.current.lock().unwrap();
-        if cur.revision != revision {
-            return Err("登录期间账号状态已变化，请重试".into());
-        }
-        let library_origin = if let Some(id) = expected_user_id {
-            if cur.origin != origin || cur.user["id"].as_i64() != Some(id) || user["id"].as_i64() != Some(id) {
-                return Err("当前线路返回的账号与本地登录不一致，请手动重新登录".into());
-            }
-            cur.library_origin.clone()
-        } else { None };
-        let next = Session {
-            origin: origin.to_owned(), token, user, library_origin,
-            revision: cur.revision.wrapping_add(1),
-        };
-        self.save(&next).map_err(|_| "登录信息未能保存，请检查应用存储空间后重试")?;
-        *cur = next;
-        Ok(())
-    }
-
-    fn same_identity(current: &Session, expected: &Session) -> bool {
-        current.revision == expected.revision
-            && current.origin == expected.origin
-            && current.token == expected.token
-            && current.user.get("id") == expected.user.get("id")
-    }
-
-    pub fn is_current(&self, expected: &Session) -> bool {
-        Self::same_identity(&self.current.lock().unwrap(), expected)
-    }
-
-    pub fn update_user_if_current(&self, expected: &Session, user: serde_json::Value) -> bool {
-        {
-            let mut cur = self.current.lock().unwrap();
-            if !Self::same_identity(&cur, expected) || user.get("id") != expected.user.get("id") {
-                return false;
-            }
-            cur.user = user;
-        }
-        self.persist();
-        true
-    }
-
-    pub fn clear_if_current(&self, expected: &Session) -> Result<bool, String> {
-        let mut cur = self.current.lock().unwrap();
-        if !Self::same_identity(&cur, expected) { return Ok(false); }
-        let next = Session { revision: cur.revision.wrapping_add(1), ..Session::default() };
-        self.save(&next).map_err(|_| "退出状态未能保存，请检查应用存储空间后重试")?;
-        *cur = next;
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    pub fn set(&self, origin: &str, token: String, user: serde_json::Value) {
-        {
-            let mut cur = self.current.lock().unwrap();
-            cur.origin = origin.to_string();
-            cur.library_origin = None;
-            cur.token = token;
-            cur.user = user;
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        self.persist();
-    }
-
-    pub fn clear(&self) {
-        {
-            let mut cur = self.current.lock().unwrap();
-            cur.library_origin = None;
-            cur.token.clear();
-            cur.origin.clear();
-            cur.user = serde_json::Value::Null;
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        self.persist();
-    }
-
-    fn persist(&self) {
-        let snapshot = self.current.lock().unwrap();
-        let _ = self.save(&snapshot);
-    }
-
-    // Callers hold current until rename so an older writer cannot overwrite a newer login.
-    fn save(&self, session: &Session) -> std::io::Result<()> {
-        use std::io::Write;
-        let bound = self.file.lock().unwrap();
-        let path = bound.as_ref().ok_or_else(|| std::io::Error::other("session directory unavailable"))?;
-        let temp = path.with_extension("json.tmp");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        file.write_all(&serde_json::to_vec(session)?)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(temp, path)
     }
 }

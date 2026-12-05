@@ -18,7 +18,7 @@
 
 现行签名范围与自签说明见[签名及信任](../source-plugins/host.md#签名及信任)。
 
-## 4. Rust Host 原语（v0.1）
+## 4. Rust Host 原语（v1）
 
 现行接口、数据形状与运行限额见[宿主接口](../source-plugins/host.md#宿主接口)。
 
