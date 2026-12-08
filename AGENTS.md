@@ -1,8 +1,8 @@
 # HGhubX 工程入口
 
 这份文件给修改仓库的工程师和 coding agent 用。它不是产品说明，也不重复 README。
-用中文沟通，修改和打包前先核对代码及实际运行版本。当前同步基线：上游 main（标准版 3.4.1）、
-`67a5cc2fcf27db59017f9f0160078f887f22e57a`（2026-12-05）。当前目录与依赖边界见
+用中文沟通，修改和打包前先核对代码及实际运行版本。当前同步基线：上游 main（标准版 3.6.3）、
+`001f569767d226871e24fca6ff11fcf7ca76e081`（2026-12-08）。当前目录与依赖边界见
 [`docs/architecture.md`](docs/architecture.md)；实际文件以工作区为准，不要凭旧路径猜文件。
 
 ## 合并源仓库的默认要求
@@ -53,7 +53,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 make check
 ```
 
-- `pnpm build` 分别按 `tsconfig.json`、`tsconfig.node.json` 和 `tsconfig.tests.json` 执行三次 TypeScript 检查，再执行 Vite 构建。
+- `pnpm build` 通过 `scripts/typecheck.mjs` 并行按 `tsconfig.json`、`tsconfig.node.json` 和 `tsconfig.tests.json` 执行三次 TypeScript 检查，再执行 Vite 构建；已前置完成类型检查的构建可用 `pnpm run build:web` 仅执行 Vite 构建。
 - `pnpm test:smoke` 运行不需要 ffmpeg、真实 Tauri 宿主或上游网络的稳定浏览器用例。
 - `make check` 当前执行 `test-rust`、`test-web`、`i18n`、`docs`、`budget`、`release-check`、`purity`、`workflows`；**不包含** `test:smoke` 与 TV 验收。
 - `make test-tv` 检查 TV 独立版本字段（`src-tauri/tauri.tv.conf.json`）并执行 `VITE_APP_EDITION=tv pnpm build`；完整 TV 验收用 `node scripts/test-tv-remote.mjs`。
@@ -71,7 +71,7 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
 
 ### 前端
 
-- `src/editionEntry.ts`、`src/legacyRuntime.ts`、`src/main.tsx`：加载旧版 WebView 垫片，按构建变体挂载标准版或 `src/tv/`（Android TV 版）；标准版由 `main.tsx` 挂载启动门并按需加载 `src/app/AcceptedApp.tsx`，在协议确认后装配 `AppProvider`、视频源引导门（`SourceGate`）、深链／更新监听与自动选线。
+- `src/editionEntry.ts`、`src/legacyRuntime.ts`、`src/main.tsx`：加载旧版 WebView 垫片，按构建变体挂载标准版或 `src/tv/`（Android TV 版）；标准版由 `main.tsx` 挂载启动门并按需加载 `src/app/AcceptedApp.tsx`，在协议确认后装配 `AppProvider`、视频源引导门（`SourceGate`）、深链/更新监听与自动选线。
 - `src/app/`：`AcceptedApp.tsx` 与 `App.tsx` 负责应用装配、页面栈、桌面/移动布局和全局交互；`DemoSourceBanner.tsx` 展示离线示例源提示条；`shell/` 放窗口控件，`startup/` 放启动门与视频源引导。
 - `src/features/`：按 `account/authors/category/discover/feed/playback/posts/search/settings` 归组页面、
   专属组件与 hooks。Feed 的详情/评论/选集面板、设置页的线路/代理/视频源控件都随功能放置。
@@ -81,7 +81,7 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
 - `src/shared/model/store.tsx` 仍聚合导航、账号与播放偏好；这次目录迁移没有拆 Provider。
   `shared/ui` 可消费 `shared/model`，不是独立的无状态控件库。
 - 依赖以 `app → features/shared`、`features → shared` 为主；现有 `feed/posts → playback`、
-  列表页 → `search/InplaceSearch`、`settings → playback`（画面增强／微光／平衡音量控件）、`account → settings/TvQrSyncModal`、`posts → feed/Panels`、`search → authors/SearchAuthors` 是明确的功能复用。`shared` 不反向依赖 `app/features`。
+  列表页 → `search/InplaceSearch`、`settings → playback`（画面增强/微光/平衡音量控件）、`account → settings/TvQrSyncModal`、`posts → feed/Panels`、`search → authors/SearchAuthors` 是明确的功能复用。`shared` 不反向依赖 `app/features`。
 - 页面懒加载直接指向功能内的页面文件；不要新增汇总全部页面的 barrel。`src/index.css` 与
   `src/styles/` 保持固定位置，避免目录整理改变样式加载次序。
 
@@ -92,11 +92,11 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
   `redact`、`edge`（重试/媒体字节下载，无站点 API 信封）；共享 statics 和测试在 `mod.rs`/`tests.rs`；网络诊断与草稿代理探测位于顶层 `src-tauri/src/net_diag.rs`。
 - `src-tauri/src/media/`：图片、HLS、分片、Range、响应整形和本地媒体协议入口；配套 DNS、预取与统计位于顶层 `media_dns.rs`、`media_prefetch.rs`、`media_stats.rs`。
 - `src-tauri/src/lines/`：`mirror`、`probe` 负责源声明固定线路/镜像发现委托/自定义线路、探测与自动选线；由源插件 `discoverMirrors` 提供镜像，Rust 不内置发布页解析。
-- `src-tauri/src/source/`：QuickJS 视频源插件沙箱、manifest/capabilities、Ed25519 验签、存储、MacCMS/TVBox 站点订阅解析（`subscription.rs`）、局域网推源与 TV 双向同步（`lan_push.rs`、`peer_store.rs`）；顶层 `src-tauri/src/authors.rs` 承载作者目录命令。
+- `src-tauri/src/source/`：QuickJS 视频源插件沙箱、manifest/capabilities、Ed25519 验签、存储、MacCMS/TVBox 站点订阅解析（`subscription.rs`）、跨平台局域网互联与旧版 TV 双向同步（`lan/`、`peer_store.rs`）；顶层 `src-tauri/src/authors.rs` 承载作者目录命令。
 - `src-tauri/src/ios_layout.rs`、`ios_media_http.rs`、`ios_duo_fold.m`、`apple_proxy.rs`、`linux_http.rs`、`linux_webview.rs`、
   `macos_titlebar.rs`：按 `cfg` 编译的平台壳；Windows/Android/HarmonyOS（`target_env = "ohos"`）的壳逻辑部分在 `lib.rs` 与前端。
-- `src-tauri/src/session.rs`、`cache.rs`、`env.rs`、`proxy.rs`、`logging.rs`、`playback_log.rs`、`network_policy.rs`：
-  当前的 state/安全/代理基础设施；逻辑上归 `state`，物理上尚未收进目录。
+- `src-tauri/src/session.rs`、`cache.rs`、`env.rs`、`proxy.rs`、`logging.rs`、`playback_log.rs`、`network_policy.rs`、`i18n_err.rs`、`i18n_packs/`：
+  当前的 state/安全/代理/多语言包与后端语义键基础设施；逻辑上归 `state`，物理上尚未收进目录。
 - `src-tauri/src/lib.rs`：负责插件、状态、窗口、协议、少量宿主命令（`media_http_origin`、`sync_ios_layout`、`set_back_intercept`）、深链分发和 `generate_handler!` wiring。
 
 依赖方向：`api` 可依赖 `net/lines/source`，`media/platform` 可依赖 `net/source`，`net` 与 `lines` 共享线路状态；`net/media/lines/source` 不依赖
@@ -130,18 +130,37 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
     它验证什么、为什么现有测试覆盖不了，得到明确同意后才能加入。既有测试的断言适配
     （契约变化导致的 fixture/断言更新）不算新增，但不得借适配削弱覆盖。测试体系保持
     最精简：一个契约一个回归，不重复建同义用例。
-12. **测试途中 GitHub Actions 的 CI 与 CD 同步并行。** 仅限于 GitHub Actions 的测试／预览阶段：
-    CI 只是验证项，测试 CD（如 `Sync Test Branch` → `Test Preview`）应与 CI 同步并行执行，
-    不为了节约 Actions 资源把测试 CD 串行卡在 CI 通过之后；若 CD 先过而 CI 未过，再按 CI 结论
-    驳回或修复，以缩短验证周期。
+12. **测试途中 GitHub Actions 的 CI 与 CD 同步并行。** 仅限于 GitHub Actions 的测试/预览阶段：
+    CI 只是验证项，按需手动触发的测试 CD（如 `Test Preview`）无需串行卡在 CI 通过之后，
+    可与 CI 同步并行执行；若 CD 先过而 CI 未过，再按 CI 结论驳回或修复，以缩短验证周期。
 13. **全量 check 交由 PR 的 GitHub Actions 执行。** 常规全量校验（`make check`、`pnpm test:smoke`、
     `make test-tv`、`cargo test` 等）直接推送分支并提 PR 由 GitHub Actions 运行，不在本地耗时
     重跑全量检查；仅在维护者明确要求或排查环境专属故障时本地执行，报告里只写实际已运行的结果与
     Actions 链接。
-14. **禁止无底层限制的单端功能割裂。** 用户可见功能、控件与设置项最多按桌面端／手机端
+14. **禁止无底层限制的单端功能割裂。** 用户可见功能、控件与设置项最多按桌面端/手机端
     （及独立 TV 版）区分，不得人为限制在单一系统（如仅 Android、仅 iOS 或仅某一桌面系统）可用；
     仅当存在已核实的系统、WebView 或硬件底层限制时才允许按能力排除特定平台，且必须在对应子系统页
     写明具体限制原因。
+15. **严禁在代码中内嵌用户可见文案，一律走语义键 i18n。** 标准版（`src/`）、TV 版（`src/tv/`）与
+    Rust 后端（`src-tauri/src/`）中所有面向用户的界面文字、提示、弹窗、无障碍标签、诊断与错误文案，
+    均不得硬编码中文/英文自然语言字面量，也不得在业务代码里维护局部翻译表；所有词条统一收口在
+    `i18n/packs/`，以点分英文驼峰语义键（`<namespace>.<camelCaseSlug>`，如 `settings.language.title`、
+    `error.lanConnectTimeout`）引用：
+    - **前端**：渲染与构造文案调用 `src/shared/i18n` 的 `tr("namespace.key", ...params)`（占位符使用
+      `{0}`、`{1}`，受 `MessageKey` 编译期校验）；模块级常量、配置数组与底层 `throw new Error(...)`
+      须用 `N_("namespace.key")` 仅标记语义键，在展示层再经 `tr()`/`trDynamic()` 翻译以支持切语言即时刷新；
+      列表拼接与带名称错误使用 `formatI18nList()`（`common.listSeparator`）与 `formatNamedError()`（`error.namedItem`），
+      禁止硬编码中文顿号/分号/括号拼接；IPC/后端返回的动态串在展示前统一经 `trDynamic()` 或
+      `src/shared/api/errorFormat.ts` 的 `formatUserError()` 解码翻译。
+    - **Rust 后端**：返回给前端展示的错误、诊断与状态文案禁止写裸自然语言句子，统一经
+      `crate::i18n_err`（`src-tauri/src/i18n_err.rs`）构造：无参键用 `i18n_err::key("error.xxx")`、
+      带参用 `i18n_err::fmt1`/`fmt2`/`fmt3("error.xxx", ...)`（生成 `@@i18n:[key, ...args]` 信封）、
+      多项合并用 `i18n_err::join(&items)`（生成 `@@i18n_join:[...]` 信封）；每个后端语义键**必须同步登记到
+      `src/shared/i18n/backendKeys.ts` 的 `BACKEND_I18N_KEYS`**（以 `N_("...")` 静态声明），避免被
+      `check-i18n.mjs` 判为孤儿键或被 `vite.config.ts` 按构建变体裁剪。
+    - **词典维护与门禁**：增删改语义键时同步更新统一基准模板 `i18n/packs/zh-CN.json` 及内置官方包
+      `i18n/packs/zh-TW.json`、`i18n/packs/en.json`（不留未引用孤儿键；非中文社区包缺词运行期自动回退内置英语 `en`，
+      中文变体回退简体中文），并执行 `pnpm check:i18n` 与 `pnpm check:i18n-packs` 核验 1:1 键对齐、占位符与安全护栏。
 
 ## 变更协议
 
@@ -150,7 +169,7 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
 3. 行为变更先确保能在旧代码上复现验证（新增常驻测试须先经维护者同意，见不变量 11；未获批时记录实测方式并注明「常驻回归待核实」），再做最小修复；同时更新 owning subsystem 页。
 4. 回归补一行 `docs/lessons.md`，并指向实际测试或代码路径；不要编造 issue/PR 编号。
 5. 全量验证默认交由 PR 的 GitHub Actions CI 承担（不变量 13）；本地若执行了定向核验，记录字面输出和退出状态，不把“看过代码”或“已提 PR 待跑”写成“测试通过”。
-6. 一个 PR 只解决一个目标。发版、签名和 Release 由维护者/CI 执行，agent 不自行 tag 或发布。
+6. 一个 PR 只解决一个目标。维护者明确要求发布时，agent 可直接完成版本准备、提交并推送对应 tag（标准版 `v*` / TV 版 `tv-v*`）触发 CI 签名构建与发布；未获明确指令时不得自行打标或发布。
 7. 合并到 `main` 必须每次先获维护者明确授权（未授权只提 PR、跑 CI、汇报，停在待合并状态）；合并到非 `main` 分支前同样先确认目标分支。
 
 ## Fork 必须保留的约定
@@ -160,7 +179,7 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
 - `src-tauri/src/source_migration.rs` 在 `lib.rs` 启动恢复线路之前仅将有效旧 `source.json` 导入缺失的 `line.json`；保留原文件，不迁移跨 origin 的凭据。
 - `src/shared/storage/storage.ts` 合并 fork 的 `app_data_v1:default:library` 与上游/旧版 library，收藏去重、同视频取最新观看时间并保留集数/秒数/总时长。备份 `hghubx_library_backup_v2` 和 `_libraryMigration:2` 防止重复导入，原始 library 键保留。写失败不能覆盖原值。
 - `src/shared/api/authFailure.ts`、`src/shared/model/accountData.ts` 和 `src/features/account/SessionNotice.tsx` 保留 401 提示、暂停账号同步、本地续记进度、旧代次响应隔离和关闭提示。403 不视为 401。关闭提示不伪造登录恢复；仅成功重新登录恢复同步，游客数据与账号片库分开。
-- 登录密码只在当前运行的内存中用于恢复，启动删除上游旧明文键 `hghubx_credential_v1`。重启依赖原生会话和系统密码自动填充。
+- 当视频源支持静默重登时，按视频源将可复用登录信息保存于本机 WebView 的 `hghubx_credential_v1`，重启可恢复。发送前校验视频源、账号及可信线路，退出只清除对应凭据，日志和局域网同步不得包含密码。
 - 可信线路保留会话以原生 `app_boot` 为准；普通登录即使 user ID 相同也不能擅自跨站合并。账号缓存别名仅在确认 rebase 后生成，合并保留最新进度和待上传记录，原桶留作快照；回切读取别名对应的新值，不能恢复已取消的收藏或已清空的历史。可信切线不清除已确认的 `authExpired`。
 - `pnpm test:storage-migration` 与 `pnpm test:session-expiry` 是 fork 核心回归；保留 `test:tag-results` 对既有筛选行为的检查。上游目录移动后同步 fixture import，不恢复已废弃的旧目录。
 - App 标识保持 `com.hghubx.app`。覆盖安装先正常退出、备份 WebView library，再替换 App；不要卸载或清理数据，不从旧 `com.hghub.huangguo` 容器复制凭据。
@@ -231,7 +250,7 @@ Closes #N            <- 仅关联 issue 时保留
 ```markdown
 # HGhubX vX.Y.Z
 
-一句话概括本版主题；覆盖范围（标准版桌面／移动／HarmonyOS，或独立 Android TV 版）。
+一句话概括本版主题；覆盖范围（标准版桌面/移动/HarmonyOS，或独立 Android TV 版）。
 
 ## 新增与优化
 1. **行为标题（#N）**：用户可见效果与入口路径。
@@ -243,7 +262,7 @@ Closes #N            <- 仅关联 issue 时保留
 - 各平台产物与安装方式；升级/覆盖安装的数据保留行为；已知限制。
 
 ## 致谢
-- 仅代码贡献者用裸 `@username`（勿加反引号，GitHub Release 会据此展示 Contributors 头像栏）；仅提 issue 的反馈者用反引号 `` `username` ``（不带 `@`），避免误入 Contributors；无内容时整段删除。
+- 仅代码贡献者用裸 `@username`（勿加反引号，GitHub Release 会据此展示 Contributors 头像栏）；仅提 issue 的反馈者与 i18n 语言包翻译贡献者单独说明并用反引号 `` `username` ``（不带 `@`），避免误入代码 Contributors；无内容时整段删除。
 
 ## 验证
 - 各平台 CI job 结果与 run id；实机/浏览器回归结论。
@@ -251,7 +270,6 @@ Closes #N            <- 仅关联 issue 时保留
 
 - 条目按行为编号加粗；issue 编号可引（issue 不随提交删除），不引 commit sha 作为说明来源。
 - 无内容的段整段省略，不留空标题；不写未运行过的验证。
-- 发布由维护者/CI 执行；agent 只起草正文，不 tag、不 publish。
 - 模板文件为 `docs/release-notes/TEMPLATE.md`（标准版）与 `docs/release-notes/tv/TEMPLATE.md`（TV 版）；正式正文分别写 `docs/release-notes/<tag>.md` 与 `docs/release-notes/tv/<tag>.md`，各自 release job 读它作正文。
 
 ## 其他文字（docs / lessons / UI 文案 / issue）

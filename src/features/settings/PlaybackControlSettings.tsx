@@ -6,7 +6,7 @@ import {
   PLAYBACK_BUTTONS,
   type PlaybackButton,
 } from "../../shared/model/playbackControls";
-import { useStore } from "../../shared/model/store";
+import { usePreferences } from "../../shared/model/store";
 import { IBoltF, IComment, IExpand, IHeart, IList, ILockF, IMore, IStar, IVertSwap, IVolMute } from "../../shared/ui/icons";
 import { Button } from "../../shared/ui/ios/controls";
 import { Toggle } from "../../shared/ui/ui";
@@ -30,7 +30,7 @@ const ICONS: Record<PlaybackButton, ReactNode> = {
  * 「更多」(`settings`) is locked non-hideable so hidden actions stay reachable inside the Quick Control Center.
  */
 export default function PlaybackControlSettings() {
-  const { hiddenPlaybackButtons, setHiddenPlaybackButtons } = useStore();
+  const { hiddenPlaybackButtons, setHiddenPlaybackButtons } = usePreferences();
   const hidden = new Set(hiddenPlaybackButtons);
   const isMinimalPreset = MINIMAL_HIDDEN_PLAYBACK_BUTTONS.every(id => hidden.has(id))
     && hidden.size === MINIMAL_HIDDEN_PLAYBACK_BUTTONS.length;
@@ -43,7 +43,10 @@ export default function PlaybackControlSettings() {
   };
 
   return <div className="playback-control-settings">
-    <div className="playback-control-heading text-[13px] text-mut">{tr("画面按钮")}</div>
+    <div className="playback-control-heading space-y-0.5">
+      <div className="text-[13px] font-medium text-mut">{tr("settings.onScreenButtons")}</div>
+      <p className="text-[12px] text-dim leading-snug">{tr("settings.hiddenButtonsAvailableInMore")}</p>
+    </div>
     {PLAYBACK_BUTTONS.map(button => {
       const locked = isPlaybackButtonAlwaysVisible(button.id);
       const visible = locked || !hidden.has(button.id);
@@ -52,7 +55,7 @@ export default function PlaybackControlSettings() {
         <div className="flex-1 min-w-0">
           <div className="playback-control-label-row text-[14px] text-on">
             <span>{tr(button.label)}</span>
-            {locked && <span className="playback-control-locked-badge">{tr("常驻")}</span>}
+            {locked && <span className="playback-control-locked-badge">{tr("settings.pinned")}</span>}
           </div>
           <div className="playback-control-hint text-[12px] text-mut">{tr(button.hint)}</div>
         </div>
@@ -61,7 +64,7 @@ export default function PlaybackControlSettings() {
           on={visible}
           disabled={locked}
           onChange={value => setScreenVisible(button.id, value)}
-          label={tr("在画面显示：{0}", tr(button.label))}
+          label={tr("settings.showOnScreen", tr(button.label))}
         />
       </div>;
     })}
@@ -72,7 +75,7 @@ export default function PlaybackControlSettings() {
         disabled={isMinimalPreset}
         onClick={() => setHiddenPlaybackButtons([...MINIMAL_HIDDEN_PLAYBACK_BUTTONS])}
       >
-        {tr("极简画面")}
+        {tr("settings.minimalView")}
       </Button>
       <Button
         variant="secondary"
@@ -80,7 +83,7 @@ export default function PlaybackControlSettings() {
         disabled={hidden.size === 0}
         onClick={() => setHiddenPlaybackButtons([])}
       >
-        {tr("恢复画面按钮")}
+        {tr("settings.restoreScreenButtons")}
       </Button>
     </div>
   </div>;

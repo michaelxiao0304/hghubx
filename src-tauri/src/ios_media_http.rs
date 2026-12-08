@@ -2,19 +2,22 @@
 //! process-local, capability-protected HTTP endpoint without exposing images or
 //! the business API. The listener exists only after the first player asks for it.
 
+use crate::media_range::MediaBody;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::http::{HeaderName, HeaderValue, Response};
+use tauri::http::{HeaderName, HeaderValue, Response, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 
-const MAX_CONNECTIONS: usize = 24;
+const MAX_CONNECTIONS: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
+const MAX_KEEPALIVE_REQUESTS: usize = 256;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 static SERVER: Mutex<Option<Running>> = Mutex::const_new(None);
@@ -34,7 +37,8 @@ struct Endpoint {
 impl Endpoint {
     fn new(port: u16) -> Result<Self, String> {
         let mut random = [0_u8; 32];
-        getrandom::fill(&mut random).map_err(|_| "生成媒体通道标识失败".to_string())?;
+        getrandom::fill(&mut random)
+            .map_err(|_| crate::i18n_err::key("error.mediaChannelTokenFailed"))?;
         let capability: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let host = format!("127.0.0.1:{port}");
         let origin = format!("http://{host}/{capability}");
@@ -57,8 +61,11 @@ pub(crate) async fn origin() -> Result<String, String> {
 
 async fn start(handler: Handler) -> Result<Running, String> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await
-        .map_err(|_| "启动原生媒体通道失败".to_string())?;
-    let port = listener.local_addr().map_err(|_| "读取媒体通道地址失败".to_string())?.port();
+        .map_err(|_| crate::i18n_err::key("error.mediaChannelStartFailed"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|_| crate::i18n_err::key("error.mediaChannelAddrFailed"))?
+        .port();
     let endpoint = Endpoint::new(port)?;
     let task = tokio::spawn(listen(listener, endpoint.clone(), handler));
     Ok(Running { endpoint, task })
@@ -72,9 +79,9 @@ enum Handler {
 }
 
 impl Handler {
-    async fn response(&self, request: &Request, origin: &str) -> Response<Vec<u8>> {
+    async fn response(&self, request: &Request<'_>, origin: &str) -> Response<MediaBody> {
         match self {
-            Self::Media => crate::media::handle(&request.path, &request.query, origin, request.range.as_deref()).await,
+            Self::Media => crate::media::handle_body(request.path, request.query, origin, request.range).await,
             #[cfg(test)]
             Self::Fixture(calls) => {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -86,7 +93,8 @@ impl Handler {
                 } else {
                     ("video/mp2t", b"0123456789".as_slice())
                 };
-                crate::media::fixture_response("https://fixture.example/video/master.m3u8", mime, bytes, origin, request.range.as_deref())
+                crate::media::fixture_response("https://fixture.example/video/master.m3u8", mime, bytes, origin, request.range)
+                    .map(MediaBody::Owned)
             }
         }
     }
@@ -95,27 +103,31 @@ impl Handler {
 async fn listen(listener: TcpListener, endpoint: Endpoint, handler: Handler) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        // No unbounded queue of waiting tasks; excess accepted sockets close.
+        // Bound concurrency with awaiting permit before accept so burst spikes
+        // queue smoothly in the OS listen backlog instead of silently dropping sockets.
+        let Ok(slot) = slots.clone().acquire_owned().await else { break };
         let Ok((stream, peer)) = listener.accept().await else { break };
-        if !peer.ip().is_loopback() { continue; }
-        let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+        if !peer.ip().is_loopback() {
+            drop(slot);
+            continue;
+        }
         let endpoint = endpoint.clone();
         let handler = handler.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            // One deadline includes header reads, media loading and all writes.
-            // Slow clients cannot hold a permit indefinitely by trickling bytes.
-            let _ = tokio::time::timeout(REQUEST_TIMEOUT, serve(stream, &endpoint, &handler)).await;
+            let _ = stream.set_nodelay(true);
+            let _ = serve(stream, &endpoint, &handler).await;
         });
     }
 }
 
-struct Request {
+struct Request<'a> {
     head: bool,
-    path: String,
-    query: String,
-    range: Option<String>,
-    origin: Option<String>,
+    path: &'static str,
+    query: &'a str,
+    range: Option<&'a str>,
+    origin: Option<&'a str>,
+    keep_alive: bool,
 }
 
 fn app_origin(origin: &str) -> bool {
@@ -130,7 +142,7 @@ fn app_origin(origin: &str) -> bool {
     })
 }
 
-fn parse_request(bytes: &[u8], endpoint: &Endpoint) -> Result<Request, u16> {
+fn parse_request<'a>(bytes: &'a [u8], endpoint: &Endpoint) -> Result<Request<'a>, u16> {
     let text = std::str::from_utf8(bytes).map_err(|_| 400_u16)?;
     let text = text.strip_suffix("\r\n\r\n").ok_or(400_u16)?;
     let mut lines = text.split("\r\n");
@@ -144,99 +156,306 @@ fn parse_request(bytes: &[u8], endpoint: &Endpoint) -> Result<Request, u16> {
         return Err(400);
     }
     if !matches!(method, "GET" | "HEAD") { return Err(405); }
-    let mut hosts = Vec::new();
-    let mut origins = Vec::new();
-    let mut ranges = Vec::new();
+    let mut host_count = 0usize;
+    let mut host_val: Option<&str> = None;
+    let mut origin_count = 0usize;
+    let mut origin_val: Option<&str> = None;
+    let mut range_count = 0usize;
+    let mut range_val: Option<&str> = None;
     let mut if_range = false;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
     for (index, line) in lines.enumerate() {
         if index >= MAX_HEADERS { return Err(431); }
         let (name, value) = line.split_once(':').ok_or(400_u16)?;
         HeaderName::from_bytes(name.as_bytes()).map_err(|_| 400_u16)?;
         let value = value.trim_matches([' ', '\t']);
         HeaderValue::from_str(value).map_err(|_| 400_u16)?;
-        if name.eq_ignore_ascii_case("host") { hosts.push(value); }
-        if name.eq_ignore_ascii_case("origin") { origins.push(value); }
-        if name.eq_ignore_ascii_case("range") { ranges.push(value); }
-        if name.eq_ignore_ascii_case("if-range") { if_range = true; }
-        if name.eq_ignore_ascii_case("transfer-encoding")
+        if name.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            host_val = Some(value);
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin_count += 1;
+            origin_val = Some(value);
+        } else if name.eq_ignore_ascii_case("range") {
+            range_count += 1;
+            range_val = Some(value);
+        } else if name.eq_ignore_ascii_case("if-range") {
+            if_range = true;
+        } else if name.eq_ignore_ascii_case("connection") {
+            if value.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
+                conn_close = true;
+            }
+            if value.split(',').any(|t| t.trim().eq_ignore_ascii_case("keep-alive")) {
+                conn_keep_alive = true;
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
             || (name.eq_ignore_ascii_case("content-length") && value != "0")
         {
             return Err(400);
         }
     }
-    if hosts.len() != 1 || hosts[0] != endpoint.host { return Err(403); }
-    if origins.len() > 1 || origins.first().is_some_and(|origin| !app_origin(origin)) {
+    if host_count != 1 || host_val != Some(endpoint.host.as_str()) { return Err(403); }
+    if origin_count > 1 || origin_val.is_some_and(|origin| !app_origin(origin)) {
         return Err(403);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let path = path.strip_prefix(&format!("/{}", endpoint.capability)).ok_or(404_u16)?;
-    if !matches!(path, "/hls" | "/seg") { return Err(404); }
-    let range = if method == "GET" && !if_range && ranges.len() == 1 {
-        Some(ranges[0].to_owned())
+    let path = path
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_prefix(endpoint.capability.as_str()))
+        .ok_or(404_u16)?;
+    let path = match path {
+        "/hls" => "/hls",
+        "/seg" => "/seg",
+        _ => return Err(404),
+    };
+    let range = if method == "GET" && !if_range && range_count == 1 {
+        range_val
     } else {
         None
     };
+    let keep_alive = if version == "HTTP/1.1" {
+        !conn_close
+    } else {
+        conn_keep_alive && !conn_close
+    };
     Ok(Request {
-        head: method == "HEAD", path: path.to_owned(), query: query.to_owned(), range,
-        origin: origins.first().map(|origin| (*origin).to_owned()),
+        head: method == "HEAD",
+        path,
+        query,
+        range,
+        origin: origin_val,
+        keep_alive,
     })
 }
 
-async fn read_headers(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> Result<(), u16> {
-    let mut buffer = [0_u8; 1024];
+async fn read_headers(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Option<usize>, u16> {
+    let mut scan_from = 0usize;
     loop {
-        if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-            bytes.truncate(end + 4);
-            return Ok(());
+        if let Some(pos) = buf[scan_from..].windows(4).position(|part| part == b"\r\n\r\n") {
+            return Ok(Some(scan_from + pos + 4));
         }
-        if bytes.len() >= MAX_HEADER_BYTES { return Err(431); }
-        let remaining = buffer.len().min(MAX_HEADER_BYTES - bytes.len());
-        let count = stream.read(&mut buffer[..remaining]).await.map_err(|_| 400_u16)?;
-        if count == 0 { return Err(400); }
-        bytes.extend_from_slice(&buffer[..count]);
+        if buf.len() >= MAX_HEADER_BYTES { return Err(431); }
+        scan_from = buf.len().saturating_sub(3);
+        let remaining = 2048usize.min(MAX_HEADER_BYTES - buf.len());
+        buf.reserve(remaining);
+        let count = (&mut *stream)
+            .take(remaining as u64)
+            .read_buf(buf)
+            .await
+            .map_err(|_| 400_u16)?;
+        if count == 0 {
+            return if buf.is_empty() { Ok(None) } else { Err(400) };
+        }
     }
 }
 
-fn error_response(status: u16) -> Response<Vec<u8>> {
+fn error_response(status: u16) -> Response<MediaBody> {
     let message = match status {
         400 => "bad request", 403 => "forbidden", 404 => "not found",
         405 => "method not allowed", 408 => "request timeout", 431 => "headers too large",
         _ => "request failed",
     };
     Response::builder().status(status).header("Content-Type", "text/plain")
-        .body(message.as_bytes().to_vec()).expect("fixed HTTP response")
+        .body(MediaBody::Static(message.as_bytes())).expect("fixed HTTP response")
 }
 
 async fn serve(mut stream: TcpStream, endpoint: &Endpoint, handler: &Handler) -> io::Result<()> {
-    let mut headers = Vec::with_capacity(2048);
-    let read = tokio::time::timeout(HEADER_TIMEOUT, read_headers(&mut stream, &mut headers)).await;
-    // Even a rejected HEAD carries the corresponding GET length, never a body.
-    let head = headers.starts_with(b"HEAD ");
-    match read {
-        Ok(Ok(())) => {}
-        Ok(Err(status)) => return write_response(&mut stream, head, None, error_response(status)).await,
-        Err(_) => return write_response(&mut stream, head, None, error_response(408)).await,
+    let mut buf = Vec::with_capacity(2048);
+    let mut head_buf = String::with_capacity(384);
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        let timeout = if req_idx == 0 { HEADER_TIMEOUT } else { IDLE_TIMEOUT };
+        let read = tokio::time::timeout(timeout, read_headers(&mut stream, &mut buf)).await;
+        let header_len = match read {
+            Ok(Ok(Some(len))) => len,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(status)) => {
+                let head = buf.starts_with(b"HEAD ");
+                return write_response(&mut stream, &mut head_buf, head, None, error_response(status), false).await;
+            }
+            Err(_) => {
+                if req_idx > 0 && buf.is_empty() {
+                    return Ok(());
+                }
+                let head = buf.starts_with(b"HEAD ");
+                return write_response(&mut stream, &mut head_buf, head, None, error_response(408), false).await;
+            }
+        };
+
+        let keep_open = {
+            let headers = &buf[..header_len];
+            // Even a rejected HEAD carries the corresponding GET length, never a body.
+            let head = headers.starts_with(b"HEAD ");
+            let request = match parse_request(headers, endpoint) {
+                Ok(request) => request,
+                Err(status) => {
+                    return write_response(&mut stream, &mut head_buf, head, None, error_response(status), false).await;
+                }
+            };
+            let keep_alive = request.keep_alive && req_idx + 1 < MAX_KEEPALIVE_REQUESTS;
+            let mut handled_stream = false;
+            let mut stream_keep = keep_alive;
+            if matches!(handler, Handler::Media) && request.path == "/seg" {
+                match crate::media_range::open_stream_segment(
+                    request.query,
+                    request.range,
+                    request.head,
+                )
+                .await
+                {
+                    crate::media_range::StreamDecision::Stream(segment) => {
+                        let effective_keep_alive = keep_alive
+                            && (request.head
+                                || segment.content_length.is_some()
+                                || segment.status == StatusCode::NO_CONTENT);
+                        format_stream_head_into(
+                            &mut head_buf,
+                            &segment,
+                            request.origin,
+                            effective_keep_alive,
+                        );
+                        stream_keep = crate::media_range::pump_stream_segment(
+                            &mut stream,
+                            head_buf.as_bytes(),
+                            segment,
+                            request.head,
+                            effective_keep_alive,
+                        )
+                        .await?;
+                        handled_stream = true;
+                    }
+                    crate::media_range::StreamDecision::Buffered(response) => {
+                        let write_res = tokio::time::timeout(
+                            REQUEST_TIMEOUT,
+                            write_response(
+                                &mut stream,
+                                &mut head_buf,
+                                request.head,
+                                request.origin,
+                                response,
+                                keep_alive,
+                            ),
+                        )
+                        .await;
+                        match write_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => return Err(err),
+                            Err(_) => {
+                                let _ = stream.shutdown().await;
+                                return Ok(());
+                            }
+                        }
+                        handled_stream = true;
+                    }
+                    crate::media_range::StreamDecision::FallbackToBuffered => {}
+                }
+            }
+            if handled_stream {
+                stream_keep
+            } else {
+                let write_res = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                    let response = handler.response(&request, &endpoint.origin).await;
+                    write_response(&mut stream, &mut head_buf, request.head, request.origin, response, keep_alive).await
+                })
+                .await;
+                match write_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                }
+                keep_alive
+            }
+        };
+
+        if !keep_open {
+            return Ok(());
+        }
+        if header_len == buf.len() {
+            buf.clear();
+        } else {
+            buf.drain(..header_len);
+        }
     }
-    let request = match parse_request(&headers, endpoint) {
-        Ok(request) => request,
-        Err(status) => return write_response(&mut stream, head, None, error_response(status)).await,
-    };
-    let response = handler.response(&request, &endpoint.origin).await;
-    write_response(&mut stream, request.head, request.origin.as_deref(), response).await
+    stream.shutdown().await
+}
+
+fn format_stream_head_into(
+    headers: &mut String,
+    segment: &crate::media_range::StreamedSegment,
+    origin: Option<&str>,
+    keep_alive: bool,
+) {
+    use std::fmt::Write as _;
+
+    headers.clear();
+    let no_body = segment.status == StatusCode::NO_CONTENT;
+    let _ = write!(
+        headers,
+        "HTTP/1.1 {} {}\r\n",
+        segment.status.as_u16(),
+        segment.status.canonical_reason().unwrap_or("Response")
+    );
+    if let Some(len) = (!no_body).then_some(segment.content_length).flatten() {
+        let _ = write!(headers, "Content-Length: {len}\r\n");
+    }
+    if keep_alive {
+        headers.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=20\r\nCache-Control: no-store\r\n");
+    } else {
+        headers.push_str("Connection: close\r\nCache-Control: no-store\r\n");
+    }
+    headers.push_str("content-type: ");
+    headers.push_str(&segment.mime);
+    headers.push_str("\r\naccess-control-expose-headers: Content-Length, Content-Type, Accept-Ranges, Content-Range\r\nx-content-type-options: nosniff\r\n");
+    if segment.accept_ranges {
+        headers.push_str("accept-ranges: bytes\r\n");
+    }
+    if let Some(ref cr) = segment.content_range {
+        headers.push_str("content-range: ");
+        headers.push_str(cr);
+        headers.push_str("\r\n");
+    }
+    if let Some(origin) = origin {
+        headers.push_str("Access-Control-Allow-Origin: ");
+        headers.push_str(origin);
+        headers.push_str("\r\nVary: Origin\r\n");
+    }
+    headers.push_str("\r\n");
 }
 
 async fn write_response(
     stream: &mut TcpStream,
+    headers: &mut String,
     head: bool,
     origin: Option<&str>,
-    response: Response<Vec<u8>>,
+    response: Response<MediaBody>,
+    keep_alive: bool,
 ) -> io::Result<()> {
+    use std::fmt::Write as _;
+
     let (parts, body) = response.into_parts();
+    let bytes = body.as_slice();
     let status = parts.status;
-    let mut headers = format!("HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
-        status.as_u16(), status.canonical_reason().unwrap_or("Response"), body.len());
+    let no_body = status == StatusCode::NO_CONTENT;
+    headers.clear();
+    let _ = write!(
+        headers,
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("Response")
+    );
+    if !no_body {
+        let _ = write!(headers, "Content-Length: {}\r\n", bytes.len());
+    }
+    if keep_alive {
+        headers.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=20\r\nCache-Control: no-store\r\n");
+    } else {
+        headers.push_str("Connection: close\r\nCache-Control: no-store\r\n");
+    }
     for (name, value) in &parts.headers {
-        if matches!(name.as_str(), "content-length" | "connection" | "transfer-encoding" | "cache-control" | "access-control-allow-origin" | "vary") {
+        if matches!(name.as_str(), "content-length" | "connection" | "keep-alive" | "transfer-encoding" | "cache-control" | "access-control-allow-origin" | "vary") {
             continue;
         }
         if let Ok(value) = value.to_str() {
@@ -252,9 +471,13 @@ async fn write_response(
         headers.push_str("\r\nVary: Origin\r\n");
     }
     headers.push_str("\r\n");
-    stream.write_all(headers.as_bytes()).await?;
-    if !head { stream.write_all(&body).await?; }
-    stream.shutdown().await
+    let body_slice = if !head && !no_body { bytes } else { &[] };
+    crate::media_range::write_all_vectored(stream, headers.as_bytes(), body_slice).await?;
+    if keep_alive {
+        stream.flush().await
+    } else {
+        stream.shutdown().await
+    }
 }
 
 #[cfg(test)]
@@ -277,7 +500,7 @@ mod tests {
 
         async fn request(&self, method: &str, route: &str, headers: &str) -> Reply {
             let endpoint = &self.running.endpoint;
-            exchange(endpoint, &format!("{method} /{}{route} HTTP/1.1\r\nHost: {}\r\n{headers}\r\n", endpoint.capability, endpoint.host)).await
+            exchange(endpoint, &format!("{method} /{}{route} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{headers}\r\n", endpoint.capability, endpoint.host)).await
         }
     }
 
@@ -345,7 +568,7 @@ mod tests {
         let running = start(Handler::Media).await.unwrap();
         for method in ["GET", "HEAD"] {
             let endpoint = &running.endpoint;
-            let response = exchange(endpoint, &format!("{method} /{}/hls HTTP/1.1\r\nHost: {}\r\n\r\n", endpoint.capability, endpoint.host)).await;
+            let response = exchange(endpoint, &format!("{method} /{}/hls HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", endpoint.capability, endpoint.host)).await;
             assert_eq!(response.status, 400);
             assert_eq!(response.headers["content-length"], "9");
             assert_eq!(response.body.as_slice(), if method == "HEAD" { b"".as_slice() } else { b"missing u".as_slice() });

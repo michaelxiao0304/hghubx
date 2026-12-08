@@ -27,7 +27,7 @@
 
 隐藏标签页与被覆盖栈页通过 `.ios-tab-pane-hidden` / `.ios-layer-hidden`（`visibility: hidden; content-visibility: hidden; contain: strict`）保留组件状态并跳过绘制与布局；去除封面徽章的逐项 backdrop-filter 及弹层背景的重复模糊。底栏选中层通过 transform 移动，避免逐帧更新 left；首页片单 ID 在内容未变化时复用，重复点击当前标签不再创建空导航栈。
 
-按钮按下反馈 55ms；分段选择滑块（260ms）、标签页切换（160ms）和页面进入（180ms）统一采用无过冲的 `--motion-glide` 缓动，弹层保留约 150–180ms 的快速退出，减少动态效果设置关闭过渡。开关遵循墨水主题强调色 `--p-primary`（深色 `#f4f1eb`／浅色 `#191919`），保留 `role="switch"` 与 44px 触摸区域。
+按钮按下反馈 55ms；分段选择滑块（260ms）、标签页切换（160ms）和页面进入（180ms）统一采用无过冲的 `--motion-glide` 缓动，弹层保留约 150–180ms 的快速退出，减少动态效果设置关闭过渡。开关遵循墨水主题强调色 `--p-primary`（深色 `#f4f1eb`/浅色 `#191919`），保留 `role="switch"` 与 44px 触摸区域。
 
 历史本地 IPC fixture（Chromium 开发构建、4倍 CPU 降速）记录点击到两个动画帧时间中位数 130.9→119.6ms、P95 167.4→153.2ms（原基准脚本已随测试精简移除）；另有真实 Feed 手势回归（`pnpm test:playback --scenarios gesture`）记录首击22ms，去掉了原先固定230ms的等待。实际设备、数据量和网络不同，仍需设备复核。
 

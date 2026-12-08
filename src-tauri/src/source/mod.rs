@@ -1,12 +1,18 @@
 //! Sandboxed video-source plugin runtime, Ed25519 verification, share-code codec, and atomic store.
 
 pub(crate) mod account;
+pub(crate) mod auth;
+pub(crate) mod browser;
+pub(crate) mod browser_fetch;
+#[cfg(all(desktop, not(target_env = "ohos")))]
+pub(crate) mod browser_fetch_desktop;
 pub(crate) mod commands;
 pub(crate) mod file_import;
-pub(crate) mod lan_push;
+pub(crate) mod lan;
 pub(crate) mod manifest;
 pub(crate) mod peer_store;
 pub(crate) mod runtime;
+pub(crate) mod share_link;
 pub(crate) mod store;
 pub(crate) mod subscription;
 pub(crate) mod verify;
@@ -34,10 +40,15 @@ pub fn bind(app_data_dir: &Path) {
     crate::net::sync_base_for_source(&active_default_origin(), true);
 }
 
+pub fn flush_kv() {
+    STORE.flush_kv();
+}
+
 #[allow(unused_imports)]
 pub(crate) use commands::{
-    accepts_persisted_line, active_default_origin, active_diagnostic_origins, active_image_decrypt,
-    active_origins, active_source_id, active_source_id_opt, active_supports_account, invoke_active,
+    accepts_persisted_line, active_allowed_origins, active_default_origin, active_diagnostic_origins, active_hls_unwrap,
+    active_image_decrypt, active_origins, active_source_id, active_source_id_opt,
+    active_supports_account, installed_source_origins, invoke_active, invoke_active_with_fallback,
 };
 
 #[cfg(test)]
@@ -84,6 +95,7 @@ mod tests {
                     origins: vec!["https://example.com".into()],
                     media_origins: vec!["https://cdn.example.com".into()],
                     publish_origins: vec![],
+                    mode: None,
                 },
                 capabilities: SourceCapabilities {
                     home: true,
@@ -112,10 +124,12 @@ mod tests {
                 media: None,
                 catalog: None,
                 links: None,
+                account: None,
             },
             code: code.into(),
             update_urls: vec![],
             signature: None,
+            code_sha256: Default::default(),
         }
     }
 
@@ -295,21 +309,21 @@ module.exports = {
         let err = invoke_source(store.clone(), ssrf_pkg, "init", json!({}), Some(5))
             .await
             .unwrap_err();
-        assert!(err.contains("白名单"), "unexpected err: {err}");
+        assert!(err.contains("SEC_POLICY_ALLOWLIST"), "unexpected err: {err}");
 
         // Safety: infinite loop is terminated cleanly by QuickJS interrupt handler.
         let loop_pkg = sample_pkg("1.0.0", "module.exports = { init() { while(true) {} } };");
         let err = invoke_source(store.clone(), loop_pkg, "init", json!({}), Some(1))
             .await
             .unwrap_err();
-        assert!(err.contains("超时") || err.contains("interrupted"), "unexpected err: {err}");
+        assert!(err.contains("SRC_TIMEOUT") || err.contains("interrupted"), "unexpected err: {err}");
 
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let base = repo_root.join("examples/sources/demo-offline");
         let mut m: SourceManifest = serde_json::from_str(&std::fs::read_to_string(base.join("manifest.json")).unwrap()).unwrap();
         m.runtime.entry = "inline".into();
         let code = std::fs::read_to_string(base.join("source.js")).unwrap();
-        let mut ex = SourcePackage { schema_version: 1, manifest: m, code, update_urls: vec![], signature: None };
+        let mut ex = SourcePackage { schema_version: 1, manifest: m, code, update_urls: vec![], signature: None, code_sha256: Default::default() };
         let (pkcs8, pub_b64) = ephemeral_keypair();
         let trusted = [("test-ephemeral", pub_b64.as_str())];
         sign_for_test(&mut ex, &pkcs8, "test-ephemeral", true);
@@ -321,5 +335,102 @@ module.exports = {
         assert_eq!(h["items"].as_array().unwrap().len(), 2);
         let s = invoke_source(store.clone(), ex, "search", json!({ "q": "示例", "page": 1, "size": 10 }), Some(5)).await.unwrap();
         assert_eq!(s["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn network_mode_validation_and_signing_backcompat() {
+        use super::verify::canonical_payload;
+
+        let mut pkg_none = sample_pkg("1.0.0", "module.exports = { init() { return { ok: true }; } };");
+        validate_package(&pkg_none).unwrap();
+
+        let mut pkg_http = pkg_none.clone();
+        pkg_http.manifest.network.mode = Some("http".into());
+        validate_package(&pkg_http).unwrap();
+        assert_eq!(
+            canonical_payload(&pkg_none),
+            canonical_payload(&pkg_http),
+            "omitted mode and explicit http mode must produce byte-identical signing payloads"
+        );
+
+        let mut pkg_browser = pkg_none.clone();
+        pkg_browser.manifest.network.mode = Some("browser".into());
+        validate_package(&pkg_browser).unwrap();
+        let browser_payload = String::from_utf8(canonical_payload(&pkg_browser)).unwrap();
+        assert!(browser_payload.ends_with("netmode=browser\n"));
+
+        let (pkcs8, pub_b64) = ephemeral_keypair();
+        let trusted = [("test-ephemeral", pub_b64.as_str())];
+        sign_for_test(&mut pkg_browser, &pkcs8, "test-ephemeral", true);
+        assert_eq!(
+            verify_package_with_keys(&pkg_browser, false, &trusted).unwrap().status,
+            "trusted"
+        );
+
+        // Tampering network.mode after signing must invalidate the signature.
+        pkg_browser.manifest.network.mode = Some("http".into());
+        assert!(verify_package_with_keys(&pkg_browser, false, &trusted).is_err());
+
+        // Unsupported mode values are rejected during manifest validation.
+        pkg_none.manifest.network.mode = Some("websocket".into());
+        assert!(validate_package(&pkg_none).is_err());
+    }
+
+    #[tokio::test]
+    async fn quickjs_browser_fetch_contract_and_allowlist() {
+        let store = Arc::new(SourceStore::new());
+        let mut pkg = sample_pkg(
+            "1.0.0",
+            r#"
+module.exports = {
+  init() {
+    return {
+      hasBrowserFetch: typeof host.browserFetch === "function",
+      mode: host.info.networkMode
+    };
+  },
+  badMethod() {
+    return host.browserFetch({ url: "https://example.com/", method: "POST" });
+  },
+  badOrigin() {
+    return host.browserFetch({ url: "https://evil.invalid/steal" });
+  },
+  badAutoOrigin() {
+    return host.fetch({ url: "https://evil.invalid/steal" });
+  }
+};
+"#,
+        );
+        pkg.manifest.network.mode = Some("browser".into());
+
+        let init_res = invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(5))
+            .await
+            .unwrap();
+        assert_eq!(init_res["hasBrowserFetch"], true);
+        assert_eq!(init_res["mode"], "browser");
+
+        let err_method = invoke_source(store.clone(), pkg.clone(), "badMethod", json!({}), Some(5))
+            .await
+            .unwrap_err();
+        assert!(
+            err_method.contains("browserFetch only supports GET"),
+            "unexpected err: {err_method}"
+        );
+
+        let err_origin = invoke_source(store.clone(), pkg.clone(), "badOrigin", json!({}), Some(5))
+            .await
+            .unwrap_err();
+        assert!(
+            err_origin.contains("SEC_POLICY_ALLOWLIST"),
+            "unexpected err: {err_origin}"
+        );
+
+        let err_auto = invoke_source(store, pkg, "badAutoOrigin", json!({}), Some(5))
+            .await
+            .unwrap_err();
+        assert!(
+            err_auto.contains("SEC_POLICY_ALLOWLIST"),
+            "unexpected err: {err_auto}"
+        );
     }
 }

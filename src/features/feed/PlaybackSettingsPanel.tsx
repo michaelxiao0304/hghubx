@@ -2,10 +2,11 @@ import type { ReactNode } from "react";
 import { Button, SegmentedControl, Surface } from "../../shared/ui/ios/controls";
 import { Toggle } from "../../shared/ui/ui";
 import {
-  IBoltF, IClock, IClose, IComment, ICompress, IExpand, IHeart, IHeartF,
+  IBoltF, IClock, IClose, IComment, ICompress, IExpand, IGlobe, IHeart, IHeartF,
   IList, ILockF, IRefresh, IStar, IStarF, IVertSwap, IVol, IVolMute,
 } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
+import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
 
@@ -48,10 +49,13 @@ export type PlaybackSettingsPanelProps = {
   onToggleSwipe?: () => void;
   canEpisodes?: boolean;
   onOpenEpisodes?: () => void;
+  canLines?: boolean;
+  onOpenLines?: () => void;
   onReplay?: () => void;
   fs?: boolean;
   fullscreenHidden?: boolean;
   onToggleFullscreen?: () => void;
+  onOpenHandoff?: () => void;
   onClose: () => void;
 };
 
@@ -64,14 +68,15 @@ export function PlaybackSettingsPanel({
   canComments = false, onOpenComments,
   canSwipeEpisode = false, swipeEp = false, onToggleSwipe,
   canEpisodes = false, onOpenEpisodes,
+  canLines = false, onOpenLines,
   onReplay, fs = false, fullscreenHidden = false, onToggleFullscreen,
-  onClose,
+  onOpenHandoff, onClose,
 }: PlaybackSettingsPanelProps) {
   const tiles: QuickTile[] = [];
   if (hasMedia && onToggleMuted) {
     tiles.push({
       id: "mute",
-      label: muted ? tr("取消静音") : tr("静音"),
+      label: muted ? tr("feed.unmute") : tr("common.mute"),
       icon: muted ? <IVolMute size={18} /> : <IVol size={18} />,
       active: muted,
       toggle: true,
@@ -82,7 +87,7 @@ export function PlaybackSettingsPanel({
   if (hasMedia && !playbackDisabled && onLock) {
     tiles.push({
       id: "lockControls",
-      label: tr("锁定屏幕"),
+      label: tr("feed.lockScreen"),
       icon: <ILockF size={18} />,
       onClick: onLock,
     });
@@ -90,7 +95,7 @@ export function PlaybackSettingsPanel({
   if (onFav) {
     tiles.push({
       id: "favorite",
-      label: collected ? tr("已收藏") : tr("收藏"),
+      label: collected ? tr("feed.savedToFavorites") : tr("common.favorites"),
       icon: collected ? <IStarF size={18} /> : <IStar size={18} />,
       active: collected,
       tone: "gold",
@@ -103,8 +108,8 @@ export function PlaybackSettingsPanel({
   if (onLike) {
     tiles.push({
       id: "like",
-      label: liked ? tr("已赞") : tr("点赞"),
-      ariaLabel: tr("点赞"),
+      label: liked ? tr("feed.liked") : tr("common.likes"),
+      ariaLabel: tr("common.likes"),
       icon: liked ? <IHeartF size={18} /> : <IHeart size={18} />,
       active: liked,
       tone: "like",
@@ -117,7 +122,7 @@ export function PlaybackSettingsPanel({
   if (canComments && onOpenComments) {
     tiles.push({
       id: "comments",
-      label: tr("评论"),
+      label: tr("common.comments"),
       icon: <IComment size={18} />,
       onClick: onOpenComments,
     });
@@ -125,8 +130,8 @@ export function PlaybackSettingsPanel({
   if (canSwipeEpisode && onToggleSwipe) {
     tiles.push({
       id: "swipeEpisode",
-      label: tr("划切集"),
-      ariaLabel: swipeEp ? tr("关闭上下划切集") : tr("开启上下划切集"),
+      label: tr("feed.swipeEp"),
+      ariaLabel: swipeEp ? tr("feed.disableEpisodeSwipe") : tr("feed.enableEpisodeSwipe"),
       icon: <IVertSwap size={18} />,
       active: swipeEp,
       toggle: true,
@@ -137,15 +142,23 @@ export function PlaybackSettingsPanel({
   if (canEpisodes && onOpenEpisodes) {
     tiles.push({
       id: "episodePicker",
-      label: tr("选集"),
+      label: tr("common.episodes"),
       icon: <IList size={18} />,
       onClick: onOpenEpisodes,
+    });
+  }
+  if (canLines && onOpenLines) {
+    tiles.push({
+      id: "lines",
+      label: tr("common.switchLine"),
+      icon: <IGlobe size={18} />,
+      onClick: onOpenLines,
     });
   }
   if (hasMedia && !playbackDisabled && onReplay) {
     tiles.push({
       id: "replay",
-      label: tr("重播本集"),
+      label: tr("feed.replayEpisode"),
       icon: <IRefresh size={18} />,
       onClick: onReplay,
     });
@@ -153,20 +166,20 @@ export function PlaybackSettingsPanel({
   if (fullscreenHidden && hasMedia && !playbackDisabled && onToggleFullscreen) {
     tiles.push({
       id: "fullscreen",
-      label: fs ? tr("退出全屏") : tr("全屏"),
+      label: fs ? tr("feed.exitFullscreen") : tr("common.fullscreen"),
       icon: fs ? <ICompress size={18} /> : <IExpand size={18} />,
       onClick: onToggleFullscreen,
     });
   }
 
-  return <div className="playback-settings-sheet">
+  return <div className="playback-settings-sheet" data-sheet-body="">
     <header className="playback-settings-header">
-      <h2>{tr("播放设置")}</h2>
-      <Button aria-label={tr("关闭播放设置")} className="ios-icon-button" onClick={onClose}><IClose size={18} /></Button>
+      <h2>{tr("feed.playbackSettings")}</h2>
+      <Button aria-label={tr("feed.closePlaybackSettings")} className="ios-icon-button" onClick={onClose}><IClose size={18} /></Button>
     </header>
     <div className="playback-settings-list">
       {tiles.length > 0 && (
-        <div className="playback-quick-grid" role="group" aria-label={tr("快捷操作")}>
+        <div className="playback-quick-grid" data-tile-count={tiles.length} role="group" aria-label={tr("feed.quickActions")}>
           {tiles.map(tile => (
             <Button
               key={tile.id}
@@ -189,36 +202,49 @@ export function PlaybackSettingsPanel({
         <Surface className="ios-setting-group playback-settings-group">
           <div className="ios-settings-row playback-setting-row">
             <span className="ios-setting-icon"><IBoltF size={16} /></span>
-            <div className="flex-1 min-w-0">
-              <div className="text-[14px] text-on">{tr("优先高清")}</div>
-              <div className="text-[12px] text-mut">{tr("开启后默认高清，关闭后默认标清")}</div>
+            <div className="playback-setting-copy flex-1 min-w-0">
+              <div className="playback-setting-title text-[14px] text-on">{tr("feed.preferHd")}</div>
+              <div className="playback-setting-desc text-[12px] text-mut">{tr("feed.preferHdWhenEnabledDefaultTo")}</div>
             </div>
-            <Toggle desktop on={preferHevc} onChange={onPreferHevc} label={tr("优先高清")} />
+            <Toggle desktop on={preferHevc} onChange={onPreferHevc} label={tr("feed.preferHd")} />
           </div>
           {showPortraitFit && (
-            <div className="ios-settings-row playback-setting-row">
+            <div className="ios-settings-row playback-setting-row playback-setting-fit-row">
               <span className="ios-setting-icon"><IExpand size={16} /></span>
-              <div className="flex-1 min-w-0">
-                <div className="text-[14px] text-on">{tr("画面尺寸")}</div>
-                <div className="text-[12px] text-mut">{tr("竖屏观看横版视频时生效（全屏除外）")}</div>
+              <div className="playback-setting-copy flex-1 min-w-0">
+                <div className="playback-setting-title text-[14px] text-on">{tr("feed.aspectFit")}</div>
+                <div className="playback-setting-desc text-[12px] text-mut">{tr("feed.appliesToLandscapeVideosViewedIn")}</div>
               </div>
-              <SegmentedControl className="playback-setting-size" aria-label={tr("画面尺寸")} activeIndex={portraitFit === "contain" ? 0 : 1}>
-                <Button aria-pressed={portraitFit === "contain"} onClick={() => onPortraitFit("contain")}>{tr("适应")}</Button>
-                <Button aria-pressed={portraitFit === "cover"} onClick={() => onPortraitFit("cover")}>{tr("铺满")}</Button>
+              <SegmentedControl className="playback-setting-size" aria-label={tr("feed.aspectFit")} activeIndex={portraitFit === "contain" ? 0 : 1}>
+                <Button aria-pressed={portraitFit === "contain"} onClick={() => onPortraitFit("contain")}>{tr("feed.fit")}</Button>
+                <Button aria-pressed={portraitFit === "cover"} onClick={() => onPortraitFit("cover")}>{tr("feed.fill")}</Button>
               </SegmentedControl>
             </div>
           )}
           <div className="ios-settings-row playback-setting-row playback-setting-rate-row">
             <span className="ios-setting-icon"><IClock size={16} /></span>
-            <div className="flex-1 min-w-0">
-              <div className="text-[14px] text-on">{tr("倍速")}</div>
-              <div className="text-[12px] text-mut">{tr("立即应用到当前视频")}</div>
+            <div className="playback-setting-copy flex-1 min-w-0">
+              <div className="playback-setting-title text-[14px] text-on">{tr("common.speed")}</div>
             </div>
-            <SegmentedControl className="playback-setting-rates" aria-label={tr("播放倍速")} activeIndex={RATES.indexOf(rate as (typeof RATES)[number])}>
-              {RATES.map(value => <Button key={value} aria-pressed={rate === value} aria-label={tr("倍速 {0} 倍", value)} onClick={() => onRate(value)}>{value}×</Button>)}
-            </SegmentedControl>
+            <div className="playback-setting-rates scroll-x" role="group" aria-label={tr("feed.playbackSpeed")}>
+              <div className="ios-segmented-items playback-rate-pills">
+                {RATES.map(value => (
+                  <Button key={value} type="button"
+                    className={`playback-rate-pill pressable${rate === value ? " is-active" : ""}`}
+                    aria-pressed={rate === value} aria-label={tr("feed.speedX", value)} onClick={() => onRate(value)}>
+                    {value}×
+                  </Button>
+                ))}
+              </div>
+            </div>
           </div>
         </Surface>
+      )}
+      {onOpenHandoff && (
+        <Button type="button" onClick={onOpenHandoff} className="playback-handoff-btn pressable">
+          <LanHandoffIcon size={16} />
+          <span>{tr("lan.handoffTitle")}</span>
+        </Button>
       )}
     </div>
   </div>;

@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { api } from "../shared/api/api";
-import { formatSourceImportError } from "../shared/api/errorFormat";
-import { N_, tr, useLocale } from "../shared/i18n";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, fmtTime } from "../shared/api/api";
+import { formatSourceImportError, formatUserError } from "../shared/api/errorFormat";
+import { N_, tr, trDynamic, useLocale } from "../shared/i18n";
+import type { LanHandoffPayload } from "../shared/lan/types";
 import { exitApp } from "../shared/lib/appLifecycle";
-import { IHome, IGrid, ISearch, IStar, ISettings, Logo } from "../shared/ui/icons";
+import { runBack } from "../shared/lib/back";
+import QuickLanguageBar from "../shared/ui/QuickLanguageBar";
+import { IHome, IGrid, ISearch, IStar, ISettings, ILayers, IChevronDown, Logo } from "../shared/ui/icons";
 import { useContentPreferences } from "../shared/model/contentPreferences";
-import { contentKey, type TvContent } from "./model";
-import { useTv } from "./TvProvider";
-import { rememberFocus, restoreFocus, useRemoteScope } from "./remote";
+import { contentKey, type TvContent, type TvProgress } from "./model";
+import { useTvActions, useTvFavorite, useTvLibraryEntry, useTvSource } from "./TvProvider";
+import { focusContent, registerRemoteInterceptor, rememberFocus, restoreFocus, subscribeRemoteActivity, useRemoteScope } from "./remote";
 import { indexMetadata, setCatalogPaused } from "./search/catalog";
 import { saveContent } from "./library";
 import { setPlaybackPreferences, usePlaybackPreferences } from "./preferences";
@@ -20,13 +23,15 @@ import LibraryPage from "./LibraryPage";
 import SettingsPage from "./SettingsPage";
 import DetailPage from "./DetailPage";
 import PlayerPage from "./PlayerPage";
-import TvLanPushPanel from "./TvLanPushPanel";
+import TvLanInterconnect from "./TvLanInterconnect";
 import TvSourceSwitcher from "./TvSourceSwitcher";
-import { TvModal, TvStatus } from "./ui";
+import { TvModal, TvStatus, TvTabActiveContext } from "./ui";
 import { useLongPress } from "../shared/ui/hooks/useLongPress";
 import OledBurnInGuard from "../shared/ui/OledBurnInGuard";
 import TvErrorBoundary from "./TvErrorBoundary";
 import { usePendingDeepLink } from "../shared/lib/deepLink";
+import { notifySourceChanged } from "../shared/lib/sourceEvents";
+import { LiveSourceTransferProgress } from "../shared/ui/SourceTransferProgressCard";
 import {
   buildDemoOfflinePackageJson,
   DEMO_OFFLINE_SOURCE_ID,
@@ -35,10 +40,103 @@ import {
 } from "../shared/lib/demoSource";
 type Tab = "home"|"browse"|"search"|"library"|"settings";
 type Route = {kind:"detail";content:TvContent}|{kind:"player";content:TvContent;part:string;seconds:number};
-const nav = [{id:"home",label:N_("首页"),Icon:IHome},{id:"browse",label:N_("浏览"),Icon:IGrid},{id:"search",label:N_("搜索"),Icon:ISearch},{id:"library",label:N_("片库"),Icon:IStar},{id:"settings",label:N_("设置"),Icon:ISettings}] as const;
+const nav = [{id:"home",label:N_("nav.home"),Icon:IHome},{id:"browse",label:N_("tv.browse"),Icon:IGrid},{id:"search",label:N_("common.search"),Icon:ISearch},{id:"library",label:N_("tv.library"),Icon:IStar},{id:"settings",label:N_("nav.settings"),Icon:ISettings}] as const;
+const registerOledWake = (onWake: () => boolean) => registerRemoteInterceptor(() => onWake());
+function TvLaunchLanguageBar({ suppressed }: { suppressed: boolean }) {
+  useRemoteScope({
+    id: "locale-picker",
+    priority: 100,
+    onKey: (key) => (key === "back" ? runBack() : false),
+  });
+  return <QuickLanguageBar surface="tv-launch" tv suppressed={suppressed} />;
+}
+function DetailRoute({
+  content,
+  sourceKey,
+  onFavorite,
+  onBack,
+  onMetadata,
+  onPlay,
+}: {
+  content: TvContent;
+  sourceKey: string;
+  onFavorite: (content: TvContent) => Promise<void>;
+  onBack: () => void;
+  onMetadata: (content: TvContent) => void;
+  onPlay: (content: TvContent, part: string, seconds?: number) => void;
+}) {
+  const entry = useTvLibraryEntry(contentKey(content));
+  return (
+    <DetailPage
+      content={content}
+      sourceKey={sourceKey}
+      progress={entry?.progress}
+      favorite={!!entry?.favorite}
+      onFavorite={onFavorite}
+      onBack={onBack}
+      onMetadata={onMetadata}
+      onPlay={onPlay}
+    />
+  );
+}
+
+function PlayerRoute({
+  content,
+  sourceKey,
+  preferDirect,
+  part,
+  resumeSeconds,
+  rate,
+  quality,
+  autoNext,
+  skipIntroSecs,
+  skipOutroSecs,
+  onFavorite,
+  onProgress,
+  onMetadata,
+  onBack,
+}: {
+  content: TvContent;
+  sourceKey: string;
+  preferDirect: boolean;
+  part: string;
+  resumeSeconds: number;
+  rate: number;
+  quality: "main" | "hevc";
+  autoNext: boolean;
+  skipIntroSecs: number;
+  skipOutroSecs: number;
+  onFavorite: (content: TvContent) => Promise<void>;
+  onProgress: (progress: TvProgress, options?: { flushPeer?: boolean }) => Promise<void>;
+  onMetadata: (content: TvContent) => void;
+  onBack: () => void;
+}) {
+  const favorite = useTvFavorite(contentKey(content));
+  return (
+    <PlayerPage
+      content={content}
+      sourceKey={sourceKey}
+      preferDirect={preferDirect}
+      part={part}
+      resumeSeconds={resumeSeconds}
+      favorite={favorite}
+      rate={rate}
+      quality={quality}
+      autoNext={autoNext}
+      skipIntroSecs={skipIntroSecs}
+      skipOutroSecs={skipOutroSecs}
+      onPreferencesChange={setPlaybackPreferences}
+      onFavorite={onFavorite}
+      onProgress={onProgress}
+      onMetadata={onMetadata}
+      onBack={onBack}
+    />
+  );
+}
+
 export default function TvApp(){
   useLocale();
-  const tv=useTv(),prefs=useContentPreferences(),playback=usePlaybackPreferences(),hasUpdate=useTvHasUpdate();
+  const tv=useTvSource(),actions=useTvActions(),prefs=useContentPreferences(),playback=usePlaybackPreferences(),hasUpdate=useTvHasUpdate();
   const [tab,setTab]=useState<Tab>("home"),[visited,setVisited]=useState<Tab[]>(["home"]),[stack,setStack]=useState<Route[]>([]);
   const [deepLink,clearDeepLink]=usePendingDeepLink();
   const [deepBusy,setDeepBusy]=useState(false);
@@ -47,12 +145,34 @@ export default function TvApp(){
   const [demoErr,setDemoErr]=useState("");
   const [sourceSwitcherOpen,setSourceSwitcherOpen]=useState(false);
   const [settingsGroupRequest,setSettingsGroupRequest]=useState<{group:string;seq:number}|null>(null);
+  const [handoffBusy,setHandoffBusy]=useState(false);
+  const [handoffErr,setHandoffErr]=useState("");
+  const pendingHandoffRef=useRef<LanHandoffPayload|null>(null);
   const navHomeRef=useRef<HTMLButtonElement|null>(null);
-  const { sourceState, activeSource, refreshSourceState } = tv;
+  const { sourceState, activeSource, incomingHandoff } = tv;
+  const { refreshSourceState, clearIncomingHandoff } = actions;
   const sourceSwitchAvailable=sourceState!==null&&sourceState!=="unsupported";
   const needsSource=sourceState!==null&&sourceState!=="unsupported"&&!activeSource;
   const demoActive=!needsSource&&isDemoOfflineSource(activeSource);
   const allowPlayback=!activeSource||hasPlaybackCapability(activeSource.capabilities);
+  const openHandoffRoute=(payload:LanHandoffPayload,canPlay:boolean)=>{
+    const content:TvContent={
+      id:payload.id,
+      kind:payload.kind,
+      title:payload.title?.trim()||`${payload.id}`,
+      cover:"",
+      tags:[],
+      hot:0,
+      metadataState:"missing",
+    };
+    const ep=payload.kind==="video"&&payload.ep&&payload.ep>0?String(Math.floor(payload.ep)):null;
+    const secs=payload.positionSecs&&payload.positionSecs>0?Math.floor(payload.positionSecs):0;
+    if(canPlay&&ep){
+      setStack([{kind:"detail",content},{kind:"player",content,part:ep,seconds:secs}]);
+    }else{
+      setStack([{kind:"detail",content}]);
+    }
+  };
   const enabledNav=useMemo(()=>nav.filter(({id})=>{
     if(!activeSource)return true;
     const c=activeSource.capabilities;
@@ -65,7 +185,12 @@ export default function TvApp(){
   const prevSourceId=useRef<string|null>(null);
   useEffect(()=>{
     const nextId=activeSource?.id??null;
-    if((prevSourceId.current!==null&&prevSourceId.current!==nextId)||needsSource){
+    if(pendingHandoffRef.current&&nextId&&pendingHandoffRef.current.sourceId===nextId){
+      const queued=pendingHandoffRef.current;
+      pendingHandoffRef.current=null;
+      const canPlay=!activeSource||hasPlaybackCapability(activeSource.capabilities);
+      openHandoffRoute(queued,canPlay);
+    }else if((prevSourceId.current!==null&&prevSourceId.current!==nextId)||needsSource){
       setStack([]);
     }
     if(prevSourceId.current!==nextId){
@@ -81,24 +206,30 @@ export default function TvApp(){
   },[enabledNav,tab,defaultTab]);
   const current=stack[stack.length-1],playing=current?.kind==="player";
   const page=current?`${current.kind}:${contentKey(current.content)}`:tab;
-  useEffect(()=>{setCatalogPaused(playing);return()=>setCatalogPaused(false);},[playing]);
+  const searchActive=!needsSource&&!current&&tab==="search";
+  useEffect(()=>{setCatalogPaused(!searchActive);return()=>setCatalogPaused(true);},[searchActive]);
   const updateReady=tv.ready&&sourceState!==null;
   useEffect(()=>{
     if(updateReady)return watchUpdateChecks(()=>checkTvUpdate(false));
   },[updateReady]);
+  const bootScrollResetDone=useRef(false);
   useEffect(()=>{
-    if(!tv.ready||sourceState===null)return;
-    // Clear a restored WebView scroll so the first page opens on its heading.
+    if(bootScrollResetDone.current||!tv.ready||sourceState===null)return;
+    bootScrollResetDone.current=true;
+    // Clear a restored WebView scroll once on boot so the first page opens on its heading.
     const reset=()=>document.querySelectorAll<HTMLElement>(".tv-page-scroll").forEach(element=>{element.scrollTop=0;element.scrollLeft=0;});
     reset();const frame=requestAnimationFrame(reset);return()=>cancelAnimationFrame(frame);
   },[tv.ready,sourceState]);
   useEffect(()=>{restoreFocus(page);},[page,tv.ready]);
-  const back=()=>{
-    rememberFocus(page);
-    if(stack.length){setStack(s=>s.slice(0,-1));return;}
-    if(tab!==defaultTab){setTab(defaultTab);return;}
+  const pageRef=useRef(page);pageRef.current=page;
+  const navRef=useRef({tab,stackLen:stack.length,defaultTab,source:tv.source,allowPlayback});
+  navRef.current={tab,stackLen:stack.length,defaultTab,source:tv.source,allowPlayback};
+  const back=useCallback(()=>{
+    rememberFocus(pageRef.current);
+    if(navRef.current.stackLen){setStack(s=>s.slice(0,-1));return;}
+    if(navRef.current.tab!==navRef.current.defaultTab){setTab(navRef.current.defaultTab);return;}
     void exitApp().catch(() => {});
-  };
+  },[]);
   useEffect(()=>{
     if(!sourceSwitchAvailable||playing)return;
     const onLongPress=(event:Event)=>{
@@ -114,26 +245,36 @@ export default function TvApp(){
     allowKeyboardMenu:true,
   });
   useRemoteScope({id:"app",priority:0,onKey:key=>{
-    if(key==="back"){back();return true;}
-    if(key==="menu"&&!playing&&!sourceSwitcherOpen&&sourceSwitchAvailable&&document.activeElement?.getAttribute("data-tv-focus")==="nav-home"){
+    if(key==="back"){
+      const active=document.activeElement as HTMLElement|null;
+      if(!current&&active?.closest(".tv-sidebar")&&focusContent(page))return true;
+      back();return true;
+    }
+    if(key==="menu"&&!playing&&!sourceSwitcherOpen&&sourceSwitchAvailable){
       setSourceSwitcherOpen(true);
       return true;
     }
   }});
-  const open=(content:TvContent)=>{rememberFocus(page);setStack(s=>[...s,{kind:"detail",content}]);};
-  const navigate=(next:Tab)=>{rememberFocus(page);setTab(next);setVisited(v=>v.includes(next)?v:[...v,next]);setStack([]);};
-  const metadata=(content:TvContent)=>{void indexMetadata(tv.source,[content]).catch(()=>{});void saveContent(content).catch(()=>{});};
-  const entry=current?tv.library.find(item=>item.key===contentKey(current.content)):undefined;
+  const open=useCallback((content:TvContent)=>{rememberFocus(pageRef.current);setStack(s=>[...s,{kind:"detail",content}]);},[]);
+  const navigate=useCallback((next:Tab)=>{
+    if(next===navRef.current.tab&&navRef.current.stackLen===0){focusContent(pageRef.current);return;}
+    rememberFocus(pageRef.current);setTab(next);setVisited(v=>v.includes(next)?v:[...v,next]);setStack([]);
+  },[]);
+  const goHome=useCallback(()=>{navigate("home");},[navigate]);
+  const metadata=useCallback((content:TvContent)=>{void indexMetadata(navRef.current.source,[content]).catch(()=>{});void saveContent(content).catch(()=>{});},[]);
+  const playFromDetail=useCallback((content:TvContent,part:string,seconds=0)=>{
+    if(!navRef.current.allowPlayback)return;
+    rememberFocus(pageRef.current);
+    setStack(s=>[...s,{kind:"player",content,part,seconds}]);
+  },[]);
   const tryDemoOffline=async()=>{
     if(demoBusy)return;
     setDemoBusy(true);setDemoErr("");
     try{
       await api.sourceImport(buildDemoOfflinePackageJson(),true);
-      window.dispatchEvent(new Event("hg:line-changed"));
-      window.dispatchEvent(new Event("hg:source-changed"));
-      refreshSourceState();
+      notifySourceChanged();
     }catch(e){
-      setDemoErr(e instanceof Error?e.message:String(e));
+      setDemoErr(formatUserError(e,N_("common.failed")));
     }finally{
       setDemoBusy(false);
     }
@@ -142,61 +283,181 @@ export default function TvApp(){
     if(demoBusy)return;
     setDemoBusy(true);setDemoErr("");
     try{
-      await api.sourceRemove(DEMO_OFFLINE_SOURCE_ID);
-      window.dispatchEvent(new Event("hg:line-changed"));
-      window.dispatchEvent(new Event("hg:source-changed"));
-      refreshSourceState();
+      const next=await api.sourceRemove(DEMO_OFFLINE_SOURCE_ID);
+      notifySourceChanged(next);
     }catch(e){
-      setDemoErr(e instanceof Error?e.message:String(e));
+      setDemoErr(formatUserError(e,N_("common.failed")));
     }finally{
       setDemoBusy(false);
     }
   };
   const globalNotice=tv.error||prefs.storageError||(!needsSource?demoErr:"");
-  if(!tv.ready||sourceState===null)return <main className="tv-boot-status"><h1>{tr("正在准备本地片库")}</h1><TvStatus busy={!tv.error} error={tv.error} onRetry={tv.retry}/></main>;
+  const installedCount=sourceState&&sourceState!=="unsupported"?sourceState.sources.length:0;
+  if(!tv.ready||sourceState===null)return <main className="tv-boot-status"><h1>{tr("tv.preparingLocalLibrary")}</h1><TvStatus busy={!tv.error} error={tv.error} onRetry={actions.retry}/></main>;
   return <div className="tv-app">
-    {!playing&&<nav className="tv-sidebar" aria-label={tr("主导航")} data-tv-region="navigation" data-tv-columns="1"><div className="tv-brand"><Logo size={32}/><span>HGhubX <small>TV</small></span></div>{enabledNav.map(({id,label,Icon})=>{const labelText=tr(label);return <button key={id} ref={id==="home"?navHomeRef:undefined} data-tv-focus={`nav-${id}`} data-tv-long-press={id==="home"&&sourceSwitchAvailable?"true":undefined} className={id==="settings"?"tv-nav-settings":""} aria-label={id==="settings"&&hasUpdate?tr("{0}（有新版本）",labelText):labelText} title={id==="home"&&sourceSwitchAvailable?tr("长按或按菜单键切换视频源"):undefined} aria-current={!current&&tab===id?"page":undefined} {...(id==="home"?homeLongPress.bind:{})} onClick={event=>{if(id==="home"&&homeLongPress.consumeSuppressedClick(event))return;navigate(id);}}><Icon size={26}/><span>{labelText}</span>{id==="settings"&&hasUpdate&&<em className="tv-update-dot" aria-hidden="true"/>}</button>;})}</nav>}
+    {!current&&<nav className="tv-sidebar" aria-label={tr("app.mainNavigation")} data-tv-region="navigation" data-tv-columns="1"><div className="tv-brand"><Logo size={32}/><span>HGhubX <small>TV</small></span></div>{enabledNav.map(({id,label,Icon})=>{const labelText=tr(label);const disabledNav=needsSource&&id!=="settings";const navClass=id==="settings"?"tv-nav-settings":undefined;return <button key={id} ref={id==="home"?navHomeRef:undefined} data-tv-focus={`nav-${id}`} data-tv-long-press={id==="home"&&sourceSwitchAvailable&&!disabledNav?"true":undefined} disabled={disabledNav} className={navClass} aria-label={id==="settings"&&hasUpdate?tr("tv.updateAvailable",labelText):labelText} title={id==="home"&&sourceSwitchAvailable&&!disabledNav?tr("tv.longPressOrPressMenuTo"):undefined} aria-current={tab===id&&!disabledNav?"page":undefined} {...(id==="home"&&!disabledNav?homeLongPress.bind:{})} onClick={event=>{if(disabledNav)return;if(id==="home"&&homeLongPress.consumeSuppressedClick(event))return;navigate(id);}}><Icon size={26}/><span>{labelText}</span>{id==="settings"&&hasUpdate&&<em className="tv-update-dot" aria-hidden="true"/>}</button>;})}</nav>}
+    {!current&&<div className="tv-sidebar-scrim" aria-hidden="true"/>}
     <main className={`tv-main-area${demoActive&&!current?" is-demo-active":""}`} hidden={!!current}>
       {demoActive&&!current&&tab!=="settings"&&(
         <div className="tv-demo-banner" role="status" data-tv-region="demo-banner" data-tv-columns="1">
-          <span>{tr("离线示例源")}</span>
+          <span>{tr("source.offlineDemo")}</span>
           <button data-tv-focus="demo-remove" disabled={demoBusy} onClick={()=>void removeDemoOffline()}>
-            {demoBusy?tr("移除中…"):tr("移除示例源")}
+            {demoBusy?tr("tv.removing"):tr("source.removeDemo")}
           </button>
         </div>
       )}
       {needsSource&&tab!=="settings"?(
         <div className="tv-page-scroll tv-source-empty" data-tv-scroll-id="page-source-empty">
-          <div className="tv-connect-hero">
-            <h1 className="tv-connect-hero-head">{tr("导入视频源")}</h1>
-            <TvLanPushPanel onImported={refreshSourceState} />
-            <div className="tv-demo-entry" data-tv-region="source-demo" data-tv-columns="1">
-              <button data-tv-focus="source-try-demo" disabled={demoBusy} onClick={()=>void tryDemoOffline()}>
-                {demoBusy?tr("载入中…"):tr("试用离线示例源")}
-              </button>
+          <div className="tv-connect-hero tv-lan-hero">
+            <h1 className="tv-connect-hero-head">{tr("common.importSource")}</h1>
+            {!current && <TvLanInterconnect compact onImported={refreshSourceState} />}
+            <div className="tv-demo-entry">
+              <div className="tv-demo-entry-body">
+                <p>{tr("tv.demoSourceDesc")}</p>
+              </div>
+              <div className="tv-demo-entry-actions" data-tv-region="source-demo" data-tv-columns={installedCount>0?"2":"1"}>
+                {installedCount>0&&(
+                  <button data-tv-focus="source-enable-installed" disabled={demoBusy} onClick={()=>setSourceSwitcherOpen(true)}>
+                    {tr("tv.enableInstalledSource")}
+                  </button>
+                )}
+                <button data-tv-focus="source-try-demo" disabled={demoBusy} onClick={()=>void tryDemoOffline()}>
+                  {demoBusy?tr("tv.loadingPending"):tr("source.tryOfflineDemoSource")}
+                </button>
+              </div>
             </div>
             {demoErr&&<p role="alert" className="tv-lan-error">{demoErr}</p>}
           </div>
         </div>
       ):visited.filter(name=>enabledNav.some(item=>item.id===name)).map(name=><div key={name} hidden={tab!==name} className="tv-page-scroll" data-tv-scroll-id={`page-${name}`}>
+        {name!=="settings"&&sourceSwitchAvailable&&activeSource&&(
+          <nav className="tv-top-source-bar" aria-label={tr("common.switchSource")} data-tv-region={`top-source-${name}`} data-tv-columns="1">
+            <button
+              type="button"
+              className="tv-source-pill"
+              data-tv-focus="nav-source"
+              aria-label={`${tr("common.switchSource")}: ${activeSource.name}`}
+              onClick={()=>setSourceSwitcherOpen(true)}
+            >
+              <ILayers size={18}/>
+              <span>{activeSource.name}</span>
+              <IChevronDown size={16}/>
+            </button>
+          </nav>
+        )}
         <TvErrorBoundary name={`tv-tab:${name}`} resetKeys={[name,tv.sourceKey]} onHome={name!==defaultTab?()=>navigate(defaultTab):undefined}>
-          {name==="home"&&<HomePage active={tab==="home"&&!current} onOpen={open}/>}{name==="browse"&&<BrowsePage active={tab==="browse"&&!current} onOpen={open}/>}{name==="search"&&<SearchPage key={tv.sourceKey} source={tv.source} paused={playing||tab!=="search"||!!current} allowVideos={!activeSource||activeSource.capabilities.home} allowPosts={!activeSource||activeSource.capabilities.posts} onOpen={open}/>}{name==="library"&&<LibraryPage active={tab==="library"&&!current} onOpen={open}/>}{name==="settings"&&<SettingsPage requestedGroup={settingsGroupRequest}/>}
+          <TvTabActiveContext.Provider value={tab===name&&!current}>
+            {name==="home"&&<HomePage active={tab==="home"&&!current} onOpen={open}/>}{name==="browse"&&<BrowsePage active={tab==="browse"&&!current} onOpen={open}/>}{name==="search"&&<SearchPage key={tv.sourceKey} source={tv.source} paused={playing||tab!=="search"||!!current} allowVideos={!activeSource||activeSource.capabilities.home} allowPosts={!activeSource||activeSource.capabilities.posts} onOpen={open}/>}{name==="library"&&<LibraryPage active={tab==="library"&&!current} onOpen={open} onGoHome={goHome}/>}{name==="settings"&&<SettingsPage active={tab==="settings"&&!current} requestedGroup={settingsGroupRequest}/>}
+          </TvTabActiveContext.Provider>
         </TvErrorBoundary>
       </div>)}
     </main>
-    {current?.kind==="detail"&&<div className="tv-detail-route" data-tv-scroll-id={page}><TvErrorBoundary name="tv-detail" modal resetKeys={[page,tv.sourceKey]} onBack={back} onHome={()=>setStack([])}><DetailPage key={contentKey(current.content)} content={current.content} sourceKey={tv.sourceKey} progress={entry?.progress} favorite={!!entry?.favorite} onFavorite={tv.toggleFavorite} onBack={back} onMetadata={metadata} onPlay={(content,part,seconds=0)=>{if(!allowPlayback)return;rememberFocus(page);setStack(s=>[...s,{kind:"player",content,part,seconds}]);}}/></TvErrorBoundary></div>}
-    {current?.kind==="player"&&<TvErrorBoundary name="tv-player" modal resetKeys={[page,tv.sourceKey]} onBack={back} onHome={()=>setStack([])}><PlayerPage key={contentKey(current.content)} content={current.content} sourceKey={tv.sourceKey} preferDirect={Boolean(activeSource?.capabilities.playback.mp4&&!activeSource?.capabilities.playback.hls)} part={current.part} resumeSeconds={current.seconds} favorite={!!entry?.favorite} rate={playback.rate} quality={playback.quality} autoNext={playback.autoplayNext} skipIntroSecs={playback.skipIntroSecs} skipOutroSecs={playback.skipOutroSecs} onPreferencesChange={setPlaybackPreferences} onFavorite={tv.toggleFavorite} onProgress={tv.progress} onMetadata={metadata} onBack={back}/></TvErrorBoundary>}
+    {current?.kind==="detail"&&<main className="tv-detail-route" data-tv-scroll-id={page}><TvErrorBoundary name="tv-detail" modal resetKeys={[page,tv.sourceKey]} onBack={back} onHome={()=>setStack([])}><DetailRoute key={contentKey(current.content)} content={current.content} sourceKey={tv.sourceKey} onFavorite={actions.toggleFavorite} onBack={back} onMetadata={metadata} onPlay={playFromDetail}/></TvErrorBoundary></main>}
+    {current?.kind==="player"&&<main className="w-full h-full"><TvErrorBoundary name="tv-player" modal resetKeys={[page,tv.sourceKey]} onBack={back} onHome={()=>setStack([])}><PlayerRoute key={contentKey(current.content)} content={current.content} sourceKey={tv.sourceKey} preferDirect={Boolean(activeSource?.capabilities.playback.mp4&&!activeSource?.capabilities.playback.hls)} part={current.part} resumeSeconds={current.seconds} rate={playback.rate} quality={playback.quality} autoNext={playback.autoplayNext} skipIntroSecs={playback.skipIntroSecs} skipOutroSecs={playback.skipOutroSecs} onFavorite={actions.toggleFavorite} onProgress={actions.progress} onMetadata={metadata} onBack={back}/></TvErrorBoundary></main>}
     {globalNotice&&<div className="tv-notice" role="alert">{globalNotice}</div>}
     {tv.syncNotice&&<div className="tv-sync-toast" role="status">{tv.syncNotice}</div>}
-    {sourceSwitcherOpen&&sourceSwitchAvailable&&<TvSourceSwitcher onClose={()=>setSourceSwitcherOpen(false)} onManage={()=>{setSourceSwitcherOpen(false);setSettingsGroupRequest(prev=>({group:"视频源",seq:(prev?.seq??0)+1}));navigate("settings");}}/>}
-    {deepLink&&<TvModal id="tv-deep-link" title={tr("导入视频源")} onClose={()=>{if(!deepBusy){setDeepErr("");clearDeepLink();}}}>
+    {sourceSwitcherOpen&&sourceSwitchAvailable&&<TvSourceSwitcher onClose={()=>setSourceSwitcherOpen(false)} onManage={()=>{setSourceSwitcherOpen(false);setSettingsGroupRequest(prev=>({group:"sources",seq:(prev?.seq??0)+1}));navigate("settings");}}/>}
+    {deepLink&&<TvModal id="tv-deep-link" title={tr("common.importSource")} onClose={()=>{if(!deepBusy){setDeepErr("");clearDeepLink();}}}>
       <code style={{display:"block",wordBreak:"break-all",marginBottom:14,opacity:.85}}>{deepLink}</code>
+      {deepBusy&&<div style={{marginBottom:12}}><LiveSourceTransferProgress kind="import" active={deepBusy}/></div>}
       {deepErr&&<p role="alert" style={{color:"#f87171",marginBottom:10}}>{deepErr}</p>}
       <div className="tv-options">
-        <button data-tv-focus="dl-cancel" disabled={deepBusy} onClick={()=>{setDeepErr("");clearDeepLink();}}>{tr("取消")}</button>
-        <button data-tv-focus="dl-go" disabled={deepBusy} onClick={()=>{setDeepBusy(true);setDeepErr("");void api.sourceImport(deepLink,true).then(()=>{window.dispatchEvent(new Event("hg:line-changed"));window.dispatchEvent(new Event("hg:source-changed"));clearDeepLink();}).catch(e=>setDeepErr(formatSourceImportError(e).message)).finally(()=>setDeepBusy(false));}}>{deepBusy?tr("导入中…"):tr("导入")}</button>
+        <button data-tv-focus="dl-cancel" disabled={deepBusy} onClick={()=>{setDeepErr("");clearDeepLink();}}>{tr("common.cancel")}</button>
+        <button data-tv-focus="dl-go" disabled={deepBusy} onClick={()=>{setDeepBusy(true);setDeepErr("");void api.sourceResolveImport(deepLink,true).then(res=>{if(res.kind==="subscription")throw new Error(tr("error.sourceSubscriptionNotSupportedDirect"));if(res.kind==="bundleImported"&&!res.imported.length)throw new Error(res.failed[0]?formatSourceImportError(res.failed[0].error).message:tr("common.failed"));notifySourceChanged();clearDeepLink();}).catch(e=>setDeepErr(formatSourceImportError(e).message)).finally(()=>setDeepBusy(false));}}>{deepBusy?tr("common.importing"):tr("common.import")}</button>
       </div>
     </TvModal>}
-    <OledBurnInGuard enabled={playback.oledGuard} edition="tv" dimAfterMs={120_000} />
+    {incomingHandoff&&(()=>{
+      const payload=incomingHandoff.payload;
+      const installedMatch=sourceState&&sourceState!=="unsupported"
+        ? sourceState.sources.find(s=>s.id===payload.sourceId)??null
+        : null;
+      const isSourceInstalled=incomingHandoff.sourceInstalled||Boolean(installedMatch);
+      const titleText=payload.title?.trim()||`${payload.kind==="post"?tr("common.posts"):tr("tv.details")} #${payload.id}`;
+      const metaParts:string[]=[];
+      if(payload.kind==="video"&&payload.ep&&payload.ep>0)metaParts.push(`E${Math.floor(payload.ep)}`);
+      if(payload.positionSecs&&payload.positionSecs>0)metaParts.push(fmtTime(payload.positionSecs));
+      const acceptHandoff=async()=>{
+        if(handoffBusy)return;
+        setHandoffErr("");
+        if(activeSource?.id===payload.sourceId){
+          clearIncomingHandoff();
+          openHandoffRoute(payload,allowPlayback);
+          return;
+        }
+        setHandoffBusy(true);
+        pendingHandoffRef.current=payload;
+        try{
+          const next=await api.sourceActivate(payload.sourceId);
+          notifySourceChanged(next);
+          clearIncomingHandoff();
+        }catch(e){
+          pendingHandoffRef.current=null;
+          setHandoffErr(formatUserError(e,N_("common.failed")));
+        }finally{
+          setHandoffBusy(false);
+        }
+      };
+      return <TvModal
+        id="tv-lan-handoff-incoming"
+        title={tr("lan.handoffReceived",trDynamic(incomingHandoff.fromName))}
+        compact
+        onClose={()=>{if(!handoffBusy){setHandoffErr("");clearIncomingHandoff();}}}
+      >
+        <p className="tv-lan-handoff-target">{titleText}</p>
+        {metaParts.length>0&&<p className="tv-lan-muted">{metaParts.join(" · ")}</p>}
+        {!isSourceInstalled&&<p role="status" className="tv-lan-alert">{tr("lan.handoffSourceMissing")}</p>}
+        {handoffErr&&<p role="alert" className="tv-lan-alert">{handoffErr}</p>}
+        {isSourceInstalled?(
+          <div className="tv-options tv-lan-modal-actions" data-tv-region="handoff-incoming-actions">
+            <button
+              className="tv-primary"
+              data-tv-initial=""
+              data-tv-focus="handoff-play-now"
+              disabled={handoffBusy}
+              onClick={()=>void acceptHandoff()}
+            >
+              {handoffBusy?tr("common.loadingPending"):tr("lan.handoffPlayNow")}
+            </button>
+            <button
+              data-tv-focus="handoff-dismiss"
+              disabled={handoffBusy}
+              onClick={()=>{setHandoffErr("");clearIncomingHandoff();}}
+            >
+              {tr("lan.cancel")}
+            </button>
+          </div>
+        ):(
+          <div className="tv-options tv-lan-modal-actions" data-tv-region="handoff-missing-actions">
+            <button
+              className="tv-primary"
+              data-tv-initial=""
+              data-tv-focus="handoff-go-lan"
+              onClick={()=>{
+                setHandoffErr("");
+                clearIncomingHandoff();
+                setSettingsGroupRequest(prev=>({group:"sync",seq:(prev?.seq??0)+1}));
+                navigate("settings");
+              }}
+            >
+              {tr("lan.handoffGoReceiveSource")}
+            </button>
+            <button
+              data-tv-focus="handoff-dismiss"
+              onClick={()=>{setHandoffErr("");clearIncomingHandoff();}}
+            >
+              {tr("lan.cancel")}
+            </button>
+          </div>
+        )}
+      </TvModal>;
+    })()}
+    <TvLaunchLanguageBar suppressed={!needsSource || Boolean(current) || tab === "settings" || sourceSwitcherOpen || Boolean(deepLink) || Boolean(incomingHandoff)} />
+    <OledBurnInGuard
+      enabled={playback.oledGuard}
+      edition="tv"
+      dimAfterMs={120_000}
+      subscribeActivity={subscribeRemoteActivity}
+      registerWakeInterceptor={registerOledWake}
+    />
   </div>;
 }

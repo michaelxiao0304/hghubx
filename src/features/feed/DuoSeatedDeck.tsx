@@ -3,9 +3,11 @@ import { Button, SegmentedControl } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { fmtTime } from "../../shared/api/api";
 import { PlaybackProgress, PlaybackTime, type PlaybackClock, type VideoHandle } from "../playback";
+import { nextQuickRate } from "../playback/playbackRates";
 import { IBoltF, IMore, IPauseF, IPlayF, IVol, IVolMute } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 import { DuoSeatedDeckContext } from "./fsIdle";
+import { ScrubOrFallbackTime, type ScrubPreviewStore } from "./scrubPreviewStore";
 
 export { DuoSeatedDeckContext };
 export type SeatedTab = "detail" | "episodes" | "comments" | "article";
@@ -24,7 +26,8 @@ type Props = {
   muted: boolean;
   setMuted: (v: boolean) => void;
   onOpenMore?: () => void;
-  activePct: number | null;
+  scrubPreview?: ScrubPreviewStore;
+  activePct?: number | null;
   scrubbing: boolean;
   onBarDown: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onBarMove: (e: ReactPointerEvent<HTMLDivElement>) => void;
@@ -53,7 +56,7 @@ function DeckFallback() {
 export function DuoSeatedDeck({
   topStageHeight, hingeGap,
   videoRef, barRef, playbackClock, paused, duration, effRate, setRate, onUnlockSpeed,
-  muted, setMuted, onOpenMore, activePct, scrubbing, onBarDown, onBarMove, onBarUp,
+  muted, setMuted, onOpenMore, scrubPreview, activePct = null, scrubbing, onBarDown, onBarMove, onBarUp,
   canEpisodes, canComments, canArticle = false, hasMedia = true,
   requestedTab = null, onRequestConsumed, onTabChange,
   renderDetail, renderEpisodes, renderComments, renderArticle,
@@ -65,10 +68,10 @@ export function DuoSeatedDeck({
   }, [setSeatedMounted]);
 
   const availableTabs: readonly (readonly [SeatedTab, string])[] = [
-    ...(canArticle ? ([["article", tr("图文详情")]] as const) : []),
-    ["detail", tr("详情")],
-    ...(canEpisodes ? ([["episodes", tr("选集")]] as const) : []),
-    ...(canComments ? ([["comments", tr("评论")]] as const) : []),
+    ...(canArticle ? ([["article", tr("feed.articleDetails")]] as const) : []),
+    ["detail", tr("feed.details")],
+    ...(canEpisodes ? ([["episodes", tr("common.episodes")]] as const) : []),
+    ...(canComments ? ([["comments", tr("common.comments")]] as const) : []),
   ];
   const defaultTab: SeatedTab = canArticle ? "article" : canEpisodes ? "episodes" : "detail";
   const [tab, setTab] = useState<SeatedTab>(defaultTab);
@@ -106,17 +109,19 @@ export function DuoSeatedDeck({
         <div className="shrink-0 space-y-1.5">
           {hasMedia && (
             <div className="flex items-center gap-2.5 text-[12px] text-white/75 tabular-nums">
-              {activePct !== null ? <span>{fmtTime(activePct * (duration || 0))}</span> : <PlaybackTime clock={playbackClock} duration={duration} />}
+              {scrubPreview
+                ? <ScrubOrFallbackTime previewStore={scrubPreview} duration={duration} fallback={<PlaybackTime clock={playbackClock} duration={duration} />} />
+                : (activePct !== null ? <span>{fmtTime(activePct * (duration || 0))}</span> : <PlaybackTime clock={playbackClock} duration={duration} />)}
               <div ref={barRef} data-seek-bar data-scrubbing={scrubbing || undefined}
                 className="relative flex-1 h-8 cursor-pointer"
                 style={{ touchAction: "none" }}
-                onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)}>
+                onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)} onLostPointerCapture={(e) => onBarUp(e, true)}>
                 <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-white/20 overflow-hidden">
-                  <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} className="h-full rounded-full bg-white" />
+                  <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} previewStore={scrubPreview} className="h-full rounded-full" style={{ background: "var(--dyn-video-accent, #fff)" }} />
                 </div>
-                <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} position
-                  className="absolute top-1/2 w-3.5 h-3.5 rounded-full bg-white shadow pointer-events-none"
-                  style={{ transform: "translate(-50%, -50%)" }} />
+                <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} previewStore={scrubPreview} position
+                  className="absolute top-1/2 w-3.5 h-3.5 rounded-full shadow pointer-events-none"
+                  style={{ background: "var(--dyn-video-accent, #fff)", transform: "translate(-50%, -50%)" }} />
               </div>
               <span>{fmtTime(duration)}</span>
             </div>
@@ -124,30 +129,29 @@ export function DuoSeatedDeck({
 
           <div className="duo-seated-transport">
             {hasMedia && (
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <Button type="button" aria-label={paused ? tr("播放") : tr("暂停")} onClick={() => videoRef.current?.toggle()}
+              <div className="duo-seated-actions scroll-x flex items-center gap-1.5 flex-nowrap min-w-0">
+                <Button type="button" aria-label={paused ? tr("settings.group.playback") : tr("common.pause")} onClick={() => videoRef.current?.toggle()}
                   className="duo-seated-btn pressable">
                   {paused ? <IPlayF size={15} /> : <IPauseF size={15} />}
                 </Button>
-                <Button type="button" aria-label={tr("快退 10 秒")} onClick={() => seekBy(-10)} className="duo-seated-btn pressable">-10s</Button>
-                <Button type="button" aria-label={tr("快进 10 秒")} onClick={() => seekBy(10)} className="duo-seated-btn pressable">+10s</Button>
-                <Button type="button" aria-label={tr("切换倍速，当前 {0} 倍", effRate)}
+                <Button type="button" aria-label={tr("feed.rewind10Seconds")} onClick={() => seekBy(-10)} className="duo-seated-btn pressable">-10s</Button>
+                <Button type="button" aria-label={tr("feed.forward10Seconds")} onClick={() => seekBy(10)} className="duo-seated-btn pressable">+10s</Button>
+                <Button type="button" aria-label={tr("feed.switchSpeedCurrentX", effRate)}
                   onClick={() => {
                     onUnlockSpeed();
-                    const seq = [1, 1.25, 1.5, 2];
-                    const next = seq[(seq.indexOf(effRate) + 1) % seq.length];
+                    const next = nextQuickRate(effRate);
                     setRate(next);
                     videoRef.current?.rate(next);
                   }}
                   className={`duo-seated-btn pressable ${effRate !== 1 ? "is-active" : ""}`}>
                   <IBoltF size={12} />{effRate}x
                 </Button>
-                <Button type="button" aria-label={muted ? tr("取消静音") : tr("静音")} aria-pressed={muted}
+                <Button type="button" aria-label={muted ? tr("feed.unmute") : tr("common.mute")} aria-pressed={muted}
                   onClick={() => setMuted(!muted)} className="duo-seated-btn pressable">
                   {muted ? <IVolMute size={15} /> : <IVol size={15} />}
                 </Button>
                 {onOpenMore && (
-                  <Button type="button" aria-label={tr("更多播放设置")}
+                  <Button type="button" aria-label={tr("feed.morePlaybackSettings")}
                     onClick={onOpenMore} className="duo-seated-btn pressable">
                     <IMore size={16} />
                   </Button>
@@ -155,7 +159,7 @@ export function DuoSeatedDeck({
               </div>
             )}
             {availableTabs.length > 1 && (
-              <SegmentedControl className={hasMedia ? "min-w-[164px]" : onOpenMore ? "flex-1 min-w-0" : "w-full"} aria-label={tr("剧集面板")}
+              <SegmentedControl className={hasMedia ? "min-w-[164px]" : onOpenMore ? "flex-1 min-w-0" : "w-full"} aria-label={tr("feed.episodesPanel")}
                 activeIndex={Math.max(0, availableTabs.findIndex(([k]) => k === activeTab))}>
                 {availableTabs.map(([k, label]) => (
                   <Button key={k} type="button" aria-pressed={activeTab === k} onClick={() => setTab(k)}>{label}</Button>
@@ -163,7 +167,7 @@ export function DuoSeatedDeck({
               </SegmentedControl>
             )}
             {!hasMedia && onOpenMore && (
-              <Button type="button" aria-label={tr("更多播放设置")}
+              <Button type="button" aria-label={tr("feed.morePlaybackSettings")}
                 onClick={onOpenMore} className={`duo-seated-btn pressable shrink-0${availableTabs.length <= 1 ? " ml-auto" : ""}`}>
                 <IMore size={16} />
               </Button>

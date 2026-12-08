@@ -84,6 +84,16 @@ pub(super) fn persisted_line(text: &str) -> Option<LineConfig> {
     Some(LineConfig { base, custom, source_id })
 }
 
+/// 读取已落盘 `line.json` 中的 `(base, source_id)` 绑定，供旧版单槽 `session.json` 升级迁移判定归属。
+pub fn persisted_line_binding() -> Option<(String, Option<String>)> {
+    let cfg = BASE_FILE
+        .read()
+        .ok()
+        .and_then(|f| f.as_ref().and_then(|p| std::fs::read_to_string(p).ok()))
+        .and_then(|text| persisted_line(&text))?;
+    (!cfg.base.is_empty()).then_some((cfg.base, cfg.source_id))
+}
+
 /// 启动时恢复旧线路，但本地文件本身不会授予镜像凭据权限。
 pub fn bind_base(dir: &std::path::Path) {
     network_policy::bind_security(dir);
@@ -117,7 +127,7 @@ pub(super) fn save_line(current: &mut LineConfig, next: LineConfig, path: Option
         if let Some(sid) = next.source_id.as_deref().filter(|s| !s.is_empty()) { doc["source_id"] = json!(sid); }
         std::fs::write(&temp, doc.to_string())
             .and_then(|_| std::fs::rename(&temp, path))
-            .map_err(|_| "线路保存失败，已保持原线路，请检查应用数据目录")?;
+            .map_err(|_| "error.lineSaveFailed")?;
     }
     *current = next;
     Ok(())
@@ -125,13 +135,13 @@ pub(super) fn save_line(current: &mut LineConfig, next: LineConfig, path: Option
 
 fn apply_base(url: &str, custom: bool) -> Result<String, String> {
     let next = normalize_base(url)
-        .ok_or_else(|| "线路地址无效（需要纯 HTTPS 站点地址，禁止内网）".to_string())?;
+        .ok_or_else(|| "error.lineUrlInvalid".to_string())?;
     if !custom && !crate::lines::is_fixed(&next) && !crate::lines::is_trusted_mirror(&next) {
-        return Err("线路不在固定线路或可信发布页清单中".into());
+        return Err("error.lineNotInTrustedList".into());
     }
-    let mut current = BASE.write().map_err(|_| "线路设置锁失败")?;
+    let mut current = BASE.write().map_err(|_| "error.lineSettingsLockFailed")?;
     let previous = current.base.clone();
-    let file = BASE_FILE.read().map_err(|_| "线路配置锁失败")?;
+    let file = BASE_FILE.read().map_err(|_| "error.lineConfigLockFailed")?;
     save_line(&mut current, LineConfig { base: next.clone(), custom: custom && next != DEFAULT_BASE, source_id: crate::source::active_source_id_opt() }, file.as_deref())?;
     drop(current);
     if previous != next {

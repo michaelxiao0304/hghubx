@@ -2,11 +2,12 @@
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::logging::{
     clear_debug_files, debug_used_bytes, log_file_limits, normalize_log_limit_mb,
@@ -15,14 +16,11 @@ use crate::logging::{
 };
 use tauri::Manager;
 
-// 导出上限：安卓 ClipboardManager.setPrimaryClip 走 Binder，单次事务约 1 MiB，
-// 整份复制可能触发 TransactionTooLargeException（issue #142）。
-// 这里把剪贴板导出裁到安全尺寸，保留环境头 + 最近的事件，并插一行 truncation 说明（仍是 JSONL）。
-const MAX_EXPORT: usize = 256 * 1024;
-const MAX_CLIPBOARD_DEBUG: usize = 64 * 1024;
-// 文件分享/导出通道不走剪贴板 Binder，按文件保留最新尾部保护上限（兼容大上限与无上限模式，防止异常大文件撑爆内存）。
+// 文件分享/导出通道按文件保留最新尾部保护上限（兼容大上限与无上限模式，防止异常大文件撑爆内存）。
 const MAX_FULL_PLAYBACK_FILE: usize = 32 * 1024 * 1024;
 const MAX_FULL_DEBUG: usize = 8 * 1024 * 1024;
+const FLUSH_BUFFER_BYTES: usize = 8 * 1024;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static LOG: Lazy<Mutex<Journal>> = Lazy::new(|| Mutex::new(Journal::default()));
@@ -34,6 +32,11 @@ struct Journal {
     limit_mb: u64,
     error: Option<String>,
     last_export: Option<PathBuf>,
+    writer: Option<BufWriter<File>>,
+    writer_path: Option<PathBuf>,
+    writer_bytes: u64,
+    buffered_bytes: usize,
+    last_flush: Option<Instant>,
 }
 
 impl Default for Journal {
@@ -45,8 +48,49 @@ impl Default for Journal {
             limit_mb: DEFAULT_LOG_LIMIT_MB,
             error: None,
             last_export: None,
+            writer: None,
+            writer_path: None,
+            writer_bytes: 0,
+            buffered_bytes: 0,
+            last_flush: None,
         }
     }
+}
+
+fn is_urgent_event(event: &str) -> bool {
+    matches!(
+        event,
+        "diagnostics.toggle" | "process.start" | "security.origin_denied"
+    ) || event.contains("error")
+        || event.contains("fail")
+        || event.contains("timeout")
+        || event.contains("panic")
+        || event.contains("abort")
+        || event.contains("denied")
+}
+
+struct SizeLimitWriter {
+    len: usize,
+    max: usize,
+}
+
+impl Write for SizeLimitWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > self.max {
+            return Err(std::io::Error::other("limit"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_exceeds_limit(value: &Value, max: usize) -> bool {
+    let mut counter = SizeLimitWriter { len: 0, max };
+    serde_json::to_writer(&mut counter, value).is_err()
 }
 
 #[derive(Serialize)]
@@ -110,24 +154,41 @@ pub fn resource_id(raw: &str) -> String {
 }
 
 pub fn error_kind(error: &str) -> &'static str {
-    if error.contains("禁止") || error.contains("只允许") || error.contains("控制字符") {
-        if error.contains("降级") {
+    if error.starts_with("SEC_POLICY_")
+        || error.contains("禁止")
+        || error.contains("只允许")
+        || error.contains("控制字符")
+    {
+        if error == "SEC_POLICY_HTTPS_DOWNGRADE" || error.contains("降级") {
             "https_downgrade_denied"
-        } else if error.contains("内网") || error.contains("保留地址") {
+        } else if matches!(error, "SEC_POLICY_PRIVATE_ADDR" | "SEC_POLICY_LOCAL_HOST")
+            || error.contains("内网")
+            || error.contains("保留地址")
+        {
             "private_address_denied"
         } else {
             "target_policy_denied"
         }
-    } else if error.contains("DNS") {
+    } else if error.starts_with("NET_DNS")
+        || error.starts_with("error.netDiagDns")
+        || error.starts_with("diag.dns")
+        || error.contains("DNS")
+    {
         "dns_error"
-    } else if error.contains("超时")
+    } else if error == "NET_TIMEOUT"
+        || error == "error.netDiagTimeout"
+        || error == "diag.tcpSynTimeout"
+        || error.contains("超时")
         || error.to_ascii_lowercase().contains("timeout")
         || error.to_ascii_lowercase().contains("timed out")
     {
         "timeout"
     } else if error.starts_with("HTTP ") {
         "http_error"
-    } else if error.contains("重定向") {
+    } else if error.starts_with("NET_REDIRECT")
+        || error.starts_with("error.netDiagRedirect")
+        || error.contains("重定向")
+    {
         "redirect_error"
     } else {
         "transport_error"
@@ -216,7 +277,7 @@ fn clear_private_exports(dir: &Path) -> Result<u64, String> {
         let path = entry.path();
         if is_private_export_file(&path) {
             let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            fs::remove_file(&path).map_err(|_| "无法清理临时日志导出文件")?;
+            fs::remove_file(&path).map_err(|_| "error.logClearTempExportFailed")?;
             freed = freed.saturating_add(len);
         }
     }
@@ -249,7 +310,45 @@ impl Journal {
             .saturating_add(export_bytes)
     }
 
-    fn status(&self) -> Status {
+    fn flush_writer(&mut self) {
+        if let Some(writer) = self.writer.as_mut() {
+            let _ = writer.flush();
+        }
+        self.buffered_bytes = 0;
+        self.last_flush = Some(Instant::now());
+    }
+
+    fn close_writer(&mut self) {
+        self.flush_writer();
+        self.writer = None;
+        self.writer_path = None;
+        self.writer_bytes = 0;
+        self.buffered_bytes = 0;
+        self.last_flush = None;
+    }
+
+    fn ensure_writer(&mut self, path: &Path) -> Result<&mut BufWriter<File>, String> {
+        if self.writer.is_none() || self.writer_path.as_deref() != Some(path) {
+            self.close_writer();
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|_| "error.logWriteFailed".to_string())?;
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.writer = Some(BufWriter::with_capacity(16 * 1024, file));
+            self.writer_path = Some(path.to_path_buf());
+            self.writer_bytes = len;
+            self.buffered_bytes = 0;
+            self.last_flush = Some(Instant::now());
+        }
+        self.writer
+            .as_mut()
+            .ok_or_else(|| "error.logWriteFailed".to_string())
+    }
+
+    fn status(&mut self) -> Status {
+        self.flush_writer();
         let unlimited = self.limit_mb == 0;
         Status {
             enabled: self.enabled,
@@ -266,49 +365,94 @@ impl Journal {
     }
 
     fn persist_config(&self, enabled: bool, limit_mb: u64) -> Result<(), String> {
-        let dir = self.dir.as_ref().ok_or("日志目录尚未初始化")?;
+        let dir = self.dir.as_ref().ok_or("error.logDirUninitialized")?;
         let temp = dir.join("playback-diagnostics.json.tmp");
         fs::write(&temp, json!({"enabled": enabled, "limitMb": limit_mb}).to_string())
             .and_then(|_| fs::rename(&temp, dir.join("playback-diagnostics.json")))
             .map_err(|_| {
                 let _ = fs::remove_file(&temp);
-                "无法保存日志设置".to_string()
+                "error.logSaveSettingsFailed".to_string()
             })
     }
 
     fn append(&mut self, event: &str, data: Value, limit: Option<u64>) -> Result<(), String> {
-        let dir = self.dir.as_ref().ok_or("日志目录尚未初始化")?;
+        self.append_inner(event, data, limit, false)
+    }
+
+    fn append_buffered(
+        &mut self,
+        event: &str,
+        data: Value,
+        limit: Option<u64>,
+    ) -> Result<(), String> {
+        self.append_inner(event, data, limit, false)
+    }
+
+    fn append_inner(
+        &mut self,
+        event: &str,
+        data: Value,
+        limit: Option<u64>,
+        flush_now: bool,
+    ) -> Result<(), String> {
+        let dir = self.dir.clone().ok_or("error.logDirUninitialized")?;
         let path = dir.join("playback.log");
         let ts = crate::logging::utc_timestamp()?;
         let line = json!({ "ts": ts, "pid": std::process::id(), "seq": SEQ.fetch_add(1, Ordering::Relaxed), "event": event, "strict": crate::network_policy::strict_security(), "data": scrub(&data, 0) }).to_string() + "\n";
+        let line_len = line.len() as u64;
         if let Some(max_bytes) = limit {
-            let current_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if current_len > 0 && current_len.saturating_add(line.len() as u64) > max_bytes {
+            let current_len = if self.writer.is_some() && self.writer_path.as_deref() == Some(path.as_path()) {
+                self.writer_bytes
+            } else {
+                fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            };
+            if current_len > 0 && current_len.saturating_add(line_len) > max_bytes {
+                self.close_writer();
                 let previous = dir.join("playback.previous.log");
                 if previous.exists() {
-                    fs::remove_file(&previous).map_err(|_| "无法轮转诊断日志")?;
+                    fs::remove_file(&previous).map_err(|_| "error.logRotateFailed")?;
                 }
                 if path.exists() {
-                    fs::rename(&path, previous).map_err(|_| "无法轮转诊断日志")?;
+                    fs::rename(&path, previous).map_err(|_| "error.logRotateFailed")?;
                 }
             }
         }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| f.write_all(line.as_bytes()))
-            .map_err(|_| "无法写入诊断日志".to_string())
+        let next_buffered = self.buffered_bytes.saturating_add(line.len());
+        let need_flush = flush_now
+            || next_buffered >= FLUSH_BUFFER_BYTES
+            || is_urgent_event(event)
+            || self
+                .last_flush
+                .is_some_and(|last| last.elapsed() >= FLUSH_INTERVAL);
+        {
+            let writer = self.ensure_writer(&path)?;
+            writer
+                .write_all(line.as_bytes())
+                .map_err(|_| "error.logWriteFailed".to_string())?;
+            if need_flush {
+                writer
+                    .flush()
+                    .map_err(|_| "error.logWriteFailed".to_string())?;
+            }
+        }
+        self.writer_bytes = self.writer_bytes.saturating_add(line_len);
+        if need_flush {
+            self.buffered_bytes = 0;
+            self.last_flush = Some(Instant::now());
+        } else {
+            self.buffered_bytes = next_buffered;
+        }
+        Ok(())
     }
 
     fn set(&mut self, on: bool) -> Result<(), String> {
-        let dir = self.dir.as_ref().ok_or("日志目录尚未初始化")?;
+        let dir = self.dir.clone().ok_or("error.logDirUninitialized")?;
         if on {
             OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(dir.join("playback.log"))
-                .map_err(|_| "无法创建诊断日志")?;
+                .map_err(|_| "error.logCreateFailed")?;
         }
         self.persist_config(on, self.limit_mb)?;
         self.enabled = on;
@@ -321,15 +465,19 @@ impl Journal {
         ) {
             self.error = Some(e);
         }
+        if !on {
+            self.close_writer();
+        }
         Ok(())
     }
 
     fn set_limit_mb(&mut self, limit_mb: u64) -> Result<(), String> {
         let valid = normalize_log_limit_mb(limit_mb)
-            .ok_or_else(|| "日志上限须为 0（无上限）或 1–1024 MB".to_string())?;
-        let dir = self.dir.clone().ok_or("日志目录尚未初始化")?;
+            .ok_or_else(|| "error.logLimitRangeInvalid".to_string())?;
+        let dir = self.dir.clone().ok_or("error.logDirUninitialized")?;
         self.persist_config(self.enabled, valid)?;
         self.limit_mb = valid;
+        self.close_writer();
         let (playback_limit, debug_limit) = log_file_limits(valid);
         set_debug_file_limit(debug_limit);
         if let Some(pb_limit) = playback_limit {
@@ -343,13 +491,14 @@ impl Journal {
     }
 
     fn clear_logs(&mut self) -> Result<ClearReport, String> {
-        let dir = self.dir.clone().ok_or("日志目录尚未初始化")?;
+        let dir = self.dir.clone().ok_or("error.logDirUninitialized")?;
+        self.close_writer();
         let mut freed = 0u64;
         for name in ["playback.log", "playback.previous.log"] {
             let path = dir.join(name);
             if path.exists() {
                 let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                fs::remove_file(&path).map_err(|_| "无法清理诊断日志")?;
+                fs::remove_file(&path).map_err(|_| "error.logClearFailed")?;
                 freed = freed.saturating_add(len);
             }
         }
@@ -381,6 +530,7 @@ fn app_version() -> &'static str {
 
 pub fn bind(dir: &Path) {
     if let Ok(mut log) = LOG.lock() {
+        log.close_writer();
         log.dir = Some(dir.to_path_buf());
         let saved = fs::read_to_string(dir.join("playback-diagnostics.json"))
             .ok()
@@ -422,7 +572,7 @@ pub fn record(event: &str, data: Value) {
     if let Ok(mut log) = LOG.lock() {
         if log.enabled {
             let limit = log.playback_file_limit();
-            if let Err(e) = log.append(event, data, limit) {
+            if let Err(e) = log.append_buffered(event, data, limit) {
                 log.error = Some(e);
             }
         }
@@ -430,65 +580,88 @@ pub fn record(event: &str, data: Value) {
 }
 
 #[tauri::command]
-pub fn playback_log_status() -> Result<Status, String> {
-    Ok(LOG.lock().map_err(|_| "日志锁失败")?.status())
+pub async fn playback_log_status() -> Result<Status, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        Ok(LOG.lock().map_err(|_| "error.logLockFailed")?.status())
+    })
+    .await
+    .map_err(|_| "error.logLockFailed".to_string())?
 }
 
 #[tauri::command]
-pub fn playback_log_set(enabled: bool) -> Result<Status, String> {
-    let mut log = LOG.lock().map_err(|_| "日志锁失败")?;
-    let result = log.set(enabled);
-    ENABLED.store(log.enabled, Ordering::Relaxed);
-    result?;
-    Ok(log.status())
+pub async fn playback_log_set(enabled: bool) -> Result<Status, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        let result = log.set(enabled);
+        ENABLED.store(log.enabled, Ordering::Relaxed);
+        result?;
+        Ok(log.status())
+    })
+    .await
+    .map_err(|_| "error.logLockFailed".to_string())?
 }
 
 #[tauri::command]
-pub fn playback_log_set_limit(limit_mb: u64) -> Result<Status, String> {
-    let mut log = LOG.lock().map_err(|_| "日志锁失败")?;
-    log.set_limit_mb(limit_mb)?;
-    Ok(log.status())
+pub async fn playback_log_set_limit(limit_mb: u64) -> Result<Status, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        log.set_limit_mb(limit_mb)?;
+        Ok(log.status())
+    })
+    .await
+    .map_err(|_| "error.logLockFailed".to_string())?
 }
 
 #[tauri::command]
-pub fn playback_log_clear() -> Result<ClearReport, String> {
-    let mut log = LOG.lock().map_err(|_| "日志锁失败")?;
-    log.clear_logs()
+pub async fn playback_log_clear() -> Result<ClearReport, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        log.clear_logs()
+    })
+    .await
+    .map_err(|_| "error.logLockFailed".to_string())?
+}
+
+pub fn flush() {
+    if let Ok(mut log) = LOG.lock() {
+        log.flush_writer();
+    }
 }
 
 #[tauri::command]
-pub fn playback_log_write(entries: Vec<Entry>) -> Result<(), String> {
+pub async fn playback_log_write(entries: Vec<Entry>) -> Result<(), String> {
     if !enabled() {
         return Ok(());
     }
     if entries.len() > 128 {
-        return Err("日志批次过大".into());
+        return Err("error.logBatchTooLarge".into());
     }
-    let mut log = LOG.lock().map_err(|_| "日志锁失败")?;
-    if !log.enabled {
-        return Ok(());
-    }
-    let limit = log.playback_file_limit();
-    for entry in entries {
-        if entry.event.len() > 80
-            || !entry
-                .event
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            || entry.data.to_string().len() > 8192
-        {
-            return Err("日志条目无效".into());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        if !log.enabled {
+            return Ok(());
         }
-        log.append(&format!("web.{}", entry.event), entry.data, limit)?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn playback_log_read() -> Result<String, String> {
-    let log = LOG.lock().map_err(|_| "日志锁失败")?;
-    let dir = log.dir.as_ref().ok_or("日志目录尚未初始化")?;
-    export(dir)
+        let limit = log.playback_file_limit();
+        for entry in entries {
+            if entry.event.len() > 80
+                || !entry
+                    .event
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                || json_exceeds_limit(&entry.data, 8192)
+            {
+                log.flush_writer();
+                return Err("error.logEntryInvalid".into());
+            }
+            log.append_inner(&format!("web.{}", entry.event), entry.data, limit, false)?;
+        }
+        if log.buffered_bytes > 0 {
+            log.flush_writer();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "error.logLockFailed".to_string())?
 }
 
 #[tauri::command]
@@ -497,14 +670,22 @@ pub async fn playback_log_export_full(
     reveal: Option<bool>,
     title: Option<String>,
 ) -> Result<FullExport, String> {
-    let dir = {
-        let log = LOG.lock().map_err(|_| "日志锁失败")?;
-        log.dir.clone().ok_or("日志目录尚未初始化")?
-    };
-    let (content, line_count, truncated) = export_full(&dir)?;
-    let bytes = content.len();
     let filename = export_filename();
-    let saved = write_export_file(&app, &dir, &filename, &content);
+    let app_io = app.clone();
+    let filename_io = filename.clone();
+    let (content, line_count, truncated, saved) = tauri::async_runtime::spawn_blocking(move || {
+        let dir = {
+            let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+            log.flush_writer();
+            log.dir.clone().ok_or("error.logDirUninitialized")?
+        };
+        let (content, line_count, truncated) = export_full(&dir)?;
+        let saved = write_export_file(&app_io, &dir, &filename_io, &content);
+        Ok::<_, String>((content, line_count, truncated, saved))
+    })
+    .await
+    .map_err(|_| "error.logExportTaskFailed".to_string())??;
+    let bytes = content.len();
     if let Some(ref saved_path) = saved {
         if let Ok(mut log) = LOG.lock() {
             log.last_export = Some(saved_path.clone());
@@ -527,15 +708,28 @@ pub async fn playback_log_export_full(
                 };
                 (res.opened, Some(res.outcome), err)
             }
-            None => (false, Some("failed".into()), Some("无法写入临时导出文件".into())),
+            None => (false, Some("failed".into()), Some("error.logWriteTempExportFailed".into())),
         }
     } else {
         (false, None, None)
     };
+    let ipc_content = if reveal.unwrap_or(false)
+        && (native_opened || native_outcome.as_deref() == Some("cancelled"))
+        && !content.is_empty()
+    {
+        // Native reveal/share already handled the exported file on disk; return only the compact
+        // env header line so the frontend's non-empty check succeeds without echoing up to ~80 MiB.
+        match content.find('\n') {
+            Some(pos) => content[..=pos].to_string(),
+            None => content.chars().take(256).collect(),
+        }
+    } else {
+        content
+    };
     Ok(FullExport {
         filename,
         path: saved.map(|p| p.to_string_lossy().into_owned()),
-        content,
+        content: ipc_content,
         bytes,
         line_count,
         truncated,
@@ -551,21 +745,21 @@ pub async fn playback_log_reveal_export(
     title: Option<String>,
 ) -> Result<NativeExportResult, String> {
     let path = {
-        let log = LOG.lock().map_err(|_| "日志锁失败")?;
+        let log = LOG.lock().map_err(|_| "error.logLockFailed")?;
         log.last_export.clone()
     };
     let Some(path) = path else {
         return Ok(NativeExportResult {
             opened: false,
             outcome: "failed".into(),
-            detail: Some("没有可分享的导出文件".into()),
+            detail: Some("error.logNoExportToShare".into()),
         });
     };
     if !path.is_file() {
         return Ok(NativeExportResult {
             opened: false,
             outcome: "failed".into(),
-            detail: Some("导出文件不存在".into()),
+            detail: Some("error.logExportFileMissing".into()),
         });
     }
     let filename = path
@@ -583,11 +777,16 @@ pub async fn playback_log_reveal_export(
 }
 
 #[cfg(target_env = "ohos")]
+pub(crate) fn register_ohos_share(ohos_app: &openharmony_ability::OpenHarmonyApp) {
+    ohos_share::register(ohos_app);
+}
+
+#[cfg(target_env = "ohos")]
 mod ohos_share {
     use napi_derive_ohos::napi;
     use openharmony_ability::{
         impl_bridge_napi_type, AsyncBridge, BridgeCallOptions, BridgeContextRequirement,
-        BridgePlugin,
+        BridgePlugin, OpenHarmonyApp,
     };
 
     pub struct ShareBridgePlugin;
@@ -598,6 +797,12 @@ mod ohos_share {
         const ID: &'static str = "hghubx.share";
         const REQUIRED_CONTEXTS: &'static [BridgeContextRequirement] =
             &[BridgeContextRequirement::Ability];
+    }
+
+    pub fn register(ohos_app: &OpenHarmonyApp) {
+        if matches!(ohos_app.registered_plugin::<ShareBridgePlugin>(), Ok(None)) {
+            let _ = ohos_app.register_plugin(ShareBridgePlugin);
+        }
     }
 
     #[napi(object)]
@@ -638,7 +843,7 @@ mod ohos_share {
                     filename,
                     title,
                 },
-                BridgeCallOptions::default(),
+                BridgeCallOptions::for_user_interaction(),
             )
             .await
             .map_err(|e| e.to_string())
@@ -825,43 +1030,7 @@ fn current_line_host() -> String {
     host.split('/').next().unwrap_or(host).to_string()
 }
 
-// 纯函数：从目录组装并裁剪导出。不依赖全局 LOG，便于并行单测直接验证尺寸上限。
-fn export(dir: &Path) -> Result<String, String> {
-    let host = current_line_host();
-    let header = env_line(&host)?;
-    let (mut body, _) = read_playback_lines(dir)?;
-    body.extend(debug_lines(dir)?);
-
-    let mut text = header;
-    let total: usize = body.iter().map(|l| l.len() + 1).sum();
-    if total > MAX_EXPORT {
-        let note = json!({
-            "event": "log.truncated",
-            "data": { "total_bytes": total, "kept_bytes": MAX_EXPORT }
-        })
-        .to_string();
-        let mut used = note.len() + 1;
-        let mut start = body.len();
-        while start > 0 && used + body[start - 1].len() < MAX_EXPORT {
-            used += body[start - 1].len() + 1;
-            start -= 1;
-        }
-        text.push_str(&note);
-        text.push('\n');
-        for line in &body[start..] {
-            text.push_str(line);
-            text.push('\n');
-        }
-    } else {
-        for line in &body {
-            text.push_str(line);
-            text.push('\n');
-        }
-    }
-    Ok(text)
-}
-
-/// 纯函数：组装全量脱敏 JSONL（不受 256 KiB 剪贴板裁剪上限限制），供直接分享/文件导出使用。
+/// 纯函数：组装全量脱敏 JSONL，供文件导出与系统分享使用。
 fn export_full(dir: &Path) -> Result<(String, usize, bool), String> {
     let host = current_line_host();
     let header = env_line(&host)?;
@@ -902,13 +1071,7 @@ fn export_full(dir: &Path) -> Result<(String, usize, bool), String> {
 }
 
 /// 始终在写的 debug.previous.log + debug.log 尾部，也转成同构记录（`debug.line`）。
-/// 好处：忘了先开诊断，复制出来也不是空的；而且整份导出依旧是一个 JSON 对象一行，
-/// 能直接 grep / jq，不会出现纯文本块。
-fn debug_lines(dir: &Path) -> Result<Vec<String>, String> {
-    let (lines, _) = debug_lines_bounded(dir, MAX_CLIPBOARD_DEBUG, 2000)?;
-    Ok(lines)
-}
-
+/// 整份导出保持每行一个 JSON 对象，便于 grep / jq 分析。
 fn debug_lines_bounded(
     dir: &Path,
     max_bytes: usize,
@@ -1011,13 +1174,20 @@ mod tests {
     fn connection_timeout_and_policy_errors_keep_their_categories() {
         assert_eq!(error_kind("client error (Connect) ← operation timed out"), "timeout");
         assert_eq!(error_kind("request timeout"), "timeout");
+        assert_eq!(error_kind("NET_TIMEOUT"), "timeout");
+        assert_eq!(error_kind("error.netDiagTimeout"), "timeout");
+        assert_eq!(error_kind("NET_DNS_TIMEOUT"), "dns_error");
         assert_eq!(error_kind("DNS 解析超时"), "dns_error");
+        assert_eq!(error_kind("SEC_POLICY_PRIVATE_ADDR"), "private_address_denied");
+        assert_eq!(error_kind("SEC_POLICY_HTTPS_DOWNGRADE"), "https_downgrade_denied");
         assert_eq!(error_kind("禁止访问普通内网"), "private_address_denied");
+        assert_eq!(error_kind("NET_REDIRECT_LIMIT"), "redirect_error");
+        assert_eq!(error_kind("error.netDiagRedirectLimit"), "redirect_error");
         assert_eq!(error_kind("HTTP 403 Forbidden"), "http_error");
     }
 
-    #[test]
-    fn commands_stop_writes_when_disabled_and_read_retained_logs() {
+    #[tokio::test]
+    async fn commands_stop_writes_when_disabled_and_read_retained_logs() {
         let dir = std::env::temp_dir().join(format!(
             "hghubx-playback-commands-{}-{}",
             std::process::id(),
@@ -1025,25 +1195,27 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         bind(&dir);
-        assert!(!playback_log_status().unwrap().enabled);
+        assert!(!playback_log_status().await.unwrap().enabled);
         record("test.off", json!({"n": 1}));
         assert!(!dir.join("playback.log").exists());
-        playback_log_set(true).unwrap();
+        playback_log_set(true).await.unwrap();
         playback_log_write(vec![Entry {
             event: "seek.request".into(),
             data: json!({"player": "p1", "seek": 1, "target": 30}),
         }])
+        .await
         .unwrap();
-        playback_log_set(false).unwrap();
+        playback_log_set(false).await.unwrap();
         let size = fs::metadata(dir.join("playback.log")).unwrap().len();
         playback_log_write(vec![Entry {
             event: "seek.request".into(),
             data: json!({"seek": 2}),
         }])
+        .await
         .unwrap();
         record("test.off", json!({"n": 2}));
         assert_eq!(fs::metadata(dir.join("playback.log")).unwrap().len(), size);
-        let text = playback_log_read().unwrap();
+        let (text, _, _) = export_full(&dir).unwrap();
         assert!(text.contains("web.seek.request"));
         assert!(!text.contains("test.off"));
         // 导出的就是 JSONL 本体：环境记录 + 每行事件，一行一个对象，不掺纯文本。
@@ -1089,6 +1261,7 @@ mod tests {
         for _ in 0..5 {
             log.append("test", json!({"count": 1}), Some(400)).unwrap();
         }
+        log.flush_writer();
         assert!(dir.join("playback.previous.log").exists());
         for name in ["playback.log", "playback.previous.log"] {
             let text = fs::read_to_string(dir.join(name)).unwrap();
@@ -1103,44 +1276,7 @@ mod tests {
         log.dir = Some(dir.join("missing"));
         assert!(log.set(false).is_err());
         assert!(log.enabled);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn log_export_is_bounded_for_clipboard() {
-        let dir = std::env::temp_dir().join(format!(
-            "hghubx-playback-log-{}",
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        // 两份接近上限的日志，拼起来远超安卓 Binder 单次事务的安全尺寸（issue #142）。
-        let line = json!({
-            "ts": "2026-11-17T00:00:00Z", "pid": 1, "seq": 1,
-            "event": "web.seek.request", "data": { "blob": "x".repeat(2000) }
-        })
-        .to_string();
-        let mut big = String::new();
-        for _ in 0..900 {
-            big.push_str(&line);
-            big.push('\n');
-        }
-        assert!(big.len() <= MAX_FULL_PLAYBACK_FILE);
-        fs::write(dir.join("playback.previous.log"), &big).unwrap();
-        fs::write(dir.join("playback.log"), &big).unwrap();
-        let text = export(&dir).unwrap();
-        assert!(text.len() <= MAX_EXPORT + 4096, "导出超出剪贴板安全尺寸: {}", text.len());
-        assert!(text.contains("\"diagnostics.env\""), "环境头必须保留");
-        assert!(text.contains("\"log.truncated\""), "超限必须插裁剪说明");
-        for line in text.lines() {
-            assert!(line.starts_with('{') && line.ends_with('}'), "不是 JSONL 行: {line}");
-            serde_json::from_str::<Value>(line).expect("导出行必须可解析");
-        }
-        // 小日志不裁剪，原样导出。
-        fs::write(dir.join("playback.previous.log"), "").unwrap();
-        fs::write(dir.join("playback.log"), format!("{line}\n")).unwrap();
-        let small = export(&dir).unwrap();
-        assert!(!small.contains("\"log.truncated\""));
-        assert!(small.contains("web.seek.request"));
+        drop(log);
         fs::remove_dir_all(dir).unwrap();
     }
 

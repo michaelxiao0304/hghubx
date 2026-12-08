@@ -77,6 +77,7 @@ function FeedProbe({
   const [iosDuoEnabled, setIosDuoEnabled] = useState(true);
   const [fs, setFs] = useState(false);
   const [panel, setPanel] = useState<FeedPanel>(null);
+  const [epMap, setEpMap] = useState<Record<number, number>>({ 1: 1 });
   const playerRootRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const pinchRef = useRef<PinchState | null>(null);
@@ -118,7 +119,8 @@ function FeedProbe({
     paused,
     wake: () => {},
     swipeEp: false,
-    progressOptions: { scope: "guest", startEp: 1, history: [], save: () => {} },
+    epMap,
+    setEpMap,
     details: {},
     canSelectEpisodes: false,
     setPanel,

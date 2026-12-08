@@ -26,16 +26,15 @@ pub use video::*;
 use crate::net::base;
 use crate::session::{Session, SessionStore};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub struct Api {
-    pub session: SessionStore,
+    pub session: Arc<SessionStore>,
 }
 
 impl Api {
-    pub fn new() -> Self {
-        Self {
-            session: SessionStore::new(),
-        }
+    pub fn with_session(session: Arc<SessionStore>) -> Self {
+        Self { session }
     }
 
     async fn verify_credential_origin(&self, origin: &str) -> Result<(), String> {
@@ -47,9 +46,19 @@ impl Api {
         Ok(())
     }
 
+    pub(crate) fn optional_token(&self) -> Option<String> {
+        let (source_id, origin) = (crate::source::active_source_id(), base());
+        if source_id.is_empty() || origin.is_empty() {
+            return None;
+        }
+        self.session.token(&source_id, &origin).filter(|_| {
+            !crate::network_policy::strict_security() || crate::net::trusted_auth_origin(&origin)
+        })
+    }
+
     pub(crate) async fn source_call(&self, method: &str, input: Value) -> Result<Value, String> {
         let origin = base();
-        let token = self.session.token(&origin).filter(|_| {
+        let token = self.session.token(&crate::source::active_source_id(), &origin).filter(|_| {
             !origin.is_empty() && (!crate::network_policy::strict_security() || crate::net::trusted_auth_origin(&origin))
         });
         crate::source::invoke_active(method, input, token, Some(origin)).await
@@ -59,29 +68,39 @@ impl Api {
         &self,
         expected_user_id: Option<i64>,
         expected_origin: Option<&str>,
+        expected_source_id: Option<&str>,
     ) -> Result<Session, String> {
-        let origin = base();
+        let (source_id, origin) = (crate::source::active_source_id(), base());
+        if source_id.is_empty() {
+            return Err("shared.pleaseSignInFirst".into());
+        }
+        if expected_source_id.is_some_and(|value| !value.is_empty() && value != source_id) {
+            return Err("error.accountOrLineChanged".into());
+        }
         let session = self
             .session
-            .snapshot(&origin)
-            .ok_or_else(|| "请先登录".to_string())?;
+            .snapshot(&source_id, &origin)
+            .ok_or_else(|| "shared.pleaseSignInFirst".to_string())?;
         if expected_origin.is_some_and(|value| value != origin)
             || expected_user_id
                 .is_some_and(|value| session.user.get("id").and_then(Value::as_i64) != Some(value))
         {
-            return Err("账号或线路已变化，请重试".into());
+            return Err("error.accountOrLineChanged".into());
         }
         Ok(session)
     }
 
     pub(crate) async fn account_source_call(
-        &self,
-        method: &str,
-        input: Value,
-        expected_user_id: Option<i64>,
-        expected_origin: Option<&str>,
+        &self, method: &str, input: Value, expected_user_id: Option<i64>, expected_origin: Option<&str>,
     ) -> Result<Value, String> {
-        let session = self.account_session(expected_user_id, expected_origin)?;
+        self.account_source_call_scoped(method, input, expected_user_id, expected_origin, None).await
+    }
+
+    pub(crate) async fn account_source_call_scoped(
+        &self, method: &str, input: Value,
+        expected_user_id: Option<i64>, expected_origin: Option<&str>, expected_source_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let session = self.account_session(expected_user_id, expected_origin, expected_source_id)?;
         self.verify_credential_origin(&session.origin).await?;
         self.ensure_current(&session)?;
         let result = crate::source::invoke_active(
@@ -96,8 +115,8 @@ impl Api {
     }
 
     fn ensure_current(&self, session: &Session) -> Result<(), String> {
-        if base() != session.origin || !self.session.is_current(session) {
-            return Err("账号或线路已变化，请重试".into());
+        if crate::source::active_source_id() != session.source_id || base() != session.origin || !self.session.is_current(session) {
+            return Err("error.accountOrLineChanged".into());
         }
         Ok(())
     }

@@ -55,13 +55,30 @@ export function updateSourceOrganization(update: SourceOrganizationUpdate): Sour
   localStorage.setItem(STORAGE_KEYS.sourceOrganization, JSON.stringify({
     version: 1, groups: next.groups, entries: Object.fromEntries(next.entries),
   }));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("hg:source-org-changed"));
+  }
+  return next;
+}
+
+export function assignSourcesToGroup(
+  state: SourceOrganization,
+  ids: readonly string[],
+  groupId: string,
+): SourceOrganization {
+  if (!ids.length || !state.groups.some(group => group.id === groupId)) return state;
+  let next = state;
+  for (const id of ids) {
+    if (!id) continue;
+    next = updateOrganizationEntry(next, id, { groupId });
+  }
   return next;
 }
 
 export function updateOrganizationEntry(state: SourceOrganization, id: string, update: Partial<SourceOrganizationEntry>): SourceOrganization {
   const entry = { ...organizationEntry(state, id), ...update };
   if (entry.groupId !== null && !state.groups.some(g => g.id === entry.groupId)) {
-    throw new SourceOrganizationInputError(tr("所选分组已不存在"));
+    throw new SourceOrganizationInputError(tr("settings.theSelectedGroupNoLongerExists"));
   }
   entry.note = entry.note.trim().slice(0, SOURCE_NOTE_LIMIT);
   const entries = new Map(state.entries);
@@ -75,10 +92,10 @@ const groupKey = (name: string) => name.normalize("NFKC").toLowerCase();
 export function saveSourceGroup(state: SourceOrganization, id: string | null, rawName: string): SourceOrganization {
   const name = rawName.trim().replace(/\s+/g, " ").slice(0, SOURCE_GROUP_NAME_LIMIT);
   if (!name || state.groups.some(g => g.id !== id && groupKey(g.name) === groupKey(name))) {
-    throw new SourceOrganizationInputError(tr("分组名称不能为空或重复"));
+    throw new SourceOrganizationInputError(tr("settings.enterAUniqueGroupName"));
   }
   if (id !== null) {
-    if (!state.groups.some(g => g.id === id)) throw new SourceOrganizationInputError(tr("所选分组已不存在"));
+    if (!state.groups.some(g => g.id === id)) throw new SourceOrganizationInputError(tr("settings.theSelectedGroupNoLongerExists"));
     return { ...state, groups: state.groups.map(g => g.id === id ? { id, name } : g) };
   }
   const idSuffix = Array.from(crypto.getRandomValues(new Uint32Array(2)), word => word.toString(16).padStart(8, "0")).join("");

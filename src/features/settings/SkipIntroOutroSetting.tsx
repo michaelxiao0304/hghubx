@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { isMobile } from "../../shared/api/api";
 import { IClock } from "../../shared/ui/icons";
 import { Button, Input, SegmentedControl } from "../../shared/ui/ios/controls";
-import { useStore } from "../../shared/model/store";
+import { usePreferences } from "../../shared/model/store";
 import { tr } from "../../shared/i18n";
 
 const PRESETS = [0, 30, 60, 90, 120] as const;
@@ -73,7 +74,7 @@ function SkipSecondsRow({
             onKeyDown={(e) => { if (e.key === "Enter") commit(draft); }}
             className="skip-secs-input"
           />
-          <span className="ios-skip-seconds-unit">{tr("秒")}</span>
+          <span className="ios-skip-seconds-unit">{tr("settings.s2")}</span>
         </div>
         <Button
           variant="secondary"
@@ -87,8 +88,8 @@ function SkipSecondsRow({
         </Button>
       </div>
       <SegmentedControl
-        className="ios-skip-seconds-presets"
-        aria-label={tr("{0}预设", title)}
+        className={`ios-skip-seconds-presets${isMobile ? "" : " is-compact"}`}
+        aria-label={tr("settings.presets", title)}
         activeIndex={PRESETS.indexOf(value as typeof PRESETS[number])}
       >
         {PRESETS.map((secs) => (
@@ -98,7 +99,7 @@ function SkipSecondsRow({
             aria-pressed={value === secs}
             onClick={() => onChange(secs)}
           >
-            {secs === 0 ? tr("关") : tr("{0}秒", secs)}
+            {secs === 0 ? tr("common.off") : tr("settings.s", secs)}
           </Button>
         ))}
       </SegmentedControl>
@@ -108,27 +109,27 @@ function SkipSecondsRow({
 
 /** Settings-only custom intro/outro skip controls. */
 export default function SkipIntroOutroSetting() {
-  const { skipIntroSecs, setSkipIntroSecs, skipOutroSecs, setSkipOutroSecs } = useStore();
+  const { skipIntroSecs, setSkipIntroSecs, skipOutroSecs, setSkipOutroSecs } = usePreferences();
   return (
     <>
       <SkipSecondsRow
-        title={tr("跳过片头")}
+        title={tr("settings.skipIntro")}
         subtitle={skipIntroSecs > 0
-          ? tr("开播自动跳过前 {0} 秒；续播或短片时不生效", skipIntroSecs)
-          : tr("开播自动跳过片头；0 秒为关闭")}
+          ? tr("settings.autoSkipTheFirstSNot", skipIntroSecs)
+          : tr("settings.autoSkipIntroOnStart0s")}
         value={skipIntroSecs}
-        decreaseLabel={tr("减少跳过片头秒数")}
-        increaseLabel={tr("增加跳过片头秒数")}
+        decreaseLabel={tr("settings.decreaseIntroSkipBy5Seconds")}
+        increaseLabel={tr("settings.increaseIntroSkipBy5Seconds")}
         onChange={setSkipIntroSecs}
       />
       <SkipSecondsRow
-        title={tr("跳过片尾")}
+        title={tr("settings.skipOutro")}
         subtitle={skipOutroSecs > 0
-          ? tr("距结尾剩余 {0} 秒自动切下一集；无下一集时不中断", skipOutroSecs)
-          : tr("距结尾自动切下一集；0 秒为关闭")}
+          ? tr("settings.advanceToNextEpisodeSBefore", skipOutroSecs)
+          : tr("settings.autoAdvanceNearEpisodeEnd0s")}
         value={skipOutroSecs}
-        decreaseLabel={tr("减少跳过片尾秒数")}
-        increaseLabel={tr("增加跳过片尾秒数")}
+        decreaseLabel={tr("settings.decreaseOutroSkipBy5Seconds")}
+        increaseLabel={tr("settings.increaseOutroSkipBy5Seconds")}
         onChange={setSkipOutroSecs}
       />
     </>

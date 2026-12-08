@@ -5,7 +5,7 @@
 | 需要做什么 | 从这里开始 |
 | --- | --- |
 | 创建、打包、导入和更新一个源 | 本页 |
-| 导入 MoonTV／LunaTV 订阅或同步到电视 | [站点订阅兼容](#站点订阅兼容) |
+| 导入 MoonTV/LunaTV 订阅或同步到电视 | [站点订阅兼容](#站点订阅兼容) |
 | 查首页、搜索、详情、播放及扩展接口 | [插件方法参考](methods.md) |
 | 查网络、存储、签名、包格式和限额 | [包格式与宿主接口](host.md) |
 | 给编辑器加类型提示 | [v1 类型声明](../../sdk/source-plugin/v1/index.d.ts) |
@@ -21,7 +21,7 @@ node scripts/pack-source.mjs my-source --check
 node scripts/pack-source.mjs my-source --out-dir /tmp/hghubx-source-out
 ```
 
-开发自己的源时，先改 `manifest.json` 里的 `id`、`name`、`author` 和 `version`。源 ID 一经使用应保持不变；已有收藏与历史通过它区分不同源。入口 `source.js` 用 `module.exports` 导出同步函数，目录中路径由 `runtime.entry` 指定。插件无法直接使用 Node.js、浏览器的 `fetch` 或文件系统；访问上游应使用 [`host.fetch`](host.md#宿主接口)。
+开发自己的源时，先改 `manifest.json` 里的 `id`、`name`、`author` 和 `version`。源 ID 一经使用应保持不变；已有收藏与历史通过它区分不同源。入口 `source.js` 用 `module.exports` 导出同步或异步函数，目录中路径由 `runtime.entry` 指定。插件无法直接使用 Node.js、浏览器的 `fetch` 或文件系统；访问上游应使用 [`host.fetch`](host.md#宿主接口)。
 
 需要 JavaScript 类型提示时，把 [`index.d.ts`](../../sdk/source-plugin/v1/index.d.ts) 复制成源目录里的 `hghubx-source.d.ts`，编辑 `source.js` 时可写：
 
@@ -81,20 +81,20 @@ HGhubX 支持两种接入方式，格式不互换：
 | 入口 | 用途 |
 | --- | --- |
 | **HGhubX v1 脚本插件** | 含 `manifest` 和 `code` 的单源包，支持 JSON、分享口令或 HTTPS 链接。自定义搜索、详情、播放等行为时使用这一格式。 |
-| **MacCMS 站点订阅** | 导入 MoonTV／LunaTV 的 `api_site` 清单，或兼容的 TVBox `sites` 清单。内置适配器把选中的站点分别安装为独立源；不会持续同步原订阅，也不会跨站聚合搜索。 |
+| **MacCMS 站点订阅** | 导入 MoonTV/LunaTV 的 `api_site` 清单，或兼容的 TVBox `sites` 清单。内置适配器把选中的站点分别安装为独立源；不会持续同步原订阅，也不会跨站聚合搜索。 |
 
 **支持的编码：**裸 JSON、Base64、Base64URL、Base58。可粘贴清单内容、选择文件，或填写返回清单的 HTTPS 链接。
-MoonTV／LunaTV 的 `api_site` 读取站点的 `api`、`name`，缺少名称时使用站点键。TVBox `sites` 仅选取
+MoonTV/LunaTV 的 `api_site` 读取站点的 `api`、`name`，缺少名称时使用站点键。TVBox `sites` 仅选取
 `type: 1` 或 `api` 地址包含 `/provide/vod` 的条目。两类都只导入符合网络规则的 HTTPS MacCMS v10 JSON 接口，
 不运行 TVBox 的 JAR 或扩展爬虫。
 
 **网页详情限制：**HGhubX 的 MacCMS 适配器**不读取 `api_site.*.detail`，也不会用它抓取网页详情**。
 详情、选集和播放依赖 MacCMS JSON 接口本身提供的数据；若站点只靠网页补齐这些信息，能导入也不代表能正常播放。
 
-**手机／电脑：**打开「设置」→「视频源与连接」→「视频源」，在「导入视频源」提交清单，在「订阅清单」勾选站点并点「导入所选」。
+**手机/电脑：**打开「设置」→「视频源与连接」→「视频源」，在「导入视频源」提交清单，在「订阅清单」勾选站点并点「导入所选」。
 
 **电视：**不能直接导入原始订阅清单。先在手机端导入并启用要同步的站点。让手机和电视连到同一局域网；
-在电视端打开首次使用的「导入视频源」，或「设置」→「手机同步」查看二维码／配对码。
+在电视端打开首次使用的「导入视频源」，或「设置」→「手机同步」查看二维码/配对码。
 在手机端打开「设置」→「视频源与连接」→「连接 TV」，扫码配对，或输入配对码后点「配对并同步」；已配对可用「双向同步」。
 同步的是手机当前启用的单个源，不是整个订阅或所有已安装站点。手上已有单个 v1 源包或分享口令时，
 也可在电视的局域网推送页面直接推送该包。

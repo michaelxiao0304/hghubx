@@ -1,54 +1,61 @@
 //! Protocol responses, byte ranges and playlist/segment response shaping.
 
-use tauri::http::{Response, StatusCode};
+use tauri::http::{header, HeaderValue, Response, StatusCode};
 
 use super::hls::rewrite_playlist;
 
-// Linux can selectively clear WebKit's durable cache, so proxied media must not
-// regrow it without bound. Other platforms lack that safe clearing path here;
-// keep the original WebKit disk-cache fallback for native HLS and seeks.
+// Linux can selectively clear WebKit's memory and disk caches without touching
+// account storage (`cache.rs::linux::clear`), so covers can stay cached in
+// WebKitGTK (`private, max-age=3600`) to avoid re-fetching and CPU re-decoding
+// on every scroll, while `/seg` stays `no-store` to keep large media segments
+// out of WebKit's unbounded disk cache.
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(crate) const PROXIED_MEDIA_CACHE_CONTROL: &str = "no-store";
 #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
 pub(crate) const PROXIED_MEDIA_CACHE_CONTROL: &str = "public, max-age=3600";
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-pub(super) const PROXIED_IMAGE_CACHE_CONTROL: &str = "no-store";
+pub(super) const PROXIED_IMAGE_CACHE_CONTROL: &str = "private, max-age=3600";
 #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
 pub(super) const PROXIED_IMAGE_CACHE_CONTROL: &str = "public, max-age=86400";
 
 /* ───────────────────────── 协议响应 ───────────────────────── */
 
 pub(crate) fn respond(status: u16, ctype: &str, body: Vec<u8>, cache: &str) -> Response<Vec<u8>> {
-    let len = body.len().to_string();
     Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
-        .header("Content-Type", ctype)
+        .header(header::CONTENT_TYPE, ctype)
         // 长度以最终响应字节为准；播放列表始终完整返回，媒体分片支持 Range。
-        .header("Content-Length", len)
-        .header("Access-Control-Expose-Headers", "Content-Length, Content-Type, Accept-Ranges, Content-Range")
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Cache-Control", cache)
+        .header(header::CONTENT_LENGTH, HeaderValue::from(body.len()))
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(
+                "Content-Length, Content-Type, Accept-Ranges, Content-Range, X-HG-Error-Code",
+            ),
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"))
+        .header(header::CACHE_CONTROL, cache)
         .body(body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 /// 为原生播放器提供单段 byte range；无效/多段范围按 HTTP 语义退回完整 200。
-pub(super) fn apply_byte_range(mut response: Response<Vec<u8>>, range: Option<&str>) -> Response<Vec<u8>> {
-    use tauri::http::HeaderValue;
-
+pub(crate) fn apply_byte_range(mut response: Response<Vec<u8>>, range: Option<&str>) -> Response<Vec<u8>> {
     if response.status() != StatusCode::OK {
         return response;
     }
     // A native HLS loader may send a byte probe for a playlist. Returning only
     // its first bytes hides #EXTM3U and nested URLs, so both /hls and playlists
     // discovered through /seg must remain complete 200 responses.
-    if response.headers().get("Content-Type").and_then(|v| v.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("mpegurl"))
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| crate::media_prefetch::contains_ascii_icase(value, b"mpegurl"))
     {
         return response;
     }
-    response.headers_mut().insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+    response.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     let Some((first, last)) = range
         .and_then(|v| v.trim().strip_prefix("bytes="))
         .and_then(|v| v.split_once('-'))
@@ -90,12 +97,14 @@ pub(super) fn apply_byte_range(mut response: Response<Vec<u8>>, range: Option<&s
     } else {
         response.body_mut().clear();
         *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-        response.headers_mut().insert("Cache-Control", HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         format!("bytes */{len}")
     };
-    let length = response.body().len().to_string();
-    if let Ok(v) = HeaderValue::from_str(&length) { response.headers_mut().insert("Content-Length", v); }
-    if let Ok(v) = HeaderValue::from_str(&content_range) { response.headers_mut().insert("Content-Range", v); }
+    let body_len = response.body().len();
+    response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));
+    if let Ok(v) = HeaderValue::from_str(&content_range) {
+        response.headers_mut().insert(header::CONTENT_RANGE, v);
+    }
     response
 }
 
@@ -116,15 +125,12 @@ pub(crate) fn segment_response(
     if is_playlist(ctype, &bytes) {
         return match std::str::from_utf8(&bytes) {
             Ok(text) => {
-                crate::media_prefetch::on_playlist(target, text);
                 respond(200, "application/vnd.apple.mpegurl", rewrite_playlist(target, text, origin, refresh).into_bytes(), if refresh { "no-store" } else { PROXIED_MEDIA_CACHE_CONTROL })
             }
-            Err(_) => respond(
-                502,
-                "text/plain",
-                b"invalid playlist encoding".to_vec(),
-                "no-store",
-            ),
+            Err(_) => {
+                let msg = crate::media_unwrap::playlist_error("segment_or_key", target, "invalid_utf8", "invalid playlist encoding", ctype, &bytes);
+                respond(502, "text/plain", msg.into_bytes(), "no-store")
+            }
         };
     }
     respond(
@@ -282,7 +288,7 @@ mod tests {
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             assert_eq!(PROXIED_MEDIA_CACHE_CONTROL, "no-store");
-            assert_eq!(PROXIED_IMAGE_CACHE_CONTROL, "no-store");
+            assert_eq!(PROXIED_IMAGE_CACHE_CONTROL, "private, max-age=3600");
         }
         #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         {

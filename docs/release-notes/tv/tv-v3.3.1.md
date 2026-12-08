@@ -11,7 +11,7 @@
 
 ## 安装与兼容提示
 - Android TV 按 ABI 分包提供 `HGhubX-TV_3.3.1_arm64.apk`、`HGhubX-TV_3.3.1_arm.apk`、`HGhubX-TV_3.3.1_x86_64.apk`（`com.hghubx.tv`，`versionCode=3003001`）。
-- 沿用与既有 `com.hghubx.tv` 相同的签名证书，从 `tv-v3.3.0`／`tv-v3.2.1` 直接覆盖安装可保留已导入视频源、本机片库、收藏、观看记录与启动 PIN。
+- 沿用与既有 `com.hghubx.tv` 相同的签名证书，从 `tv-v3.3.0`/`tv-v3.2.1` 直接覆盖安装可保留已导入视频源、本机片库、收藏、观看记录与启动 PIN。
 
 ## 致谢
 - 感谢 @zxsos，以及建议与问题反馈者 `WENSHAO521`、`makisekurisu-jp`。

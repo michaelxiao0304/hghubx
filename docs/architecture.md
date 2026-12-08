@@ -33,24 +33,29 @@ src/
 │   ├── model/               应用状态、账号同步、内容偏好
 │   ├── network/             自动选线与网络结果观察
 │   ├── storage/             存储键迁移、使用协议版本与接受记录
-│   ├── i18n/                界面多语言（默认简体中文，按需加载繁体中文与英语词典）
+│   ├── i18n/                界面多语言运行时（语义键 MessageKey + 统一 zh-CN 模板，内置简/繁/英，按需下载社区包）
 │   ├── diagnostics/         播放、布局和网络诊断
-│   ├── lib/                 HTML 处理、剪贴板、返回处理、工具函数
-│   └── ui/                  跨功能控件、卡片、图标与 iOS 风格基础控件
+│   ├── lib/                 HTML 处理、剪贴板、返回处理、视口分档与姿态引擎（viewportLayout.ts / iosDuo.ts）及工具函数
+│   └── ui/                  跨功能控件、卡片、图标、快捷语言浮岛与 iOS 风格基础控件
 ├── index.css                全局样式入口
-└── styles/                  共用及功能样式
+└── styles/                  共用及功能样式（含声明式视口与弹层样式 viewport-layout.css、按需折叠姿态样式 ios-duo.css 与旧内核回退 legacy-webview.css）
+
+i18n/                        仓库顶层统一文案模板与官方/社区语言包目录（单一事实来源）
+├── README.md                译者语言包贡献指南（简体中文）
+├── README.en.md             译者语言包贡献指南（英文）
+└── packs/                   一语言一文件的纯 JSON 语言包（zh-CN.json 基准模板、zh-TW.json、en.json 及 PR 合入社区包）
 ```
 
 页面与专属组件在同一功能目录，例如设置页与线路选择器放在 `features/settings/`，
 Feed 与评论、选集、详情面板放在 `features/feed/`。跨功能使用的卡片、标签屏蔽菜单和
-使用协议内容放在 `shared/ui/`。全局样式入口 `index.css` 与 `styles/` 保留固定位置和已有导入次序；
+使用协议内容放在 `shared/ui/`。全局样式入口 `index.css`（在 `@layer components` 内依次导入 [`ios.css`](../src/styles/ios.css) 与 [`viewport-layout.css`](../src/styles/viewport-layout.css)）与 `styles/` 保留固定位置和已有导入次序，移动端折叠姿态样式 [`ios-duo.css`](../src/styles/ios-duo.css) 仅在标准版移动端按需加载（见 [视口与多形态布局](subsystems/viewport-layout.md)）；
 `features/settings/`（如 `release-notes.css`、`source-checkbox.css`、`tv-qr-sync.css`）与 `tv/` 下的少量局部样式随组件就近放置。
 
 ## 依赖与复用
 
 - `main.tsx` 负责挂载启动门并按需加载 `app/AcceptedApp.tsx`，由后者装配 `AppProvider`、视频源引导门（`SourceGate`）与 `App`；`app` 消费 `features` 和 `shared`。
 - `features` 消费 `shared`。现有功能复用保留：Feed 和图文正文使用 `playback`；
-  分类、发现、图文、作者、Feed、用户列表使用 `search/InplaceSearch`；设置页复用 `playback` 的画面增强／微光／平衡音量控件；`account/Profile` 复用 `settings/TvQrSyncModal`；`posts/Posts` 复用 `feed/Panels`；`search/Search` 复用 `authors/SearchAuthors`。这些调用不经过应用壳。
+  分类、发现、图文、作者、Feed、用户列表使用 `search/InplaceSearch`；设置页复用 `playback` 的画面增强/微光/平衡音量控件；`account/Profile` 复用 `settings/TvQrSyncModal`；`posts/Posts` 复用 `feed/Panels`；`search/Search` 复用 `authors/SearchAuthors`。这些调用不经过应用壳。
 - `shared` 不依赖 `app` 或 `features`。`shared/ui` 中的 Toast、筛选与偏好控件可以消费
   `shared/model`；这里是应用内共享组件，并非对外独立组件库。
 - 懒加载直接指向功能内的页面文件，例如 `app/App.tsx` 动态导入
@@ -74,8 +79,9 @@ external store，由多个页面共享，而非设置页私有状态。
 
 ## Rust 与验证文件
 
-`src-tauri/src/api/`、`net/`、`media/`、`lines/`、`source/`、`updater/` 分别承载业务命令委托、网络、媒体协议、
-源驱动线路选择、QuickJS 视频源沙箱/验签/订阅列表导入（含通用 MacCMS v10 适配器）/局域网推源与 TV 双向同步（`lan_push.rs`、`peer_store.rs`），以及应用内更新下载安装；顶层 `updater.rs`、`net_diag.rs`、`authors.rs` 分别承载更新检查、网络诊断与作者目录命令。
+`src-tauri/src/api/`、`net/`、`media/`、`lines/`、`source/`、`updater/`、`i18n_packs/` 分别承载业务命令委托、网络、媒体协议、
+源驱动线路选择、QuickJS 视频源沙箱/验签/订阅列表导入（含通用 MacCMS v10 适配器）/跨平台局域网互联 v2 与旧版 TV 双向同步（`lan/`、`peer_store.rs`）、应用内更新下载安装，以及官方可下载语言包的 v2 目录拉取、Ed25519/SHA-256 校验、`<app_data_dir>/i18n/v2/` 原子持久化与 5 个 IPC 命令；顶层 `updater.rs`、`net_diag.rs`、`authors.rs` 分别承载更新检查、网络诊断与作者目录命令。
+`i18n_packs/` 仅复用 `net`、`media_dns`、`network_policy` 与 `playback_log`，不依赖 `api`、`source` 或平台专属 `cfg` 壳代码，且不提供第三方本地或任意 URL 导入路径。仓库顶层 `i18n/packs/zh-CN.json` 作为编译期统一基准模板随前端打包，`zh-TW.json` 与 `en.json` 由前端按需懒加载，其余社区语言包不参与前端打包，由独立工作流验证并发布到滚动预发布通道 `i18n-packs`（`hghubx-i18n-pack/v2`）。
 平台壳（含 `ios_layout.rs`、`ios_media_http.rs`、`ios_duo_fold.m`、`apple_proxy.rs`、`linux_http.rs`、`linux_webview.rs`、`macos_titlebar.rs` 及 `lib.rs` 中的 Windows/Android/HarmonyOS 钩子）、会话、缓存和安全策略仍保留在 `src-tauri/src/` 顶层；没有创建 `platform/` 或
 `state/` 目录。完整调用路径见各子系统页。
 

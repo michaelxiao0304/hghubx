@@ -6,7 +6,7 @@
 
 1. 开启日志。如需排查启动时的后台播放，开启后退出并重新启动应用。
 2. 依次复现：播放首页视频、切到其他页面播放、点击进度条、拖动进度条。点击/松手后等待画面恢复；若一直卡住，至少等待 10 秒。
-3. 回到设置关闭日志，点击 **复制播放诊断日志**（剪贴板安全裁剪版，上限 256 KiB）或 **分享全量诊断日志**（导出完整 `playback.previous.log`、`playback.log` 与脱敏 `debug.log` 为 `.jsonl.txt`，移动端与鸿蒙（含鸿蒙 PC）直接调起系统分享/保存弹窗，其余桌面端保存到下载目录并定位文件）。关闭后已有日志保留。
+3. 回到设置关闭日志，点击 **导出诊断日志**（导出完整 `playback.previous.log`、`playback.log` 与脱敏 `debug.log` 为 `.jsonl.txt`，移动端与鸿蒙（含鸿蒙 PC）直接调起系统分享/保存弹窗，其余桌面端保存到下载目录并定位文件）。关闭后已有日志保留。
 
 macOS 文件位于 `~/Library/Application Support/com.hghubx.app/`：
 
@@ -15,11 +15,11 @@ macOS 文件位于 `~/Library/Application Support/com.hghubx.app/`：
 - `debug.log` / `debug.previous.log`：始终记录的应用错误与自检日志及轮转前副本。
 - `playback-diagnostics.json`：诊断开关与总日志上限配置（`enabled`、`limitMb`，默认 `4` MB，`0` 表示无上限），与 `security.json` 独立。
 
-设置 → 诊断与日志提供 **日志上限**（`4 MB` 默认／`8 MB`／`16 MB`／`32 MB`／`无上限`）与 **清理日志** 入口：
+设置 → 诊断与日志提供 **日志上限**（`4 MB` 默认/`8 MB`/`16 MB`/`32 MB`/`无上限`）与 **清理日志** 入口：
 
 - 有限档位按总上限自动分配并轮转播放诊断日志（3/4，当前与轮转各半）与基础 `debug.log`（1/4，当前与轮转各半），确保总占用不超过所选上限；调低上限时立即按行边界裁剪并保留最新记录。设为「无上限」后不再按大小自动轮转，全量文件导出仍保留单文件内存保护尾部上限。
 - 点击 **清理日志** 经确认后，同时清除本机 `playback.log`、`playback.previous.log`、`debug.log`、`debug.previous.log` 以及应用私有目录下的临时导出文件，并释放空间；不改动诊断开关、日志上限、账号数据或已保存到系统下载目录的文件。
-- 复制与分享均包含当前与轮转前的日志。日志只存本机；媒体地址用跨前后端一致的资源编号替代，不记录播放直链、查询参数、密钥内容、账号凭据或响应正文。原有 `debug.log` 仍用于应用异常与旧自检，不受诊断开关控制，但统一受日志上限与清理管理。
+- 导出包含当前与轮转前的日志。日志只存本机；媒体地址用跨前后端一致的资源编号替代，不记录播放直链、查询参数、密钥内容、账号凭据或响应正文。原有 `debug.log` 仍用于应用异常与旧自检，不受诊断开关控制，但统一受日志上限与清理管理。
 
 ## 如何读记录
 
@@ -113,6 +113,6 @@ pnpm test:playback --scenarios seek,legacy
 
 其他参数：`--media-dir DIR` 复用已有 `list.m3u8` 与 `seg*.ts`；`--browser-executable PATH` 使用已安装的匹配版本 Chromium；`--output NEW_DIR` 指定新的产物目录。`FFMPEG_PATH` 可指定 FFmpeg 可执行文件。命令拒绝覆盖已经存在的输出目录。
 
-仓库在 `.github/workflows/ci.yml`（`CI`）中对非纯文档变更的 PR 与 `main` 推送自动运行 `playback` 矩阵（拆分为 `core` 与 `extended` 两片，默认覆盖 `seek,legacy,lifecycle,gesture,fullscreen-identity,proxy,portrait-fit,ambient,post-flicker,episode-toast,balance-volume,ios-native,recovery,review`），并支持手动 `workflow_dispatch`（`mode=playback` + 可选 `scenarios` 子集）；TV 版验收由独立工作流 `.github/workflows/tv.yml`（`TV CI`）执行。两者的检查任务在失败时仍会上传日志、截图与追踪，保留 7 天。
+仓库在 `.github/workflows/ci.yml`（`CI`）中对非纯文档变更的 PR 与 `main` 推送自动运行 `playback` 矩阵（拆分为 `core`：`seek,legacy,lifecycle,gesture,fullscreen-identity,portrait-fit,ambient` 与 `extended`：`proxy,post-flicker,episode-toast,balance-volume,recovery` 两片，专注覆盖全部 12 项依赖 FFmpeg 的播放场景；无需 FFmpeg 的 `ios-native` 与 `review` 回归在 `Browser smoke` 4 分片中并行执行），并支持手动 `workflow_dispatch`（`mode=playback` + 可选 `scenarios` 子集）；TV 版验收由独立工作流 `.github/workflows/tv.yml`（`TV CI`）执行。两者的检查任务在失败时仍会上传日志、截图与追踪，保留 7 天。
 
 **覆盖边界：** 这些测试使用真实 React 控件、video、hls.js 与本地 HTTP 分片，但业务 API 和 Tauri 日志 IPC 使用替身。它们不执行真实 Rust 媒体代理，不验证真实 CDN、代理/TUN、Tauri 的 CSP/Origin/DNS 策略，也不能证明 macOS 27 的 ManagedMediaSource 问题已复现或修复。Rust 日志持久化/轮转/脱敏由 Rust 回归覆盖，执行结果以对应 GitHub Actions 记录为准；macOS 特有问题使用实机 `playback.log` 确认。

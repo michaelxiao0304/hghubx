@@ -2,8 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useSyncExternalStore, type RefObject } from "react";
 import type Hls from "hls.js";
 import type { FragBufferedData, FragLoadedData, FragLoadingData, HlsListeners } from "hls.js";
-import { N_, tr } from "../i18n";
-import { copyText } from "../lib/clipboard";
+import { N_, tr, trDynamic } from "../i18n";
 
 let registeredHlsVersion: string | null = null;
 export function registerHlsVersion(version: string) {
@@ -55,7 +54,7 @@ export type NativeExportResult = {
   outcome: string;
   detail: string | null;
 };
-export type ShareLogResult = {
+export type ExportLogResult = {
   method: "share" | "reveal" | "download" | "saved" | "cancelled";
   filename: string;
   path: string | null;
@@ -70,7 +69,6 @@ export const playbackLogApi = {
   setLimit: (limitMb: number) => invoke<RawStatus>("playback_log_set_limit", { limitMb }),
   clear: () => invoke<{ freedBytes: number; remainingBytes: number; status: RawStatus }>("playback_log_clear"),
   write: (entries: Entry[]) => invoke<void>("playback_log_write", { entries }),
-  read: () => invoke<string>("playback_log_read"),
   exportFull: (reveal = false, title?: string) => invoke<FullLogExport>("playback_log_export_full", { reveal, title }),
   revealExport: (title?: string) => invoke<NativeExportResult | boolean>("playback_log_reveal_export", { title }),
 };
@@ -138,18 +136,22 @@ export function tracePlayback(event: string, data: Data = {}) {
 export async function flushPlaybackLog() {
   clearTimeout(timer); timer = undefined;
   const entries = queue; queue = [];
+  if (!entries.length) {
+    try { await writing; } catch { /* handled by original writer */ }
+    return;
+  }
   writing = writing.catch(() => {}).then(async () => {
     for (let i = 0; i < entries.length; i += 128) await playbackLogApi.write(entries.slice(i, i + 128));
   });
   try { await writing; }
-  catch { publish({ error: tr("诊断日志写入失败，请检查可用空间后重新开启") }); }
+  catch { publish({ error: tr("diag.failedToWriteDiagnosticLogCheck") }); }
 }
 
 export function initPlaybackLog() {
   return init ??= playbackLogApi.status().then(saved => {
     publish({ ...normalizeStatus(saved), ready: true });
     tracePlayback("app.start", { version: __APP_VERSION__, platform: navigator.platform, user_agent: navigator.userAgent, hls_version: registeredHlsVersion, media_source: !!window.MediaSource, managed_media_source: "ManagedMediaSource" in window });
-  }).catch(() => { init = undefined; publish({ error: tr("无法读取诊断日志设置") }); });
+  }).catch(() => { init = undefined; publish({ error: tr("diag.unableToReadDiagnosticLogSettings") }); });
 }
 
 export async function refreshPlaybackLogStatus() {
@@ -161,7 +163,7 @@ export async function refreshPlaybackLogStatus() {
 }
 
 export async function setPlaybackLog(on: boolean) {
-  if (!state.ready || state.pending) throw new Error(N_("日志设置尚未就绪"));
+  if (!state.ready || state.pending) throw new Error(N_("diag.logSettingsAreNotReadyYet"));
   publish({ pending: true });
   try {
     await flushPlaybackLog();
@@ -172,7 +174,7 @@ export async function setPlaybackLog(on: boolean) {
 }
 
 export async function setPlaybackLogLimit(limitMb: number) {
-  if (!state.ready || state.pending) throw new Error(N_("日志设置尚未就绪"));
+  if (!state.ready || state.pending) throw new Error(N_("diag.logSettingsAreNotReadyYet"));
   publish({ pending: true });
   try {
     await flushPlaybackLog();
@@ -184,7 +186,7 @@ export async function setPlaybackLogLimit(limitMb: number) {
 }
 
 export async function clearPlaybackLog(): Promise<ClearPlaybackLogResult> {
-  if (!state.ready || state.pending) throw new Error(N_("日志设置尚未就绪"));
+  if (!state.ready || state.pending) throw new Error(N_("diag.logSettingsAreNotReadyYet"));
   publish({ pending: true });
   try {
     // Discard buffered unsent entries and wait for any in-flight write so cleared files stay empty.
@@ -200,13 +202,6 @@ export async function clearPlaybackLog(): Promise<ClearPlaybackLogResult> {
       status,
     };
   } finally { if (state.pending) publish({ pending: false }); }
-}
-
-export async function copyPlaybackLog() {
-  await flushPlaybackLog();
-  const text = await playbackLogApi.read();
-  if (!text) throw new Error(N_("尚无诊断日志，请开启后复现问题"));
-  await copyText(text);
 }
 
 export function formatLogSize(bytes: number): string {
@@ -265,12 +260,12 @@ async function tryWebShareFile(filename: string, content: string, title: string)
   }
 }
 
-export async function sharePlaybackLog(opts: { title: string; isMobile: boolean; platform: string }): Promise<ShareLogResult> {
+export async function exportPlaybackLog(opts: { title: string; isMobile: boolean; platform: string }): Promise<ExportLogResult> {
   await flushPlaybackLog();
   const isHarmony = opts.platform === "harmony";
   const isIos = opts.platform === "ios";
   const res = await playbackLogApi.exportFull(!opts.isMobile || isHarmony || isIos, opts.title);
-  if (!res.content) throw new Error(N_("尚无诊断日志，请开启后复现问题"));
+  if (!res.content) throw new Error(N_("diag.noDiagnosticLogYetTurnIt"));
   const base = { filename: res.filename, path: res.path, bytes: res.bytes, lineCount: res.lineCount };
 
   if (!opts.isMobile && !isHarmony) {
@@ -329,7 +324,7 @@ export async function sharePlaybackLog(opts: { title: string; isMobile: boolean;
   if (androidShareErr) throw new Error(androidShareErr);
   // 移动端导出文件位于应用私有缓存目录，WebView 中 <a download> 不会真正保存文件；
   // 原生分享与 Web Share 均未成功时直接报错，不再误报“已保存”并暴露沙盒路径。
-  if (res.path) throw new Error(res.nativeError || "");
+  if (res.path) throw new Error(res.nativeError ? trDynamic(res.nativeError) : "");
   if (triggerBlobDownload(res.filename, res.content)) return { ...base, method: "download" };
   throw new Error("");
 }
@@ -398,6 +393,7 @@ export function usePlayerDiagnostics(
   };
   const pending = useRef<{ id: number; target: number; start: number; seeks: number; seeked: boolean } | null>(null);
   const seekSeq = useRef(0);
+  const syncHeartbeatRef = useRef<(() => void) | null>(null);
   const requestSeek = (target: number, source: string) => {
     if (!playbackLogEnabled()) return;
     const previous = pending.current;
@@ -408,6 +404,7 @@ export function usePlayerDiagnostics(
       trace("seek.noop", { seek: seekSeq.current });
       pending.current = null;
     }
+    syncHeartbeatRef.current?.();
   };
 
   useEffect(() => {
@@ -433,9 +430,13 @@ export function usePlayerDiagnostics(
       if (!p || !p.seeked) return;
       emit(method === "paused_ready" ? "seek.ready" : "seek.resumed", { seek: p.id, target: round(p.target), elapsed_ms: Math.round(performance.now() - p.start), method, frame_time: frameTime == null ? null : round(frameTime) });
       pending.current = null;
+      syncHeartbeat();
     };
     const onEvent = (e: Event) => {
       if (e.type === "loadstart" || e.type === "emptied") resetVideoFrames();
+      if (e.type === "play" || e.type === "playing" || e.type === "pause" || e.type === "ended" || e.type === "emptied" || e.type === "seeking" || e.type === "seeked") {
+        syncHeartbeat();
+      }
       if (!playbackLogEnabled()) return;
       const p = pending.current;
       if (e.type === "seeking" && p) p.seeks++;
@@ -455,50 +456,92 @@ export function usePlayerDiagnostics(
     };
     const events = ["loadstart", "loadedmetadata", "loadeddata", "play", "pause", "playing", "waiting", "stalled", "seeking", "seeked", "ended", "error", "emptied", "abort", "ratechange", "volumechange", "canplay"];
     events.forEach(event => v.addEventListener(event, onEvent));
-    const stateChange = () => { if (playbackLogEnabled()) emit("player.snapshot"); else pending.current = null; };
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    const stopHeartbeat = () => {
+      if (heartbeat !== null) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      resetVideoFrames();
+    };
+    const canHeartbeat = () =>
+      playbackLogEnabled() && current.current.active && !document.hidden && !v.paused && !v.ended;
+    const shouldRunHeartbeatTimer = () =>
+      playbackLogEnabled() && current.current.active && !document.hidden && ((!v.paused && !v.ended) || pending.current !== null);
+    const startHeartbeat = () => {
+      if (heartbeat !== null || !shouldRunHeartbeatTimer()) return;
+      heartbeat = setInterval(() => {
+        if (!shouldRunHeartbeatTimer()) {
+          stopHeartbeat();
+          return;
+        }
+        const playingVisible = canHeartbeat();
+        const sample = sampleVideoFrames && playingVisible;
+        if (!sample) resetVideoFrames();
+        if (sample && sampledFrame == null) {
+          // Keep only one pending sample even if video frames stop arriving.
+          sampledFrame = v.requestVideoFrameCallback?.((at, metadata) => {
+            sampledFrame = undefined;
+            lastVideoFrame = { at, mediaTime: metadata.mediaTime, presentedFrames: metadata.presentedFrames };
+          });
+        }
+        const p = pending.current;
+        if (p && performance.now() - p.start > 8000 && timeoutReported !== p.id) {
+          timeoutReported = p.id;
+          emit("seek.timeout", { seek: p.id, target: round(p.target), elapsed_ms: Math.round(performance.now() - p.start) });
+        }
+        if (!playingVisible) return;
+        const now = performance.now();
+        if (now - lastHeartbeat < 5000) return;
+        lastHeartbeat = now;
+        const quality = sample ? v.getVideoPlaybackQuality?.() : undefined;
+        const decoded = sample ? (v as HTMLVideoElement & { webkitDecodedFrameCount?: number }).webkitDecodedFrameCount : undefined;
+        emit("player.heartbeat", sample ? {
+          frame_callback_supported: typeof v.requestVideoFrameCallback === "function",
+          frame_media_time: lastVideoFrame ? round(lastVideoFrame.mediaTime) : null,
+          frame_presented_count: lastVideoFrame?.presentedFrames ?? null,
+          frame_age_ms: lastVideoFrame ? Math.round(now - lastVideoFrame.at) : null,
+          total_video_frames: quality?.totalVideoFrames ?? null,
+          dropped_video_frames: quality?.droppedVideoFrames ?? null,
+          webkit_decoded_frames: decoded ?? null,
+        } : undefined);
+      }, 1000);
+    };
+    const syncHeartbeat = () => {
+      if (shouldRunHeartbeatTimer()) startHeartbeat();
+      else stopHeartbeat();
+    };
+    syncHeartbeatRef.current = syncHeartbeat;
+    const onVisibilityChange = () => {
+      syncHeartbeat();
+      if (document.hidden && queue.length > 0) void flushPlaybackLog();
+    };
+    const stateChange = () => {
+      if (playbackLogEnabled()) {
+        emit("player.snapshot");
+        syncHeartbeat();
+      } else {
+        pending.current = null;
+        stopHeartbeat();
+      }
+    };
     const unsubscribe = subscribe(stateChange);
-    const heartbeat = setInterval(() => {
-      const logging = playbackLogEnabled();
-      const sample = sampleVideoFrames && logging && current.current.active && !document.hidden && !v.paused && !v.ended;
-      if (!sample) resetVideoFrames();
-      if (!logging) return;
-      if (sample && sampledFrame == null) {
-        // Keep only one pending sample even if video frames stop arriving.
-        sampledFrame = v.requestVideoFrameCallback?.((at, metadata) => {
-          sampledFrame = undefined;
-          lastVideoFrame = { at, mediaTime: metadata.mediaTime, presentedFrames: metadata.presentedFrames };
-        });
-      }
-      const p = pending.current;
-      if (p && performance.now() - p.start > 8000 && timeoutReported !== p.id) {
-        timeoutReported = p.id;
-        emit("seek.timeout", { seek: p.id, target: round(p.target), elapsed_ms: Math.round(performance.now() - p.start) });
-      }
-      const now = performance.now();
-      if (now - lastHeartbeat < 5000) return;
-      lastHeartbeat = now;
-      const quality = sample ? v.getVideoPlaybackQuality?.() : undefined;
-      const decoded = sample ? (v as HTMLVideoElement & { webkitDecodedFrameCount?: number }).webkitDecodedFrameCount : undefined;
-      emit("player.heartbeat", sample ? {
-        frame_callback_supported: typeof v.requestVideoFrameCallback === "function",
-        frame_media_time: lastVideoFrame ? round(lastVideoFrame.mediaTime) : null,
-        frame_presented_count: lastVideoFrame?.presentedFrames ?? null,
-        frame_age_ms: lastVideoFrame ? Math.round(now - lastVideoFrame.at) : null,
-        total_video_frames: quality?.totalVideoFrames ?? null,
-        dropped_video_frames: quality?.droppedVideoFrames ?? null,
-        webkit_decoded_frames: decoded ?? null,
-      } : undefined);
-    }, 1000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    syncHeartbeat();
     emit("player.mount");
     return () => {
+      syncHeartbeatRef.current = null;
       emit("player.unmount");
       events.forEach(event => v.removeEventListener(event, onEvent));
-      clearInterval(heartbeat); unsubscribe();
-      resetVideoFrames();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopHeartbeat(); unsubscribe();
       if (frame != null) v.cancelVideoFrameCallback?.(frame);
     };
   }, [sampleVideoFrames]);
-  useEffect(() => { trace("player.context"); }, [context.active, context.view, context.video_id, context.episode, context.resource]);
+  useEffect(() => {
+    syncHeartbeatRef.current?.();
+    trace("player.context");
+  }, [context.active, context.view, context.video_id, context.episode, context.resource]);
   return { trace, requestSeek };
 }
 

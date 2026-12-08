@@ -46,6 +46,16 @@ export function playbackSource(src: string, hlsSupported: boolean, preferDirect 
   return { engine: hlsSupported && !direct ? "hls.js" : "native", url, route };
 }
 
+/** Detach media source and reset the element so hardware decoders and MSE buffers release. */
+export function releaseMediaElement(video: HTMLVideoElement): void {
+  video.pause();
+  if ("srcObject" in video && video.srcObject !== null) {
+    try { video.srcObject = null; } catch { /* ignore */ }
+  }
+  video.removeAttribute("src");
+  video.load();
+}
+
 /** Native AVFoundation cannot fetch WKURLSchemeHandler's hg:// resources. */
 export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSource, callbacks: {
   isCurrent: () => boolean;
@@ -54,11 +64,7 @@ export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSour
 }) {
   let disposed = false;
   const current = () => !disposed && callbacks.isCurrent();
-  const clear = () => {
-    video.pause();
-    video.removeAttribute("src");
-    video.load();
-  };
+  const clear = () => releaseMediaElement(video);
   clear();
   const attach = (url: string) => {
     if (!current()) return;
@@ -78,7 +84,7 @@ export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSour
       }
       attach(`${origin.replace(/\/$/, "")}${source.route}`);
     }).catch(() => {
-      if (current()) callbacks.onError(tr("本地媒体服务启动失败，请切换视频或重试"));
+      if (current()) callbacks.onError(tr("player.localMediaServiceFailedToStart"));
     });
   } else attach(source.url);
   return () => {

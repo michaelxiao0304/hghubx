@@ -56,7 +56,9 @@ try {
           if (command === "app_boot") return { strict_security: true, base: fixture.base, user: fixture.loggedIn ? { id: 17, username: "fixture-user" } : null };
           if (command === "api_me") return { origin: fixture.base, user: { id: 17, username: "fixture-user" }, interactions: { favorite_video_ids: [] } };
           if (command === "api_account_history") return { items: [], pagination: { page: 1, size: 100, total: 0, pages: 0 } };
-          if (command === "debug_log" || command === "playback_log_write") return;
+          if (command === "debug_log" || command === "playback_log_write" || command === "lan_session_stop" || command === "lan_update_local_snapshot") return;
+          if (command === "lan_list_peers" || command === "tv_peer_list" || command === "lan_discover_refresh") return [];
+          if (command === "lan_get_config") return { deviceId: "line-fixture", deviceName: "Fixture Device", allowBackground: false };
           if (command === "playback_log_status") return { enabled: false, path: "fixture.log", error: null };
           if (command === "proxy_state") return { mode: "system", url: "", effective: null, system_proxy: false, env_proxy: false };
           if (command === "line_state") return { base: fixture.base, default: MAIN, fixed: [
@@ -111,10 +113,17 @@ try {
     }, { seed, MAIN, MIRROR, startOnMirror });
     await page.goto(`${origin}tests/line-selection.html`);
     await page.waitForFunction(() => window.lineSelectionSnapshot?.ready);
-    const networkGroup = page.getByRole("button", { name: "视频源与连接设置", exact: true });
-    assert.equal(await networkGroup.getAttribute("aria-expanded"), "false");
-    await networkGroup.click();
-    assert.equal(await networkGroup.getAttribute("aria-expanded"), "true");
+    const networkGroup = page.locator("#settings-title-network");
+    await networkGroup.waitFor();
+    if (mobile) {
+      assert.equal(await networkGroup.getAttribute("aria-expanded"), "false");
+      await networkGroup.click();
+      assert.equal(await networkGroup.getAttribute("aria-expanded"), "true");
+    } else {
+      assert.notEqual(await networkGroup.getAttribute("aria-current"), "location");
+      await networkGroup.click();
+      assert.equal(await networkGroup.getAttribute("aria-current"), "location");
+    }
     return { context, page };
   }
 

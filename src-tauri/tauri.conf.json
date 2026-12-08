@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "HGhubX",
-  "version": "3.4.1",
+  "version": "3.6.3",
   "identifier": "com.hghubx.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build && node scripts/generate-ios-icons.mjs && node scripts/sync-android-icons.mjs && node scripts/sync-ios-icons.mjs && node scripts/patch-android-splash.mjs",
+    "beforeBuildCommand": "node scripts/tauri-before-build.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -44,7 +44,13 @@
     ],
     "android": {
       "minSdkVersion": 24,
-      "versionCode": 3004001
+      "versionCode": 3006003
+    },
+    "iOS": {
+      "frameworks": [
+        "AVFoundation",
+        "AVFAudio"
+      ]
     }
   },
   "plugins": {

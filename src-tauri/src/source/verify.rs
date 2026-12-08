@@ -49,7 +49,7 @@ pub fn canonical_payload(pkg: &SourcePackage) -> Vec<u8> {
         .and_then(|media| media.image_decrypt.as_ref())
         .map(|d| format!("{}:{}:{}", d.algorithm, d.key, d.iv))
         .unwrap_or_default();
-    format!(
+    let mut payload = format!(
         "hghubx-source-v1\nid={}\nversion={}\napi={}\nruntime={}\norigins={}\nmedia={}\npublish={}\nupdates={}\nimgdec={}\ncode_sha256={}\n",
         m.id,
         m.version,
@@ -61,23 +61,30 @@ pub fn canonical_payload(pkg: &SourcePackage) -> Vec<u8> {
         pkg.update_urls.join(","),
         img_dec,
         sha256_hex(pkg.code.as_bytes()),
-    )
-    .into_bytes()
+    );
+    if let Some(u) = m.media.as_ref().and_then(|media| media.hls_unwrap.as_ref()) {
+        use std::fmt::Write as _;
+        let _ = writeln!(payload, "hlsunwrap={}:{}:{}", u.kind, u.chunk, u.encoding);
+    }
+    if m.network.is_browser_mode() {
+        payload.push_str("netmode=browser\n");
+    }
+    payload.into_bytes()
 }
 
 fn verify_ed25519(raw_pub: &[u8], payload: &[u8], sig_b64url: &str) -> Result<(), String> {
     if raw_pub.len() != 32 {
-        return Err("签名公钥长度无效".into());
+        return Err(crate::i18n_err::key("error.sourceSigPublicKeyInvalid"));
     }
     let sig_bytes = B64_URL
         .decode(sig_b64url.trim().as_bytes())
-        .map_err(|_| "签名编码无效")?;
+        .map_err(|_| crate::i18n_err::key("error.sourceSigInvalid"))?;
     if sig_bytes.len() != 64 {
-        return Err("签名长度无效".into());
+        return Err(crate::i18n_err::key("error.sourceSigInvalid"));
     }
     UnparsedPublicKey::new(&ED25519, raw_pub)
         .verify(payload, &sig_bytes)
-        .map_err(|_| "视频源签名验证失败：内容可能已被篡改".into())
+        .map_err(|_| crate::i18n_err::key("error.sourceSigVerifyFailed"))
 }
 
 fn find_trusted_key_by_id<'a>(keys: &'a [(&'a str, &'a str)], key_id: &str) -> Option<&'a str> {
@@ -113,13 +120,16 @@ pub(crate) fn verify_package_with_keys(
         });
     };
     if !sig.algorithm.eq_ignore_ascii_case("ed25519") {
-        return Err(format!("不支持的签名算法：{}", sig.algorithm));
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceSigUnsupportedAlg",
+            &sig.algorithm,
+        ));
     }
 
     if let Some(trusted_b64) = find_trusted_key_by_id(trusted_keys, sig.key_id.trim()) {
         let raw_pub = B64_URL
             .decode(trusted_b64.as_bytes())
-            .map_err(|_| "内置受信任公钥格式异常")?;
+            .map_err(|_| crate::i18n_err::key("error.sourceSigPublicKeyInvalid"))?;
         verify_ed25519(&raw_pub, &payload, &sig.sig)?;
         return Ok(SignatureInfo {
             status: "trusted".into(),
@@ -131,7 +141,7 @@ pub(crate) fn verify_package_with_keys(
     if let Some(pub_b64) = sig.public_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let raw_pub = B64_URL
             .decode(pub_b64.as_bytes())
-            .map_err(|_| "视频源附带公钥编码无效")?;
+            .map_err(|_| crate::i18n_err::key("error.sourceSigPublicKeyInvalid"))?;
         verify_ed25519(&raw_pub, &payload, &sig.sig)?;
         let fp = key_fingerprint(&raw_pub);
         if let Some(trusted_id) = find_trusted_id_by_key(trusted_keys, pub_b64) {

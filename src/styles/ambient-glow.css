@@ -32,7 +32,9 @@
   background: radial-gradient(ellipse at 50% 50%, transparent 50%, rgb(4 6 10 / .32) 100%);
 }
 
-.plat-android .hg-ambient-glow-canvas {
+.hg-ambient-glow.is-mobile .hg-ambient-glow-canvas,
+.plat-android .hg-ambient-glow-canvas,
+.plat-harmony .hg-ambient-glow-canvas {
   top: 0;
   left: 0;
   width: 100%;

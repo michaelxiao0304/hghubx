@@ -3,6 +3,21 @@
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
+export type HlsUnwrapEncoding = "flag-zlib" | "raw" | "zlib";
+
+export type SourceNetworkMode = "http" | "browser";
+
+export type SourceCoverAspect = "portrait" | "landscape" | "square" | "auto";
+
+export interface HlsUnwrapConfig {
+  /** 从 PNG 响应的自定义辅助 chunk 提取 HLS 播放列表或分片字节。 */
+  kind: "png-chunk";
+  /** 4 位 ASCII 字母且首字母小写的 PNG 辅助 chunk 类型名（如 `hlSd`）。 */
+  chunk: string;
+  /** chunk 载荷编码：`flag-zlib`（首字节 0x00 原文 / 0x01 zlib）、`raw` 或 `zlib`。 */
+  encoding: HlsUnwrapEncoding;
+}
+
 export interface SourceManifest {
   schemaVersion: 1;
   /** 发布后保留此 ID；同 ID 更新会继承源的本地状态。 */
@@ -14,14 +29,92 @@ export interface SourceManifest {
   author?: string;
   runtime: { kind: "quickjs"; entry?: string };
   network?: {
+    /** 业务 API 固定线路或受限子域通配符（https://*.example.com，至少两级域名）；最多 64 项。 */
     origins?: string[];
+    /** 媒体/CDN 域名或受限子域通配符（https://*.example.com）；最多 64 项。 */
     mediaOrigins?: string[];
+    /** 镜像发布页精确 HTTPS origin（不支持通配符）；最多 16 项。 */
     publishOrigins?: string[];
+    /** 可选请求模式：默认 "http"；设为 "browser" 时常规 GET 文本类 host.fetch 自动经应用内隔离 WebView 取页（首次预热会话后同源走并发 window.fetch() 快路径，保留原始 JSON/HTML 与安全请求头，遇验证页自动升级全页协作）。 */
+    mode?: SourceNetworkMode;
   };
   capabilities: SourceCapabilities;
-  media?: { imageDecrypt?: { algorithm: "aes-128-cbc"; key: string; iv: string } };
-  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[] };
+  media?: {
+    imageDecrypt?: { algorithm: "aes-128-cbc"; key: string; iv: string };
+    /** 可选；仅在 HLS 播放列表或分片封装在 PNG 辅助 chunk 时声明。 */
+    hlsUnwrap?: HlsUnwrapConfig;
+    /** 可选封面比例提示：默认 "auto"（客户端按实际加载封面自动识别并缓存）；也可显式声明 "portrait"（3:4）、"landscape"（16:9）或 "square"（1:1）。 */
+    coverAspect?: SourceCoverAspect;
+  };
+  /** List sort options for the channel sort menu (see `catalogSortDefaultKey`). */
+  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[]; sorts?: CatalogSort[] };
   links?: { videoIdPathPattern?: string };
+  account?: SourceAccountConfig;
+}
+
+export type AuthFieldType = "text" | "email" | "tel" | "password" | "code" | "captcha" | "turnstile";
+
+export type AuthFieldAutoComplete =
+  | "username"
+  | "email"
+  | "tel"
+  | "current-password"
+  | "new-password"
+  | "one-time-code"
+  | "nickname"
+  | "off";
+
+export interface SourceAuthField {
+  /** 提交键名：1~40 位 ASCII，/^[a-zA-Z][a-zA-Z0-9_]*$/，表单内唯一，禁保留键。 */
+  name: string;
+  type: AuthFieldType;
+  label: string;
+  placeholder?: string;
+  hint?: string;
+  required?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  autoComplete?: AuthFieldAutoComplete;
+  /** 仅 type="password"：声明为同表单内另一 password 字段的确认框。 */
+  confirmOf?: string;
+  /** 仅 type="code"：必填，指向同表单内目标 text/email/tel 字段名。 */
+  targetField?: string;
+  /** 仅 type="code" | "captcha"：可选业务用途标识（1~32 位 [a-zA-Z0-9_-]）。 */
+  purpose?: string;
+  /** 仅 type="code"：发送按钮文案（最多 24 字符）。 */
+  sendLabel?: string;
+  /** 仅 type="code"：默认冷却秒数（10~600，默认 60）。 */
+  cooldownSecs?: number;
+  /** 仅 type="turnstile"（预留）：上游站点 Turnstile siteKey。 */
+  siteKey?: string;
+  /** 仅 type="turnstile"（预留）：可选 Turnstile action。 */
+  action?: string;
+}
+
+export interface SourceAuthFormConfig {
+  /** 是否启用该模式；仅 register 允许设为 false（login 不可关闭）。 */
+  enabled?: boolean;
+  /** 表单字段定义（启用时 1~12 项；省略时使用默认表单）。 */
+  fields?: SourceAuthField[];
+  submitLabel?: string;
+  notice?: string;
+}
+
+export interface SourceAccountFeatures {
+  /** 是否支持云端收藏同步与 collect 写接口；默认 true。 */
+  favorites?: boolean;
+  /** 是否支持云端观看历史读写删；默认 true。 */
+  history?: boolean;
+  /** 是否支持关注列表与关注作者；默认 true。 */
+  following?: boolean;
+  /** 是否支持「我的主页」（user / userStats / userVideos）；默认 true。 */
+  profile?: boolean;
+}
+
+export interface SourceAccountConfig {
+  login?: SourceAuthFormConfig;
+  register?: SourceAuthFormConfig;
+  features?: SourceAccountFeatures;
 }
 
 export interface SourceCapabilities {
@@ -69,8 +162,14 @@ export interface HostFetchRequest {
   url: string;
   method?: "GET" | "POST" | "HEAD" | "PUT" | "DELETE";
   headers?: Record<string, string>;
+  /** 仅向允许发送凭据的同源业务域附带的 Cookie（对象键值对或 "a=1; b=2" 串；null/空值删除同名项）；不会发送到 publishOrigins、一键检测或跨 origin 重定向目标。 */
+  cookies?: Record<string, string | null> | string;
   body?: string;
   timeoutMs?: number;
+  /** 默认 "follow"（最多 5 跳，同源重定向自动延续当次 Set-Cookie，跨 origin 剥离 Cookie 与 Authorization）；设为 "manual" 时直接返回 3xx 响应与本次 Set-Cookie。 */
+  redirect?: "follow" | "manual";
+  /** 默认 "text"；设为 "base64" 时返回原始字节的标准 Base64（bodyBase64），text 置空。 */
+  responseType?: "text" | "base64";
 }
 
 export interface HostFetchResponse {
@@ -79,7 +178,30 @@ export interface HostFetchResponse {
   /** 通过宿主重定向检查后的最终地址。 */
   url: string;
   headers: Record<string, string>;
+  /** 本次请求链路中同源业务域通过 Set-Cookie 下发/更新的 Cookie 映射（清除型 Set-Cookie 对应空字符串 ""）。 */
+  cookies: Record<string, string>;
+  /** 根据非空 cookies 拼装好的 "k=v; ..." 串，便于多 Cookie 站点直接回传或存入 SessionStore token。 */
+  cookieHeader: string;
   text: string;
+  /** 仅当请求 responseType="base64" 时提供。 */
+  bodyBase64?: string;
+}
+
+export interface HostBrowserFetchRequest {
+  url: string;
+  headers?: Record<string, string>;
+  /** 仅向允许发送凭据的同源业务域附带的 Cookie（对象键值对或 "a=1; b=2" 串）。 */
+  cookies?: Record<string, string | null> | string;
+  /** 后台静默加载超时毫秒数，默认 15000，夹紧至 5000~30000。 */
+  timeoutMs?: number;
+  /** 可选 CSS 选择器：页面加载后额外等待该元素出现（最多 256 字节）；传入时自动按 render=true 走完整页面渲染。 */
+  waitForSelector?: string;
+  /** 页面加载完成后额外等待渲染的毫秒数（夹紧至 0~5000）；大于 0 时自动按 render=true 走完整页面渲染。 */
+  waitMs?: number;
+  /** 是否强制走完整页面导航与 DOM 渲染；默认 false（会话预热后同源请求优先走隔离 WebView 内并发 window.fetch() 快路径以保留原始 JSON/HTML 与安全请求头；传 waitForSelector 或 waitMs > 0 时自动视为 true）。 */
+  render?: boolean;
+  /** 遇到人机验证等交互页时是否允许弹出隔离 WebView 由用户完成验证；默认 true（source_test / 线路探测与 Android TV 下强制 false；Android TV 仍支持后台静默取页）。 */
+  interactive?: boolean;
 }
 
 export interface HostInfo {
@@ -90,6 +212,7 @@ export interface HostInfo {
   readonly origins: readonly string[];
   readonly mediaOrigins: readonly string[];
   readonly publishOrigins: readonly string[];
+  readonly networkMode: SourceNetworkMode;
   readonly limits: { maxHtmlBytes: number; maxResponseBytes: number; timeoutMs: number };
 }
 
@@ -98,6 +221,8 @@ export interface SourceHost {
   readonly auth: { readonly token: string | null };
   /** 同步；timeoutMs 默认 10000 且转秒后夹紧至 2~20 秒；body 仅 POST/PUT/DELETE 发送；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。 */
   fetch(input: HostFetchRequest): HostFetchResponse;
+  /** 同步；经应用内隔离 WebView 以 GET 方式获取白名单 HTTPS 响应与同源 Cookie（响应体上限 2 MiB UTF-8；默认在同源会话预热后优先走并发 window.fetch() 快路径保留原始 JSON/HTML，需 DOM 渲染时传 render: true 或 waitForSelector/waitMs）。 */
+  browserFetch(input: HostBrowserFetchRequest): HostFetchResponse;
   htmlQuery(html: string, selector: string): { text: string; html: string; attrs: Record<string, string> }[];
   readonly crypto: {
     sha256Hex(text: string): string;
@@ -194,6 +319,12 @@ export interface SourceVideoDetail {
   last_ep_at?: number;
   tracking_episodes?: Record<string, { video_id?: string | number }>;
 }
+export interface SourcePlaybackHeaders {
+  /** 仅接受合法 https:// 地址（无控制字符、认证信息或私网主机），由宿主媒体代理附带。 */
+  Referer?: string;
+  /** 仅接受单行可打印 ASCII（最多 256 字节），由宿主媒体代理附带。 */
+  "User-Agent"?: string;
+}
 export interface SourcePlayback {
   id: SourceId | string;
   ep?: number | string;
@@ -205,6 +336,8 @@ export interface SourcePlayback {
   video_url?: string;
   video_url_hevc?: string;
   streams?: { main?: string; hevc?: string; preview?: string };
+  /** 可选流媒体请求头白名单（仅允许 Referer 与 User-Agent，其余头会被宿主静默丢弃）。 */
+  headers?: SourcePlaybackHeaders;
 }
 
 export interface SourcePost {
@@ -326,6 +459,41 @@ export interface SourceAccountInteractions {
 export type SourceAccountUser = SourceUser & { interactions?: SourceAccountInteractions };
 export type SourceAccountSnapshot = SourceAccountUser | { user: SourceAccountUser; interactions?: SourceAccountInteractions };
 export type SourceLoginResult = SourceAccountSnapshot & { token: string };
+export interface SourceAuthSubmitInput {
+  username: string;
+  password: string;
+  fields?: Record<string, string>;
+  challenges?: Record<string, string>;
+  [fieldName: string]: unknown;
+}
+export interface SourceAuthRegisterInput extends SourceAuthSubmitInput {
+  email: string;
+}
+export interface SourceAuthSendCodeInput {
+  mode: "login" | "register";
+  field: string;
+  target: string;
+  purpose?: string;
+  fields: Record<string, string>;
+  challenges?: Record<string, string>;
+}
+export interface SourceAuthSendCodeResult {
+  ok?: boolean;
+  cooldownSecs?: number;
+  message?: string;
+}
+export interface SourceAuthCaptchaInput {
+  mode: "login" | "register";
+  field: string;
+  purpose?: string;
+}
+export interface SourceAuthCaptchaResult {
+  challengeId?: string;
+  /** 仅接受 data:image/(png|jpeg|jpg|webp|gif);base64,...（上限 256 KiB）。 */
+  image: string;
+  expiresInSecs?: number;
+}
+
 export interface SourceAccountHistory {
   id: SourceId;
   video_id: SourceId;
@@ -334,11 +502,18 @@ export interface SourceAccountHistory {
   updated_at?: string;
 }
 
-export type SourceMethod<Input, Output> = (input: Input, runtime: SourceHost) => Output;
+export type SourceMethod<Input, Output> = (input: Input, runtime: SourceHost) => Output | Promise<Output>;
 type NoInput = Record<string, never>;
 type ById = { id: SourceId };
 type ByEpisode = ById & { ep: number };
-type CategoryRequest = SourcePageRequest & { cate: string; sort?: string | null; jsonOnly?: boolean };
+type CategoryRequest = SourcePageRequest & {
+  cate: string;
+  /** Channel sort/tab key from `channel.sorts`, or `null` when the channel declares no `sorts`. */
+  sort?: string | null;
+  /** Active list sort key from top-level `catalog.sorts` (omitted when undeclared or called from preview/TV). */
+  order?: string | null;
+  jsonOnly?: boolean;
+};
 type WriteResult = JsonValue | void;
 
 /** 赋给 module.exports；在同一进程的不同调用之间不要依赖 JS 全局变量。 */
@@ -377,8 +552,10 @@ export interface SourcePlugin {
   userVideos?: SourceMethod<ById & SourcePageRequest, SourcePage<SourceVideoCard>>;
   following?: SourceMethod<SourcePageRequest, SourcePage<SourceVideoCard>>;
 
-  login?: SourceMethod<{ username: string; password: string }, SourceLoginResult>;
-  register?: SourceMethod<{ username: string; password: string; email: string }, SourceLoginResult>;
+  login?: SourceMethod<SourceAuthSubmitInput, SourceLoginResult>;
+  register?: SourceMethod<SourceAuthRegisterInput, SourceLoginResult>;
+  authSendCode?: SourceMethod<SourceAuthSendCodeInput, SourceAuthSendCodeResult>;
+  authCaptcha?: SourceMethod<SourceAuthCaptchaInput, SourceAuthCaptchaResult>;
   me?: SourceMethod<NoInput, SourceAccountSnapshot>;
   logout?: SourceMethod<NoInput, WriteResult>;
   accountHistory?: SourceMethod<SourcePageRequest, SourcePage<SourceAccountHistory>>;

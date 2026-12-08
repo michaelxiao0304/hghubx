@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
 import { api, type SourceStateSnapshot } from "../shared/api/api";
-import { tr } from "../shared/i18n";
+import { formatUserError } from "../shared/api/errorFormat";
+import { N_, tr } from "../shared/i18n";
 import { isDemoOfflineSource } from "../shared/lib/demoSource";
-import { useTv } from "./TvProvider";
+import { extractSourceChangedSnapshot, notifySourceChanged } from "../shared/lib/sourceEvents";
+import { useTvSource } from "./TvProvider";
 import { TvModal } from "./ui";
 
 export default function TvSourceSwitcher({ onClose, onManage }: {
   onClose: () => void;
   onManage: () => void;
 }) {
-  const { sourceState, refreshSourceState } = useTv();
+  const { sourceState } = useTvSource();
   const initialState = sourceState && sourceState !== "unsupported" ? sourceState : null;
   const [state, setState] = useState<SourceStateSnapshot | null>(initialState);
   const [loading, setLoading] = useState(true);
@@ -31,13 +33,22 @@ export default function TvSourceSwitcher({ onClose, onManage }: {
         if (showError) setError("");
       } catch (e) {
         if (alive && showError) {
-          setError(e instanceof Error && e.message ? e.message : typeof e === "string" && e ? e : tr("加载失败"));
+          setError(formatUserError(e, N_("common.loadFailed")));
         }
       } finally {
         if (alive && showError) setLoading(false);
       }
     };
-    const onSourceChanged = () => { void load(false); };
+    const onSourceChanged = (event: Event) => {
+      const snapshot = extractSourceChangedSnapshot(event);
+      if (snapshot) {
+        setState(snapshot);
+        setLoading(false);
+        setError("");
+        return;
+      }
+      void load(false);
+    };
     void load(true);
     window.addEventListener("hg:source-changed", onSourceChanged);
     return () => {
@@ -60,36 +71,45 @@ export default function TvSourceSwitcher({ onClose, onManage }: {
     try {
       const next = await api.sourceActivate(id);
       setState(next);
-      window.dispatchEvent(new Event("hg:line-changed"));
-      window.dispatchEvent(new Event("hg:source-changed"));
-      refreshSourceState();
+      notifySourceChanged(next);
       onClose();
     } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : typeof e === "string" && e ? e : tr("切换失败"));
+      setError(formatUserError(e, N_("network.switchFailed")));
     } finally {
       setBusyId("");
     }
   };
 
   return (
-    <TvModal id="tv-source-switcher" title={tr("切换视频源")} onClose={handleClose}>
+    <TvModal
+      id="tv-source-switcher"
+      title={tr("common.switchSource")}
+      onClose={handleClose}
+      footer={
+        <div className="tv-options tv-source-switch-footer" data-tv-region="tv-source-switcher-actions">
+          <button data-tv-focus="switch-src-manage" disabled={!!busyId} onClick={() => { onClose(); onManage(); }}>
+            {tr("common.manageSources")}
+          </button>
+        </div>
+      }
+    >
       {loading && sources.length === 0 ? (
-        <p className="tv-source-switch-empty" role="status">{tr("正在加载…")}</p>
+        <p className="tv-source-switch-empty" role="status">{tr("common.loadingPending")}</p>
       ) : error && sources.length === 0 ? (
         <>
           <p role="alert" className="tv-lan-error">{error}</p>
           <div className="tv-options" data-tv-region="tv-source-switcher-retry">
             <button data-tv-focus="switch-src-retry" data-tv-initial="" onClick={() => setRetryTick((n) => n + 1)}>
-              {tr("重试")}
+              {tr("common.retry")}
             </button>
           </div>
         </>
       ) : sources.length === 0 ? (
-        <p className="tv-source-switch-empty">{tr("暂无已安装视频源")}</p>
+        <p className="tv-source-switch-empty">{tr("source.noInstalledVideoSources")}</p>
       ) : (
         <>
           {error && <p role="alert" className="tv-lan-error">{error}</p>}
-          <div className="tv-source-list" role="radiogroup" aria-label={tr("切换视频源")} data-tv-region="tv-source-switcher-list" data-tv-columns="1">
+          <div className="tv-source-list" role="radiogroup" aria-label={tr("common.switchSource")} data-tv-region="tv-source-switcher-list" data-tv-columns="1">
             {sources.map((src) => {
               const switching = busyId === src.id;
               return (
@@ -98,7 +118,6 @@ export default function TvSourceSwitcher({ onClose, onManage }: {
                   className={`tv-source-switch-item${src.active ? " is-active" : ""}`}
                   role="radio"
                   aria-checked={src.active}
-                  aria-current={src.active ? "true" : undefined}
                   data-tv-focus={`switch-src-${src.id}`}
                   data-tv-initial={src.active ? "" : undefined}
                   disabled={!!busyId}
@@ -107,10 +126,10 @@ export default function TvSourceSwitcher({ onClose, onManage }: {
                   <span className="tv-source-head">
                     <span className="tv-source-name">{src.name}</span>
                     <span className="tv-source-ver">v{src.version}</span>
-                    {isDemoOfflineSource(src) && <span className="tv-badge">{tr("示例")}</span>}
+                    {isDemoOfflineSource(src) && <span className="tv-badge">{tr("common.demo")}</span>}
                   </span>
                   <span className="tv-source-switch-status">
-                    {switching ? tr("切换中…") : src.active ? tr("使用中") : ""}
+                    {switching ? tr("settings.switching") : src.active ? tr("common.active") : ""}
                   </span>
                 </button>
               );
@@ -118,11 +137,6 @@ export default function TvSourceSwitcher({ onClose, onManage }: {
           </div>
         </>
       )}
-      <div className="tv-options tv-source-switch-footer" data-tv-region="tv-source-switcher-actions">
-        <button data-tv-focus="switch-src-manage" disabled={!!busyId} onClick={() => { onClose(); onManage(); }}>
-          {tr("管理视频源")}
-        </button>
-      </div>
     </TvModal>
   );
 }

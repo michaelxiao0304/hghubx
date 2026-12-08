@@ -156,118 +156,334 @@ fn persist_limit_mb(limit_mb: u64) -> Result<(), String> {
         let _ = std::fs::create_dir_all(parent);
     }
     let bytes = serde_json::to_vec_pretty(&CacheConfigFile { limit_mb })
-        .map_err(|e| format!("序列化缓存设置失败：{e}"))?;
+        .map_err(|e| crate::i18n_err::fmt1("error.cacheSerializeFailed", e))?;
     let tmp = path.with_extension("json.tmp");
     if let Err(err) = std::fs::write(&tmp, &bytes) {
-        return Err(format!("写入缓存设置失败：{err}"));
+        return Err(crate::i18n_err::fmt1("error.cacheWriteFailed", err));
     }
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("保存缓存设置失败：{e}")
+        crate::i18n_err::fmt1("error.cacheSaveFailed", e)
     })
 }
 
 pub fn set_limit_mb(app: &tauri::AppHandle, limit_mb: u64) -> Result<CacheStatsReport, String> {
     let valid = normalize_limit_mb(limit_mb)
-        .ok_or_else(|| "缓存上限须为 0（无上限）或 32–65536 MB".to_string())?;
+        .ok_or_else(|| crate::i18n_err::key("error.cacheLimitRangeInvalid"))?;
     persist_limit_mb(valid)?;
     CACHE_LIMIT_MB.store(valid, Ordering::Release);
     crate::media::apply_cache_limits(&bucket_limits(valid));
     Ok(cache_stats(app))
 }
 
-/// Bounded or unlimited in-memory cache with automatic LRU eviction when capped.
+const DEFERRED_DROP_MIN_BYTES: usize = 64 * 1024;
+const MAX_DEFERRED_DROP_BYTES: usize = 64 * 1024 * 1024;
+
+struct DeferredDropQueue {
+    items: Vec<Box<dyn std::any::Any + Send>>,
+    bytes: usize,
+    draining: bool,
+}
+
+static DEFERRED_DROP: Lazy<Mutex<DeferredDropQueue>> = Lazy::new(|| {
+    Mutex::new(DeferredDropQueue {
+        items: Vec::new(),
+        bytes: 0,
+        draining: false,
+    })
+});
+
+struct DeferredDrainGuard {
+    active: bool,
+}
+
+impl Drop for DeferredDrainGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let batch = {
+                let mut q = DEFERRED_DROP.lock().unwrap_or_else(|e| e.into_inner());
+                q.bytes = 0;
+                q.draining = false;
+                std::mem::take(&mut q.items)
+            };
+            drop(batch);
+        }
+    }
+}
+
+fn drain_deferred_drops(mut guard: DeferredDrainGuard) {
+    loop {
+        let batch = {
+            let mut q = DEFERRED_DROP.lock().unwrap_or_else(|e| e.into_inner());
+            if q.items.is_empty() {
+                q.bytes = 0;
+                q.draining = false;
+                guard.active = false;
+                return;
+            }
+            q.bytes = 0;
+            std::mem::take(&mut q.items)
+        };
+        drop(batch);
+    }
+}
+
+/// Offload large evicted cache buffers (`>= 64 KiB`) onto a single-flight Tokio blocking
+/// drainer so callers never stall on `munmap` / allocator teardown while holding cache mutexes.
+#[inline(never)]
+fn defer_drop<T: Send + 'static>(payload: T, bytes: usize) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        drop(payload);
+        return;
+    };
+    let boxed: Box<dyn std::any::Any + Send> = Box::new(payload);
+    let mut rejected = None;
+    let mut spawn_guard = None;
+    {
+        let mut q = DEFERRED_DROP.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.items.is_empty() && q.bytes.saturating_add(bytes) > MAX_DEFERRED_DROP_BYTES {
+            rejected = Some(boxed);
+        } else {
+            q.items.push(boxed);
+            q.bytes = q.bytes.saturating_add(bytes);
+            if !q.draining {
+                q.draining = true;
+                spawn_guard = Some(DeferredDrainGuard { active: true });
+            }
+        }
+    }
+    drop(rejected);
+    if let Some(guard) = spawn_guard {
+        handle.spawn_blocking(move || drain_deferred_drops(guard));
+    }
+}
+
+struct LruNode<V> {
+    key: Arc<str>,
+    value: V,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded or unlimited in-memory cache with automatic O(1) LRU eviction when capped.
 pub struct LruCache<V> {
-    entries: HashMap<String, (V, usize, u64)>,
+    index: HashMap<Arc<str>, usize>,
+    nodes: Vec<Option<LruNode<V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     total_bytes: usize,
     max_items: Option<usize>,
     max_bytes: Option<usize>,
-    clock: u64,
 }
 
 impl<V> LruCache<V> {
     pub fn new(max_items: usize, max_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             total_bytes: 0,
             max_items: Some(max_items),
             max_bytes: Some(max_bytes),
-            clock: 0,
         }
     }
 
-    fn tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let Some(node) = self.nodes[idx].as_mut() else {
+                return;
+            };
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => {
+                if let Some(prev_node) = self.nodes[p].as_mut() {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(next_node) = self.nodes[n].as_mut() {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
     }
 
-    pub fn set_limits(&mut self, max_items: Option<usize>, max_bytes: Option<usize>) {
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        match old_head {
+            Some(h) => {
+                if let Some(head_node) = self.nodes[h].as_mut() {
+                    head_node.prev = Some(idx);
+                }
+            }
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_front(idx);
+    }
+
+    fn pop_lru_node(&mut self) -> Option<LruNode<V>> {
+        let idx = self.tail?;
+        self.detach(idx);
+        let node = self.nodes[idx].take();
+        if let Some(ref evicted) = node {
+            self.index.remove(&evicted.key);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.free.push(idx);
+        node
+    }
+
+    pub fn set_limits(&mut self, max_items: Option<usize>, max_bytes: Option<usize>)
+    where
+        V: Send + 'static,
+    {
         self.max_items = max_items;
         self.max_bytes = max_bytes;
-        self.evict_excess(false, 0);
+        let mut evicted = Vec::new();
+        let mut evicted_bytes = 0usize;
+        self.evict_excess(false, 0, &mut evicted, &mut evicted_bytes);
+        if self.index.is_empty() {
+            self.nodes.clear();
+            self.free.clear();
+        }
+        if evicted_bytes >= DEFERRED_DROP_MIN_BYTES {
+            defer_drop(evicted, evicted_bytes);
+        }
     }
 
-    fn evict_excess(&mut self, reserve_slot: bool, incoming_bytes: usize) {
+    fn evict_excess(
+        &mut self,
+        reserve_slot: bool,
+        incoming_bytes: usize,
+        evicted: &mut Vec<LruNode<V>>,
+        evicted_bytes: &mut usize,
+    ) {
         let slot = usize::from(reserve_slot);
-        while !self.entries.is_empty()
+        while !self.index.is_empty()
             && (self
                 .max_items
-                .is_some_and(|m| self.entries.len().saturating_add(slot) > m)
+                .is_some_and(|m| self.index.len().saturating_add(slot) > m)
                 || self
                     .max_bytes
                     .is_some_and(|m| self.total_bytes.saturating_add(incoming_bytes) > m))
         {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, _, ts))| *ts)
-                .map(|(k, _)| k.clone())
-            else {
+            let Some(node) = self.pop_lru_node() else {
                 break;
             };
-            if let Some((_, evicted_bytes, _)) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
-            }
+            *evicted_bytes = evicted_bytes.saturating_add(node.bytes);
+            evicted.push(node);
         }
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.index.contains_key(key)
     }
 
     pub fn get(&mut self, key: &str) -> Option<V>
     where
         V: Clone,
     {
-        let next = self.tick();
-        let entry = self.entries.get_mut(key)?;
-        entry.2 = next;
-        Some(entry.0.clone())
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|node| node.value.clone())
     }
 
-    pub fn insert(&mut self, key: String, value: V, bytes: usize) {
+    pub fn insert(&mut self, key: String, value: V, bytes: usize)
+    where
+        V: Send + 'static,
+    {
         if self.max_items == Some(0) || self.max_bytes.is_some_and(|m| bytes > m) {
+            if bytes >= DEFERRED_DROP_MIN_BYTES {
+                defer_drop(value, bytes);
+            }
             return;
         }
-        if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        let mut evicted = Vec::new();
+        let mut evicted_bytes = 0usize;
+        if let Some(old_idx) = self.index.remove(key.as_str()) {
+            self.detach(old_idx);
+            if let Some(old) = self.nodes[old_idx].take() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                evicted_bytes = evicted_bytes.saturating_add(old.bytes);
+                evicted.push(old);
+            }
+            self.free.push(old_idx);
         }
-        self.evict_excess(true, bytes);
-        let ts = self.tick();
-        self.entries.insert(key, (value, bytes, ts));
+        self.evict_excess(true, bytes, &mut evicted, &mut evicted_bytes);
+        let key_arc: Arc<str> = Arc::from(key);
+        let node = LruNode {
+            key: Arc::clone(&key_arc),
+            value,
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_front(idx);
+        self.index.insert(key_arc, idx);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if evicted_bytes >= DEFERRED_DROP_MIN_BYTES {
+            defer_drop(evicted, evicted_bytes);
+        }
     }
 
     pub fn remove(&mut self, key: &str) {
-        if let Some((_, bytes, _)) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        if let Some(idx) = self.index.remove(key) {
+            self.detach(idx);
+            if let Some(node) = self.nodes[idx].take() {
+                self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+            }
+            self.free.push(idx);
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    pub fn clear(&mut self)
+    where
+        V: Send + 'static,
+    {
+        let evicted_bytes = self.total_bytes;
+        let old_index = std::mem::take(&mut self.index);
+        let old_nodes = std::mem::take(&mut self.nodes);
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.total_bytes = 0;
+        if evicted_bytes >= DEFERRED_DROP_MIN_BYTES {
+            defer_drop((old_index, old_nodes), evicted_bytes);
+        }
     }
 
     pub fn stats(&self) -> (usize, usize, usize) {
         (
-            self.entries.len(),
+            self.index.len(),
             self.total_bytes,
             self.max_bytes.unwrap_or(0),
         )
@@ -313,7 +529,7 @@ fn dir_bytes_recursive(dir: &Path, depth: usize) -> u64 {
 }
 
 #[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "linux",
     target_os = "macos",
     target_os = "ios",
     target_os = "windows",
@@ -346,6 +562,13 @@ fn remove_dir_contents_best_effort(dir: &Path, skip_top_names: &[&str]) {
     }
 }
 
+#[cfg(target_env = "ohos")]
+const OHOS_ARKWEB_CACHE_SUBDIRS: &[&str] = &[
+    "web/Cache",
+    "web/Code Cache",
+    "web/GPUCache",
+];
+
 fn disk_cache_bytes(app: &tauri::AppHandle) -> u64 {
     use tauri::Manager;
     let Ok(cache_dir) = app.path().app_cache_dir() else {
@@ -366,7 +589,41 @@ fn disk_cache_bytes(app: &tauri::AppHandle) -> u64 {
             .map(|p| dir_bytes_recursive(&p, 0))
             .sum()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_env = "ohos")]
+    {
+        // On HarmonyOS, app_cache_dir() contains ArkWeb's `web/` profile (Local Storage,
+        // Session Storage, IndexedDB, Cookies). Measure only non-web entries plus pure
+        // ArkWeb HTTP/Code/GPU cache subdirectories to stay aligned with clear_all().
+        let mut total = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("web") || name.to_ascii_lowercase().starts_with("web"))
+                {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                } else if meta.is_dir() {
+                    total = total.saturating_add(dir_bytes_recursive(&path, 1));
+                }
+            }
+        }
+        for sub in OHOS_ARKWEB_CACHE_SUBDIRS {
+            total = total.saturating_add(dir_bytes_recursive(&cache_dir.join(sub), 0));
+        }
+        total
+    }
+    #[cfg(not(any(target_os = "windows", target_env = "ohos")))]
     {
         dir_bytes_recursive(&cache_dir, 0)
     }
@@ -408,18 +665,24 @@ pub struct CacheClearReport {
 
 pub async fn clear_all(webview: &tauri::Webview) -> Result<CacheClearReport, String> {
     use tauri::Manager;
-    let app = webview.app_handle();
-    let before = cache_stats(app).used_bytes;
+    let app = webview.app_handle().clone();
+    let app_before = app.clone();
+    let before = tokio::task::spawn_blocking(move || cache_stats(&app_before).used_bytes)
+        .await
+        .unwrap_or(0);
     crate::media::clear_caches();
-    if let Ok(cache_dir) = app.path().app_cache_dir() {
-        crate::updater::cleanup_tv_updates(&cache_dir);
-    }
+    crate::source::browser_fetch::clear_all(Some(&app));
+    let cache_dir = app.path().app_cache_dir().ok();
 
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     let web_cache = {
         linux::clear(webview).await?;
-        if let Ok(cache_dir) = app.path().app_cache_dir() {
-            remove_dir_contents_best_effort(&cache_dir, &["webkit"]);
+        if let Some(dir) = cache_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::updater::cleanup_tv_updates(&dir);
+                remove_dir_contents_best_effort(&dir, &["webkit"]);
+            })
+            .await;
         }
         true
     };
@@ -427,49 +690,93 @@ pub async fn clear_all(webview: &tauri::Webview) -> Result<CacheClearReport, Str
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let web_cache = {
         apple::clear();
-        if let Ok(cache_dir) = app.path().app_cache_dir() {
-            remove_dir_contents_best_effort(&cache_dir, &[]);
+        if let Some(dir) = cache_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::updater::cleanup_tv_updates(&dir);
+                remove_dir_contents_best_effort(&dir, &[]);
+            })
+            .await;
         }
         true
     };
 
     #[cfg(target_os = "windows")]
     let web_cache = {
-        if let Ok(cache_dir) = app.path().app_cache_dir() {
-            // Only remove WebView2 disk/code/GPU cache folders; never touch Local Storage or Cookies.
-            for sub in [
-                "EBWebView/Default/Cache/Cache_Data",
-                "EBWebView/Default/Code Cache",
-                "EBWebView/Default/GPUCache",
-            ] {
-                remove_dir_contents_best_effort(&cache_dir.join(sub), &[]);
-            }
+        if let Some(dir) = cache_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::updater::cleanup_tv_updates(&dir);
+                // Only remove WebView2 disk/code/GPU cache folders; never touch Local Storage or Cookies.
+                for sub in [
+                    "EBWebView/Default/Cache/Cache_Data",
+                    "EBWebView/Default/Code Cache",
+                    "EBWebView/Default/GPUCache",
+                ] {
+                    remove_dir_contents_best_effort(&dir.join(sub), &[]);
+                }
+            })
+            .await;
         }
         true
     };
 
     #[cfg(target_os = "android")]
     let web_cache = {
-        if let Ok(cache_dir) = app.path().app_cache_dir() {
-            // Live Chromium WebView HTTP cache is cleared via MainActivity's WebView.clearCache(true).
-            remove_dir_contents_best_effort(&cache_dir, &["webview"]);
+        if let Some(dir) = cache_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::updater::cleanup_tv_updates(&dir);
+                // Live Chromium WebView HTTP cache is cleared via MainActivity's WebView.clearCache(true).
+                remove_dir_contents_best_effort(&dir, &["webview"]);
+            })
+            .await;
         }
         false
     };
 
+    #[cfg(target_env = "ohos")]
+    let web_cache = {
+        if let Some(dir) = cache_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::updater::cleanup_tv_updates(&dir);
+                // Preserve ArkWeb Local Storage, Session Storage, IndexedDB, and Cookies under `web/`
+                // (Invariant 7); clear only non-web cache entries and ArkWeb's pure HTTP/Code/GPU caches.
+                remove_dir_contents_best_effort(&dir, &["web"]);
+                for sub in OHOS_ARKWEB_CACHE_SUBDIRS {
+                    remove_dir_contents_best_effort(&dir.join(sub), &[]);
+                }
+            })
+            .await;
+        }
+        true
+    };
+
     #[cfg(not(any(
-        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "linux",
         target_os = "macos",
         target_os = "ios",
         target_os = "windows",
         target_os = "android"
     )))]
-    let web_cache = false;
+    let web_cache = {
+        if let Some(dir) = cache_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::updater::cleanup_tv_updates(&dir);
+            })
+            .await;
+        }
+        false
+    };
 
-    let after = cache_stats(app).used_bytes;
+    let app_after = app.clone();
+    let after = tokio::task::spawn_blocking(move || cache_stats(&app_after).used_bytes)
+        .await
+        .unwrap_or(0);
+    #[cfg(target_env = "ohos")]
+    let platform = "harmony";
+    #[cfg(not(target_env = "ohos"))]
+    let platform = std::env::consts::OS;
     Ok(CacheClearReport {
         web_cache,
-        platform: std::env::consts::OS,
+        platform,
         freed_bytes: before.saturating_sub(after),
         remaining_bytes: after,
     })
@@ -509,7 +816,7 @@ mod linux {
         webview
             .with_webview(move |platform| {
                 let Some(manager) = platform.inner().website_data_manager() else {
-                    let _ = done.send(Err("WebKit 数据管理器不可用".to_string()));
+                    let _ = done.send(Err(crate::i18n_err::key("error.webkitDataManagerUnavailable")));
                     return;
                 };
                 manager.clear(
@@ -521,13 +828,13 @@ mod linux {
                     },
                 );
             })
-            .map_err(|error| format!("无法访问 WebView：{error}"))?;
+            .map_err(|error| crate::i18n_err::fmt1("error.webviewAccessFailed", error))?;
 
         match tokio::time::timeout(Duration::from_secs(20), result).await {
             Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => Err(format!("WebKit 缓存清理失败：{error}")),
-            Ok(Err(_)) => Err("WebKit 缓存清理未返回结果".to_string()),
-            Err(_) => Err("WebKit 缓存清理超时".to_string()),
+            Ok(Ok(Err(error))) => Err(crate::i18n_err::fmt1("error.webkitCacheClearFailed", error)),
+            Ok(Err(_)) => Err(crate::i18n_err::key("error.webkitCacheClearNoResult")),
+            Err(_) => Err(crate::i18n_err::key("error.webkitCacheClearTimeout")),
         }
     }
 

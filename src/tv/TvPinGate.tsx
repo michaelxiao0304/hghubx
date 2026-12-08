@@ -3,7 +3,7 @@ import { tr, useLocale } from "../shared/i18n";
 import { exitApp } from "../shared/lib/appLifecycle";
 import { Logo } from "../shared/ui/icons";
 import { disableTvPin, enableTvPin, unlockTvSession, useTvPin, verifyTvPin } from "./pinLock";
-import { focusElement, useRemoteScope, type RemoteKey } from "./remote";
+import { focusElement, registerModalElement, useRemoteScope, type RemoteKey } from "./remote";
 import { TvModal } from "./ui";
 
 const KEYPAD = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "delete"] as const;
@@ -86,13 +86,13 @@ function TvPinPad({
   });
 
   const statusText = lockedOut
-    ? tr("连续输错次数过多，请 {0} 秒后再试", cooldownLeft)
+    ? tr("tv.tooManyIncorrectAttemptsTryAgain", cooldownLeft)
     : error;
 
   return (
     <div className="tv-pin-pad">
       <p className="tv-pin-prompt">{prompt}</p>
-      <div className="tv-pin-dots" role="status" aria-live="polite" aria-label={tr("已输入 {0} 位，共 4 位密码", digits.length)}>
+      <div className="tv-pin-dots" role="status" aria-live="polite" aria-label={tr("tv.enteredOf4PinDigits", digits.length)}>
         {[0, 1, 2, 3].map(index => {
           const filled = index < digits.length;
           const current = !lockedOut && index === digits.length;
@@ -112,15 +112,29 @@ function TvPinPad({
         {KEYPAD.map(item => {
           if (item === "clear") {
             return (
-              <button key={item} type="button" className="tv-pin-action" data-tv-focus={`${focusPrefix}-key-clear`} onClick={clearAll}>
-                {tr("清空")}
+              <button
+                key={item}
+                type="button"
+                className="tv-pin-action"
+                aria-disabled={lockedOut || undefined}
+                data-tv-focus={`${focusPrefix}-key-clear`}
+                onClick={clearAll}
+              >
+                {tr("common.clearShort")}
               </button>
             );
           }
           if (item === "delete") {
             return (
-              <button key={item} type="button" className="tv-pin-action" data-tv-focus={`${focusPrefix}-key-delete`} onClick={() => { removeLast(); }}>
-                {tr("删除")}
+              <button
+                key={item}
+                type="button"
+                className="tv-pin-action"
+                aria-disabled={lockedOut || undefined}
+                data-tv-focus={`${focusPrefix}-key-delete`}
+                onClick={() => { removeLast(); }}
+              >
+                {tr("common.delete")}
               </button>
             );
           }
@@ -128,9 +142,10 @@ function TvPinPad({
             <button
               key={item}
               type="button"
+              aria-disabled={lockedOut || undefined}
               data-tv-initial={item === "1" ? "" : undefined}
               data-tv-focus={`${focusPrefix}-key-${item}`}
-              aria-label={tr("数字 {0}", item)}
+              aria-label={tr("tv.digit", item)}
               onClick={() => appendDigit(item)}
             >
               {item}
@@ -191,18 +206,18 @@ export function TvPinSettingsModal({
   const [error, setError] = useState("");
   const { cooldownLeft, recordFailure, resetFailures } = usePinCooldown();
 
-  const title = mode === "setup" ? tr("设置 4 位启动密码") : mode === "disable" ? tr("关闭启动密码") : tr("修改启动密码");
+  const title = mode === "setup" ? tr("tv.set4DigitLaunchPin") : mode === "disable" ? tr("tv.disableLaunchPin") : tr("tv.changeLaunchPin");
   const prompt = step === "verify"
-    ? (mode === "disable" ? tr("请输入当前 4 位 PIN 码以关闭启动密码") : tr("请输入当前 4 位 PIN 码"))
+    ? (mode === "disable" ? tr("tv.enterCurrent4DigitPinTo") : tr("tv.enterCurrent4DigitPin"))
     : step === "enter"
-      ? tr("请输入新的 4 位数字 PIN 码")
-      : tr("请再次输入相同的 4 位 PIN 码以确认");
+      ? tr("tv.enterANew4DigitNumeric")
+      : tr("tv.reEnterTheSame4Digit");
 
   const handleComplete = (code: string) => {
     if (step === "verify") {
       if (!verifyTvPin(code)) {
         recordFailure();
-        setError(tr("PIN 码错误，请重试"));
+        setError(tr("tv.incorrectPinPleaseRetry"));
         return;
       }
       resetFailures();
@@ -210,7 +225,7 @@ export function TvPinSettingsModal({
       if (mode === "disable") {
         try {
           disableTvPin();
-          onDone(tr("启动密码已关闭"));
+          onDone(tr("tv.launchPinDisabled"));
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause));
         }
@@ -228,12 +243,12 @@ export function TvPinSettingsModal({
     if (code !== draft) {
       setDraft("");
       setStep("enter");
-      setError(tr("两次输入的密码不一致，请重新设置"));
+      setError(tr("tv.pinsDoNotMatchPleaseEnter"));
       return;
     }
     try {
       enableTvPin(code);
-      onDone(mode === "setup" ? tr("启动密码已开启，下次进入软件生效") : tr("启动密码已更新"));
+      onDone(mode === "setup" ? tr("tv.launchPinEnabledTakesEffectOn") : tr("tv.launchPinUpdated"));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     }
@@ -248,8 +263,10 @@ export function TvPinSettingsModal({
         error={error}
         cooldownLeft={step === "verify" ? cooldownLeft : 0}
         onClearError={() => setError("")}
+        onBackEmpty={onClose}
         onComplete={handleComplete}
       />
+      {mode === "setup" && <p className="tv-pin-recovery">{tr("tv.pinRecoveryHint")}</p>}
     </TvModal>
   );
 }
@@ -259,10 +276,12 @@ export default function TvPinGate({ children }: { children: ReactNode }) {
   const pin = useTvPin();
   const rootRef = useRef<HTMLElement>(null);
   const [error, setError] = useState("");
+  const [hadFailure, setHadFailure] = useState(false);
   const { cooldownLeft, recordFailure, resetFailures } = usePinCooldown();
 
   useLayoutEffect(() => {
     if (!pin.locked) return undefined;
+    const unregisterModal = registerModalElement(rootRef.current);
     const focusInitial = () => {
       const initial = rootRef.current?.querySelector<HTMLElement>("[data-tv-initial]");
       if (initial && (!document.activeElement || !rootRef.current?.contains(document.activeElement))) {
@@ -271,13 +290,16 @@ export default function TvPinGate({ children }: { children: ReactNode }) {
     };
     focusInitial();
     const frame = window.requestAnimationFrame(focusInitial);
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      unregisterModal();
+      window.cancelAnimationFrame(frame);
+    };
   }, [pin.locked]);
 
   if (!pin.locked) return <>{children}</>;
 
   return (
-    <main ref={rootRef} className="tv-pin-gate" data-tv-modal="tv-pin-gate" aria-label={tr("输入解锁密码")}>
+    <main ref={rootRef} className="tv-pin-gate" data-tv-modal="tv-pin-gate" aria-label={tr("tv.enterUnlockPin")}>
       <section className="tv-pin-card">
         <div className="tv-pin-brand">
           <Logo size={34} />
@@ -288,7 +310,7 @@ export default function TvPinGate({ children }: { children: ReactNode }) {
         <TvPinPad
           scopeId="tv-pin-gate"
           focusPrefix="pin-gate"
-          prompt={tr("请输入 4 位 PIN 码进入软件")}
+          prompt={tr("tv.enterYour4DigitPinTo")}
           error={error}
           cooldownLeft={cooldownLeft}
           onClearError={() => setError("")}
@@ -296,13 +318,16 @@ export default function TvPinGate({ children }: { children: ReactNode }) {
           onComplete={code => {
             if (unlockTvSession(code)) {
               resetFailures();
+              setHadFailure(false);
               setError("");
             } else {
               recordFailure();
-              setError(tr("PIN 码错误，请重新输入"));
+              setHadFailure(true);
+              setError(tr("tv.incorrectPinPleaseTryAgain"));
             }
           }}
         />
+        {hadFailure && <p className="tv-pin-recovery">{tr("tv.pinRecoveryHint")}</p>}
       </section>
     </main>
   );

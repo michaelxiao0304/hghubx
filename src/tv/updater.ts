@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { api, APP_VERSION, type UpdateInfo } from "../shared/api/api";
+import { formatUserError } from "../shared/api/errorFormat";
 import { N_ } from "../shared/i18n";
 
 export type TvUpdatePhase = "connecting" | "downloading" | "verifying" | "ready";
@@ -71,15 +72,48 @@ export function formatApkSize(bytes?: number | null): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-export function summarizeReleaseNotes(notes?: string): string[] {
+export type TvReleaseNoteLine = {
+  kind: "heading" | "item";
+  text: string;
+};
+
+function cleanTvReleaseNoteInline(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, "$1")
+    .replace(/`+([^`\n]+)`+/g, "$1")
+    .replace(/(\*\*|__)([^\n]+?)\1/g, "$2")
+    .replace(/(\*|_)([^\n]+?)\1/g, "$2")
+    .replace(/\\([\\`*_![\]])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function parseTvReleaseNotes(notes?: string): TvReleaseNoteLine[] {
   if (!notes) return [];
-  return notes
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith("#"))
-    .map((line) => line.replace(/^(?:[-*•]|\d+\.)\s+/, "").replace(/\*\*/g, "").trim())
-    .filter((line) => line.length > 0)
-    .slice(0, 5);
+  const out: TvReleaseNoteLine[] = [];
+  for (const rawLine of notes.split(/\r\n?|\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^[-*_]{3,}$/.test(trimmed)) continue;
+    const heading = /^#{1,6}\s+(.+?)(?:\s+#+)?$/.exec(trimmed);
+    if (heading) {
+      const text = cleanTvReleaseNoteInline(heading[1]);
+      if (text) out.push({ kind: "heading", text });
+      continue;
+    }
+    const stripped = trimmed
+      .replace(/^>\s*/, "")
+      .replace(/^(?:[-*+•]|\d{1,9}[.)])\s+/, "");
+    const text = cleanTvReleaseNoteInline(stripped);
+    if (text) out.push({ kind: "item", text });
+  }
+  return out;
+}
+
+export function summarizeReleaseNotes(notes?: string): string[] {
+  return parseTvReleaseNotes(notes)
+    .filter((entry) => entry.kind === "item")
+    .map((entry) => entry.text);
 }
 
 const snap = () => state;
@@ -103,8 +137,7 @@ export function checkTvUpdate(manual = true): Promise<boolean> {
     return true;
   }).catch((e: unknown) => {
     if (snap().status === "checking") {
-      const msg = e instanceof Error ? e.message : String(e);
-      emit({ status: snap().info?.has_update ? "available" : "error", error: msg });
+      emit({ status: snap().info?.has_update ? "available" : "error", error: formatUserError(e, N_("common.failed")) });
     }
     return false;
   }).finally(() => { pendingCheck = null; });
@@ -115,7 +148,7 @@ export function installCachedTvUpdate(): string {
   const bridge = window.HGhubXTvInstaller;
   if (!bridge) {
     emit({
-      installerMessage: N_("更新包已就绪，请在电视上完成安装。"),
+      installerMessage: N_("tv.updatePackageIsReadyComplete"),
       error: "",
     });
     return "unsupported";
@@ -129,13 +162,13 @@ export function installCachedTvUpdate(): string {
   if (outcome === "launched") {
     emit({
       status: "downloaded",
-      installerMessage: N_("已打开系统安装界面，请按遥控器确认安装。"),
+      installerMessage: N_("tv.systemInstallerOpenedConfirm"),
       error: "",
     });
   } else if (outcome === "permission_requested") {
     emit({
       status: "downloaded",
-      installerMessage: N_("请在系统设置中开启「允许安装未知应用」，按返回键回到本应用后会自动继续安装。"),
+      installerMessage: N_("tv.enableInstallUnknownAppsInSystem"),
       error: "",
     });
   } else if (outcome === "missing") {
@@ -144,13 +177,13 @@ export function installCachedTvUpdate(): string {
       downloadedUrl: "",
       downloadedSource: "",
       installerMessage: "",
-      error: N_("缓存的更新包不存在或已被清理，请重新下载。"),
+      error: N_("tv.cachedUpdatePackageIsMissingOr"),
     });
   } else {
     emit({
       status: "downloaded",
       installerMessage: "",
-      error: N_("调起系统安装器失败，请检查电视「允许安装未知应用」权限后重试。"),
+      error: N_("tv.couldNotOpenSystemInstallerCheck"),
     });
   }
   return outcome;
@@ -160,7 +193,7 @@ export async function downloadAndInstallTvUpdate(): Promise<void> {
   if (state.status === "downloading" || state.status === "checking") return;
   const asset = state.info?.asset;
   if (!state.info?.has_update || !asset?.url) {
-    emit({ error: N_("当前新版本暂未提供适配本机架构的 APK 安装包。") });
+    emit({ error: N_("tv.noApkMatchingThisDevicesArchitecture") });
     return;
   }
   emit({
@@ -201,11 +234,10 @@ export async function downloadAndInstallTvUpdate(): Promise<void> {
     });
     installCachedTvUpdate();
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
     emit({
       status: state.info?.has_update ? "available" : "error",
       progress: null,
-      error: msg,
+      error: formatUserError(e, N_("common.failed")),
     });
   }
 }
@@ -216,7 +248,7 @@ export function cancelTvUpdateDownload(): void {
     emit({
       status: state.info?.has_update ? "available" : "idle",
       progress: null,
-      error: N_("下载已取消"),
+      error: N_("tv.downloadCanceled"),
     });
   }
 }

@@ -13,7 +13,7 @@
 - 沿用与既有 `com.hghubx.tv` 相同的签名证书与单调递增 `versionCode`，支持直接覆盖升级，保留已导入视频源、本机片库、本机收藏、观看记录与启动 PIN。
 
 ## 致谢
-- 仅代码贡献者用裸 `@username`（勿加反引号，GitHub Release 会据此展示 Contributors 头像栏）；仅提 issue 的反馈者用反引号 `` `username` ``（不带 `@`），避免误入 Contributors；无内容时整段删除。
+- 仅代码贡献者用裸 `@username`（勿加反引号，GitHub Release 会据此展示 Contributors 头像栏）；仅提 issue 的反馈者与 i18n 语言包翻译贡献者单独说明并用反引号 `` `username` ``（不带 `@`），避免误入代码 Contributors；无内容时整段删除。
 
 ## 验证
 - TV workflow run id；TV 遥控器验收与实机回归结论。

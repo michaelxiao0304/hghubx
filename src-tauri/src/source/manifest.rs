@@ -9,12 +9,22 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const SHARE_CODE_PREFIX: &str = "hghubx-src://";
+pub const SHARE_BUNDLE_PREFIX: &str = "hghubx-bundle://";
+pub const SHARE_BUNDLE_VERSION: u32 = 1;
+pub const SHARE_BUNDLE_INDEX_VERSION: u32 = 2;
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const SUPPORTED_API_VERSION: &str = "1";
-pub const MAX_SHARE_CODE_BYTES: usize = 512 * 1024;
-pub const MAX_PACKAGE_JSON_BYTES: usize = 512 * 1024;
-pub const MAX_CODE_BYTES: usize = 256 * 1024;
-pub const MAX_ORIGINS: usize = 16;
+pub const MAX_SHARE_CODE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_IMPORT_PAYLOAD_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_SHARE_LINK_PAYLOAD_BYTES: usize = MAX_IMPORT_PAYLOAD_BYTES;
+pub const SHARE_LINK_CHUNK_MAX_COMPRESSED_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_SHARE_BUNDLE_SOURCES: usize = 1000;
+pub const MAX_SHARE_BUNDLE_PARTS: usize = 32;
+pub const MAX_SHARE_BUNDLE_JSON_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PACKAGE_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ORIGINS: usize = 64;
+pub const MAX_PUBLISH_ORIGINS: usize = 16;
 pub const MAX_UPDATE_URLS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +48,26 @@ pub struct SourceNetwork {
     pub media_origins: Vec<String>,
     #[serde(default)]
     pub publish_origins: Vec<String>,
+    /// Optional fetch mode: `"http"` (default) or `"browser"` (WebView-backed GET fetching).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+impl SourceNetwork {
+    pub fn is_browser_mode(&self) -> bool {
+        self.mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| m.eq_ignore_ascii_case("browser"))
+    }
+
+    pub fn normalized_mode(&self) -> Option<&'static str> {
+        if self.is_browser_mode() {
+            Some("browser")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,9 +138,70 @@ pub struct ImageDecryptConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct HlsUnwrapConfig {
+    pub kind: String,
+    pub chunk: String,
+    pub encoding: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsUnwrapEncoding {
+    /// Byte 0 is compression flag (`0x00` raw, `0x01` zlib); remainder is payload.
+    FlagZlib,
+    /// Entire chunk payload is raw HLS playlist or segment bytes.
+    Raw,
+    /// Entire chunk payload is zlib-compressed HLS playlist or segment bytes.
+    Zlib,
+}
+
+impl HlsUnwrapEncoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FlagZlib => "flag-zlib",
+            Self::Raw => "raw",
+            Self::Zlib => "zlib",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HlsUnwrapSpec {
+    pub chunk: [u8; 4],
+    pub encoding: HlsUnwrapEncoding,
+}
+
+impl HlsUnwrapSpec {
+    pub fn chunk_str(&self) -> &str {
+        std::str::from_utf8(&self.chunk).unwrap_or("????")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SourceMediaConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_decrypt: Option<ImageDecryptConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_unwrap: Option<HlsUnwrapConfig>,
+    /// Optional declared cover aspect hint (`"portrait"`, `"landscape"`, `"square"`, or `"auto"`).
+    /// When omitted or `"auto"`, clients infer and cache the source's cover aspect automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_aspect: Option<String>,
+}
+
+impl SourceMediaConfig {
+    pub fn normalized_cover_aspect(&self) -> Option<&'static str> {
+        let raw = self.cover_aspect.as_deref()?.trim();
+        if raw.eq_ignore_ascii_case("portrait") {
+            Some("portrait")
+        } else if raw.eq_ignore_ascii_case("landscape") {
+            Some("landscape")
+        } else if raw.eq_ignore_ascii_case("square") {
+            Some("square")
+        } else {
+            None
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -203,6 +294,8 @@ pub struct SourceCatalogConfig {
     pub shortcuts: Vec<CatalogShortcut>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<CatalogChannel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorts: Vec<CatalogSort>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,6 +303,90 @@ pub struct SourceCatalogConfig {
 pub struct SourceLinksConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_id_path_pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthFieldType {
+    Text,
+    Email,
+    Tel,
+    Password,
+    Code,
+    Captcha,
+    Turnstile,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceAuthField {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub field_type: AuthFieldType,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_complete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceAuthFormConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<SourceAuthField>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceAccountFeatures {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorites: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub following: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceAccountConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<SourceAuthFormConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register: Option<SourceAuthFormConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<SourceAccountFeatures>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,6 +412,8 @@ pub struct SourceManifest {
     pub catalog: Option<SourceCatalogConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<SourceLinksConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<SourceAccountConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -248,6 +427,25 @@ pub struct SourceSignature {
     pub sig: String,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct CachedCodeSha256(std::sync::OnceLock<String>);
+
+impl Clone for CachedCodeSha256 {
+    fn clone(&self) -> Self {
+        // Start uninitialized on deep clone so mutating `code` afterwards never returns a stale digest;
+        // `Arc<SourcePackage>` clones share the initialized cache in place.
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedCodeSha256 {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedCodeSha256 {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcePackage {
@@ -258,55 +456,426 @@ pub struct SourcePackage {
     pub update_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SourceSignature>,
+    #[serde(skip)]
+    pub(crate) code_sha256: CachedCodeSha256,
+}
+
+impl SourcePackage {
+    pub(crate) fn code_sha256(&self) -> &str {
+        self.code_sha256.0.get_or_init(|| {
+            let digest = ring::digest::digest(&ring::digest::SHA256, self.code.as_bytes());
+            let mut hex = String::with_capacity(64);
+            for b in digest.as_ref() {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        })
+    }
+}
+
+/// Encode pre-serialized compact `SourcePackage` JSON bytes as `hghubx-src://<gzip+b64url>`.
+pub fn encode_share_code_from_raw_json(raw: &[u8]) -> Result<String, String> {
+    if raw.len() > MAX_PACKAGE_JSON_BYTES {
+        return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
+    }
+    let mut enc = GzEncoder::new(Vec::new(), Compression::new(3));
+    enc.write_all(raw)
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    let gz = enc
+        .finish()
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    Ok(format!("{SHARE_CODE_PREFIX}{}", B64_URL.encode(gz)))
 }
 
 /// Encode a `SourcePackage` as a Legado-style clipboard share code (`hghubx-src://<gzip+b64url>`).
 pub fn encode_share_code(pkg: &SourcePackage) -> Result<String, String> {
-    let raw = serde_json::to_vec(pkg).map_err(|e| format!("序列化视频源失败：{e}"))?;
-    if raw.len() > MAX_PACKAGE_JSON_BYTES {
-        return Err("视频源体积超出限制（最大 512 KB）".into());
-    }
-    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-    enc.write_all(&raw)
-        .map_err(|e| format!("压缩分享口令失败：{e}"))?;
-    let gz = enc.finish().map_err(|e| format!("结束压缩失败：{e}"))?;
-    Ok(format!("{SHARE_CODE_PREFIX}{}", B64_URL.encode(gz)))
+    let raw = serde_json::to_vec(pkg)
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceSerializeFailed", e))?;
+    encode_share_code_from_raw_json(&raw)
 }
 
 /// Decode either a `hghubx-src://` share code or raw JSON text into a `SourcePackage`.
 pub fn decode_package_input(raw: &str) -> Result<SourcePackage, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("请输入视频源口令、JSON 内容或 HTTPS 链接".into());
+        return Err(crate::i18n_err::key("error.sourceInputEmpty"));
     }
     if trimmed.len() > MAX_SHARE_CODE_BYTES {
-        return Err("视频源输入体积超出限制（最大 512 KB）".into());
+        return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
     }
     if let Some(rest) = trimmed.strip_prefix(SHARE_CODE_PREFIX) {
         let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
         let gz = B64_URL
             .decode(compact.as_bytes())
-            .map_err(|_| "分享口令编码无效（Base64URL 解码失败）")?;
+            .map_err(|_| crate::i18n_err::key("error.sourceShareCodeInvalidBase64"))?;
         let decoder = GzDecoder::new(&gz[..]);
         let mut out = Vec::new();
         decoder
             .take(MAX_PACKAGE_JSON_BYTES as u64 + 1)
             .read_to_end(&mut out)
-            .map_err(|_| "分享口令解压失败，请确认复制完整")?;
+            .map_err(|_| crate::i18n_err::key("error.sourceShareCodeDecompressFailed"))?;
         if out.len() > MAX_PACKAGE_JSON_BYTES {
-            return Err("分享口令解压后超出大小上限（最大 512 KB）".into());
+            return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
         }
         return serde_json::from_slice::<SourcePackage>(&out)
-            .map_err(|e| format!("分享口令内容格式无效：{e}"));
+            .map_err(|e| crate::i18n_err::fmt1("error.sourceShareCodeInvalidContent", e));
     }
     if trimmed.starts_with('{') {
         if trimmed.len() > MAX_PACKAGE_JSON_BYTES {
-            return Err("视频源 JSON 超出大小上限（最大 512 KB）".into());
+            return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
         }
         return serde_json::from_str::<SourcePackage>(trimmed)
-            .map_err(|e| format!("视频源 JSON 格式无效：{e}"));
+            .map_err(|e| crate::i18n_err::fmt1("error.sourceInvalidJson", e));
     }
-    Err("无法识别的格式：请粘贴 hghubx-src:// 口令、JSON 文本或 https:// 链接".into())
+    Err(crate::i18n_err::key("error.sourceUnrecognizedFormat"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceShareBundle {
+    pub bundle_version: u32,
+    pub sources: Vec<SourcePackage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareBundleIndex {
+    pub bundle_version: u32,
+    pub parts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_sources: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DecodedShareBundle {
+    Sources(Vec<SourcePackage>),
+    Index(ShareBundleIndex),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareBundleVersionProbe {
+    bundle_version: u32,
+}
+
+const BUNDLE_V1_PREFIX: &[u8] = b"{\"bundleVersion\":1,\"sources\":[";
+const BUNDLE_V1_SUFFIX: &[u8] = b"]}";
+
+fn compress_share_bundle_json(raw: &[u8]) -> Result<String, String> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::new(3));
+    enc.write_all(raw)
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    let gz = enc
+        .finish()
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    Ok(format!("{SHARE_BUNDLE_PREFIX}{}", B64_URL.encode(gz)))
+}
+
+fn assemble_bundle_v1_json(serialized_pkgs: &[Vec<u8>]) -> Vec<u8> {
+    let inner_bytes: usize = serialized_pkgs.iter().map(Vec::len).sum();
+    let commas = serialized_pkgs.len().saturating_sub(1);
+    let mut raw = Vec::with_capacity(
+        BUNDLE_V1_PREFIX.len() + inner_bytes + commas + BUNDLE_V1_SUFFIX.len(),
+    );
+    raw.extend_from_slice(BUNDLE_V1_PREFIX);
+    for (idx, item) in serialized_pkgs.iter().enumerate() {
+        if idx > 0 {
+            raw.push(b',');
+        }
+        raw.extend_from_slice(item);
+    }
+    raw.extend_from_slice(BUNDLE_V1_SUFFIX);
+    raw
+}
+
+fn encode_json_range_chunks(slice: &[Vec<u8>]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < slice.len() {
+        let end = slice.len();
+        let full_raw = assemble_bundle_v1_json(&slice[start..end]);
+        let full_encoded = compress_share_bundle_json(&full_raw)?;
+        let (chosen_end, chosen_payload) =
+            if full_encoded.len() <= SHARE_LINK_CHUNK_MAX_COMPRESSED_BYTES {
+                (end, full_encoded)
+            } else if end - start == 1 {
+                if full_encoded.len() > MAX_SHARE_LINK_PAYLOAD_BYTES {
+                    return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+                }
+                (end, full_encoded)
+            } else {
+                let mut best_end = start + 1;
+                let mut best_payload =
+                    compress_share_bundle_json(&assemble_bundle_v1_json(&slice[start..best_end]))?;
+                if best_payload.len() > MAX_SHARE_LINK_PAYLOAD_BYTES {
+                    return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+                }
+                let mut lo = start + 2;
+                let mut hi = end - 1;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let cand =
+                        compress_share_bundle_json(&assemble_bundle_v1_json(&slice[start..mid]))?;
+                    if cand.len() <= SHARE_LINK_CHUNK_MAX_COMPRESSED_BYTES {
+                        best_end = mid;
+                        best_payload = cand;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                (best_end, best_payload)
+            };
+        out.push(chosen_payload);
+        if out.len() > MAX_SHARE_BUNDLE_PARTS {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        start = chosen_end;
+    }
+    Ok(out)
+}
+
+/// Pack pre-serialized `SourcePackage` JSON buffers into one or more compressed `hghubx-bundle://`
+/// (`bundleVersion: 1`) chunks, compressing independent JSON-budget slices in parallel.
+pub fn encode_share_bundle_chunks_from_raw_with_progress<F>(
+    serialized: &[Vec<u8>],
+    on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: Fn(usize, usize, u8) + Sync,
+{
+    if serialized.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceSelectAtLeastOne"));
+    }
+    if serialized.len() > MAX_SHARE_BUNDLE_SOURCES {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareLimitExceeded",
+            MAX_SHARE_BUNDLE_SOURCES,
+        ));
+    }
+    for bytes in serialized {
+        if bytes.len() > MAX_PACKAGE_JSON_BYTES {
+            return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
+        }
+    }
+
+    let total = serialized.len();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < total {
+        let mut end = start;
+        let mut json_len = BUNDLE_V1_PREFIX.len() + BUNDLE_V1_SUFFIX.len();
+        while end < total {
+            let extra = serialized[end].len() + usize::from(end > start);
+            if end > start && json_len + extra > MAX_SHARE_BUNDLE_JSON_BYTES {
+                break;
+            }
+            json_len += extra;
+            end += 1;
+        }
+        ranges.push((start, end));
+        if ranges.len() > MAX_SHARE_BUNDLE_PARTS {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        start = end;
+    }
+
+    if ranges.len() == 1 {
+        let chunks = encode_json_range_chunks(serialized)?;
+        on_progress(total, total, 25);
+        return Ok(chunks);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(ranges.len())
+        .min(6);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let packed_sources = std::sync::atomic::AtomicUsize::new(0);
+    type ChunkSlot = Option<Result<Vec<String>, String>>;
+    let results: std::sync::Mutex<Vec<ChunkSlot>> =
+        std::sync::Mutex::new(vec![None; ranges.len()]);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let ranges_ref = &ranges;
+            let next_ref = &next_idx;
+            let packed_ref = &packed_sources;
+            let results_ref = &results;
+            let prog_ref = &on_progress;
+            scope.spawn(move || loop {
+                let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= ranges_ref.len() {
+                    break;
+                }
+                let (s, e) = ranges_ref[idx];
+                let res = encode_json_range_chunks(&serialized[s..e]);
+                let ok = res.is_ok();
+                if let Ok(mut guard) = results_ref.lock() {
+                    guard[idx] = Some(res);
+                }
+                if ok {
+                    let done = packed_ref
+                        .fetch_add(e - s, std::sync::atomic::Ordering::Relaxed)
+                        + (e - s);
+                    let pct = 15 + ((done * 10) / total) as u8;
+                    prog_ref(done.min(total), total, pct.min(25));
+                }
+            });
+        }
+    });
+
+    let mut chunks = Vec::new();
+    let slots = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    for slot in slots {
+        let part_chunks = slot.unwrap_or_else(|| Err(crate::i18n_err::key("error.sourceShareBundleEmpty")))?;
+        chunks.extend(part_chunks);
+        if chunks.len() > MAX_SHARE_BUNDLE_PARTS {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+    }
+    on_progress(total, total, 25);
+    Ok(chunks)
+}
+
+/// Encode a `bundleVersion: 2` multi-part share index referencing validated `shz.al` part links.
+pub fn encode_share_bundle_index(parts: &[String], total_sources: usize) -> Result<String, String> {
+    if parts.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    if parts.len() > MAX_SHARE_BUNDLE_PARTS {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareBundleTooManyParts",
+            MAX_SHARE_BUNDLE_PARTS,
+        ));
+    }
+    let mut validated = Vec::with_capacity(parts.len());
+    for part in parts {
+        validated.push(super::share_link::validate_share_part_url(part)?);
+    }
+    let raw = serde_json::to_vec(&ShareBundleIndex {
+        bundle_version: SHARE_BUNDLE_INDEX_VERSION,
+        parts: validated,
+        total_sources: Some(total_sources),
+    })
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceSerializeFailed", e))?;
+    compress_share_bundle_json(&raw)
+}
+
+fn validate_share_bundle(bundle: SourceShareBundle) -> Result<Vec<SourcePackage>, String> {
+    if bundle.bundle_version != SHARE_BUNDLE_VERSION {
+        return Err(crate::i18n_err::key(
+            "error.sourceShareBundleUnsupportedVersion",
+        ));
+    }
+    if bundle.sources.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    if bundle.sources.len() > MAX_SHARE_BUNDLE_SOURCES {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareBundleTooMany",
+            MAX_SHARE_BUNDLE_SOURCES,
+        ));
+    }
+    Ok(bundle.sources)
+}
+
+fn validate_share_bundle_index(index: ShareBundleIndex) -> Result<ShareBundleIndex, String> {
+    if index.bundle_version != SHARE_BUNDLE_INDEX_VERSION {
+        return Err(crate::i18n_err::key(
+            "error.sourceShareBundleUnsupportedVersion",
+        ));
+    }
+    if index.parts.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    if index.parts.len() > MAX_SHARE_BUNDLE_PARTS {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareBundleTooManyParts",
+            MAX_SHARE_BUNDLE_PARTS,
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(index.parts.len());
+    let mut validated = Vec::with_capacity(index.parts.len());
+    for part in &index.parts {
+        let safe = super::share_link::validate_share_part_url(part)?;
+        if seen.insert(safe.clone()) {
+            validated.push(safe);
+        }
+    }
+    if validated.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    Ok(ShareBundleIndex {
+        bundle_version: index.bundle_version,
+        parts: validated,
+        total_sources: index.total_sources,
+    })
+}
+
+fn decode_bundle_json_with_version(
+    bytes: &[u8],
+    bundle_version: u32,
+) -> Result<DecodedShareBundle, String> {
+    match bundle_version {
+        SHARE_BUNDLE_VERSION => {
+            let bundle = serde_json::from_slice::<SourceShareBundle>(bytes)
+                .map_err(|e| crate::i18n_err::fmt1("error.sourceShareCodeInvalidContent", e))?;
+            validate_share_bundle(bundle).map(DecodedShareBundle::Sources)
+        }
+        SHARE_BUNDLE_INDEX_VERSION => {
+            let index = serde_json::from_slice::<ShareBundleIndex>(bytes)
+                .map_err(|e| crate::i18n_err::fmt1("error.sourceShareCodeInvalidContent", e))?;
+            validate_share_bundle_index(index).map(DecodedShareBundle::Index)
+        }
+        _ => Err(crate::i18n_err::key(
+            "error.sourceShareBundleUnsupportedVersion",
+        )),
+    }
+}
+
+fn decode_bundle_json_slice(bytes: &[u8]) -> Result<DecodedShareBundle, String> {
+    let probe = serde_json::from_slice::<ShareBundleVersionProbe>(bytes)
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceShareCodeInvalidContent", e))?;
+    decode_bundle_json_with_version(bytes, probe.bundle_version)
+}
+
+/// Decode a multi-source share bundle (`hghubx-bundle://` or bundle JSON, v1 sources or v2 index),
+/// returning `Ok(None)` when the input is not a bundle so callers can continue single-package decoding.
+pub fn decode_share_bundle_entry(raw: &str) -> Result<Option<DecodedShareBundle>, String> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if let Some(rest) = trimmed.strip_prefix(SHARE_BUNDLE_PREFIX) {
+        if trimmed.len() > MAX_IMPORT_PAYLOAD_BYTES {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+        let gz = B64_URL
+            .decode(compact.as_bytes())
+            .map_err(|_| crate::i18n_err::key("error.sourceShareCodeInvalidBase64"))?;
+        let decoder = GzDecoder::new(&gz[..]);
+        let mut out = Vec::new();
+        decoder
+            .take(MAX_SHARE_BUNDLE_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| crate::i18n_err::key("error.sourceShareCodeDecompressFailed"))?;
+        if out.len() > MAX_SHARE_BUNDLE_JSON_BYTES {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        return decode_bundle_json_slice(&out).map(Some);
+    }
+    if trimmed.starts_with('{')
+        && trimmed.len() <= MAX_SHARE_BUNDLE_JSON_BYTES
+        && trimmed.contains("\"bundleVersion\"")
+        && (trimmed.contains("\"sources\"") || trimmed.contains("\"parts\""))
+    {
+        if let Ok(probe) = serde_json::from_str::<ShareBundleVersionProbe>(trimmed) {
+            return decode_bundle_json_with_version(trimmed.as_bytes(), probe.bundle_version)
+                .map(Some);
+        }
+    }
+    Ok(None)
 }
 
 pub fn parse_semver(version: &str) -> Option<(u32, u32, u32)> {
@@ -336,15 +905,488 @@ pub fn is_safe_id(id: &str) -> bool {
         && id.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
 }
 
-fn validate_origin_list(label: &str, list: &[String], max: usize) -> Result<(), String> {
+pub fn is_reserved_auth_field_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__proto__"
+            | "prototype"
+            | "constructor"
+            | "fields"
+            | "challenges"
+            | "expectedUserId"
+            | "expectedOrigin"
+            | "credentialOrigin"
+    )
+}
+
+pub fn is_valid_auth_field_name(name: &str) -> bool {
+    (1..=40).contains(&name.len())
+        && !is_reserved_auth_field_name(name)
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn validate_safe_ui_text(raw: &str, field_path: &str, max_chars: usize) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max_chars
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceManifestInvalidText",
+            field_path,
+            max_chars,
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_ascii_token(raw: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_allowed_auto_complete(raw: &str) -> bool {
+    matches!(
+        raw,
+        "username"
+            | "email"
+            | "tel"
+            | "current-password"
+            | "new-password"
+            | "one-time-code"
+            | "nickname"
+            | "off"
+    )
+}
+
+fn validate_auth_form(
+    form: &SourceAuthFormConfig,
+    mode: &str,
+    allow_disable: bool,
+) -> Result<(), String> {
+    if form.enabled == Some(false) && !allow_disable {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            format!("account.{mode}.enabled"),
+        ));
+    }
+    if let Some(submit_label) = form.submit_label.as_deref() {
+        validate_safe_ui_text(submit_label, &format!("account.{mode}.submitLabel"), 32)?;
+    }
+    if let Some(notice) = form.notice.as_deref() {
+        validate_safe_ui_text(notice, &format!("account.{mode}.notice"), 200)?;
+    }
+    let Some(fields) = form.fields.as_deref() else {
+        return Ok(());
+    };
+    if form.enabled != Some(false) && fields.is_empty() {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            format!("account.{mode}.fields"),
+        ));
+    }
+    if fields.len() > 12 {
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceFieldCountExceeded",
+            format!("account.{mode}.fields"),
+            12,
+        ));
+    }
+
+    let mut seen: std::collections::HashMap<&str, AuthFieldType> =
+        std::collections::HashMap::with_capacity(fields.len());
+    let mut code_count = 0usize;
+    let mut captcha_count = 0usize;
+    let mut turnstile_count = 0usize;
+
+    for (idx, f) in fields.iter().enumerate() {
+        let path = format!("account.{mode}.fields[{idx}]");
+        if !is_valid_auth_field_name(&f.name) {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                format!("{path}.name"),
+            ));
+        }
+        if seen.insert(f.name.as_str(), f.field_type).is_some() {
+            return Err(crate::i18n_err::fmt2(
+                "error.sourceManifestDuplicateField",
+                format!("{path}.name"),
+                &f.name,
+            ));
+        }
+        validate_safe_ui_text(&f.label, &format!("{path}.label"), 40)?;
+        if let Some(ph) = f.placeholder.as_deref() {
+            validate_safe_ui_text(ph, &format!("{path}.placeholder"), 80)?;
+        }
+        if let Some(hint) = f.hint.as_deref() {
+            validate_safe_ui_text(hint, &format!("{path}.hint"), 120)?;
+        }
+        if f.field_type == AuthFieldType::Turnstile {
+            turnstile_count += 1;
+            if f.min_length.is_some() || f.max_length.is_some() || f.auto_complete.is_some() {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}(turnstile)"),
+                ));
+            }
+        } else {
+            if let Some(min) = f.min_length {
+                if min > 256 {
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        format!("{path}.minLength"),
+                    ));
+                }
+            }
+            if let Some(max) = f.max_length {
+                if max > 256 {
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        format!("{path}.maxLength"),
+                    ));
+                }
+            }
+            if let (Some(min), Some(max)) = (f.min_length, f.max_length) {
+                if min > max {
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        format!("{path}.minLength"),
+                    ));
+                }
+            }
+            if let Some(ac) = f.auto_complete.as_deref() {
+                if !is_allowed_auto_complete(ac) {
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        format!("{path}.autoComplete"),
+                    ));
+                }
+            }
+        }
+
+        match f.field_type {
+            AuthFieldType::Code => code_count += 1,
+            AuthFieldType::Captcha => captcha_count += 1,
+            _ => {}
+        }
+
+        if f.confirm_of.is_some() && f.field_type != AuthFieldType::Password {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                format!("{path}.confirmOf"),
+            ));
+        }
+        if f.target_field.is_some() && f.field_type != AuthFieldType::Code {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                format!("{path}.targetField"),
+            ));
+        }
+        if f.send_label.is_some() && f.field_type != AuthFieldType::Code {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                format!("{path}.sendLabel"),
+            ));
+        }
+        if f.cooldown_secs.is_some() && f.field_type != AuthFieldType::Code {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                format!("{path}.cooldownSecs"),
+            ));
+        }
+        if f.purpose.is_some()
+            && !matches!(f.field_type, AuthFieldType::Code | AuthFieldType::Captcha)
+        {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                format!("{path}.purpose"),
+            ));
+        }
+        if (f.site_key.is_some() || f.action.is_some())
+            && f.field_type != AuthFieldType::Turnstile
+        {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                format!("{path}.siteKey"),
+            ));
+        }
+
+        if let Some(send_label) = f.send_label.as_deref() {
+            validate_safe_ui_text(send_label, &format!("{path}.sendLabel"), 24)?;
+        }
+        if let Some(secs) = f.cooldown_secs {
+            if !(10..=600).contains(&secs) {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.cooldownSecs"),
+                ));
+            }
+        }
+        if let Some(purpose) = f.purpose.as_deref() {
+            if !is_valid_ascii_token(purpose, 32) {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.purpose"),
+                ));
+            }
+        }
+        if let Some(site_key) = f.site_key.as_deref() {
+            if !(1..=128).contains(&site_key.len())
+                || !site_key.bytes().all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+            {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.siteKey"),
+                ));
+            }
+        }
+        if let Some(action) = f.action.as_deref() {
+            if !is_valid_ascii_token(action, 64) {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.action"),
+                ));
+            }
+        }
+    }
+
+    if code_count > 2 {
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceFieldCountExceeded",
+            format!("account.{mode}.fields[code]"),
+            2,
+        ));
+    }
+    if captcha_count > 2 {
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceFieldCountExceeded",
+            format!("account.{mode}.fields[captcha]"),
+            2,
+        ));
+    }
+    if turnstile_count > 1 {
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceFieldCountExceeded",
+            format!("account.{mode}.fields[turnstile]"),
+            1,
+        ));
+    }
+
+    let confirm_map: std::collections::HashMap<&str, &str> = fields
+        .iter()
+        .filter_map(|f| f.confirm_of.as_deref().map(|target| (f.name.as_str(), target)))
+        .collect();
+
+    for (idx, f) in fields.iter().enumerate() {
+        let path = format!("account.{mode}.fields[{idx}]");
+        if f.field_type == AuthFieldType::Code {
+            let Some(target) = f.target_field.as_deref() else {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.targetField"),
+                ));
+            };
+            if target == f.name {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.targetField"),
+                ));
+            }
+            match seen.get(target) {
+                Some(AuthFieldType::Text | AuthFieldType::Email | AuthFieldType::Tel) => {}
+                _ => {
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        format!("{path}.targetField"),
+                    ));
+                }
+            }
+        }
+        if let Some(target) = f.confirm_of.as_deref() {
+            if target == f.name {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.confirmOf"),
+                ));
+            }
+            if seen.get(target) != Some(&AuthFieldType::Password) {
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    format!("{path}.confirmOf"),
+                ));
+            }
+            // Detect cycles in confirmOf chains.
+            let mut cur = target;
+            let mut visited = std::collections::HashSet::from([f.name.as_str()]);
+            while let Some(&next) = confirm_map.get(cur) {
+                if !visited.insert(cur) || next == f.name {
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        format!("{path}.confirmOf"),
+                    ));
+                }
+                cur = next;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn validate_account_config(account: &SourceAccountConfig) -> Result<(), String> {
+    if let Some(login) = account.login.as_ref() {
+        validate_auth_form(login, "login", false)?;
+    }
+    if let Some(register) = account.register.as_ref() {
+        validate_auth_form(register, "register", true)?;
+    }
+    Ok(())
+}
+
+/// Parses a strict HTTPS wildcard origin pattern (`https://*.example.com`) and returns the
+/// normalized lowercase base domain (`example.com`).
+///
+/// Rejects non-HTTPS schemes, ports, paths, queries, fragments, userinfo, nested wildcards,
+/// single-label TLDs (`https://*.com`), IP literals, internal webview hosts, and local suffixes.
+pub(crate) fn parse_wildcard_origin(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = raw
+        .get(..10)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://*."))
+        .map(|_| &raw[10..])?;
+    if rest.is_empty()
+        || rest.len() > 253
+        || rest.starts_with('.')
+        || rest.ends_with('.')
+        || !rest.is_ascii()
+    {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if lower.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("https://{lower}")).ok()?;
+    if !matches!(parsed.host(), Some(url::Host::Domain(host)) if host == lower.as_str()) {
+        return None;
+    }
+    if crate::network_policy::is_internal_webview_host(&lower) {
+        return None;
+    }
+    if ["localhost", "local", "internal", "home.arpa"]
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+    {
+        return None;
+    }
+    Some(lower)
+}
+
+pub(crate) fn is_wildcard_origin(raw: &str) -> bool {
+    parse_wildcard_origin(raw).is_some()
+}
+
+pub(crate) fn origin_entry_matches(target: &url::Url, entry: &str) -> bool {
+    if let Some(base_domain) = parse_wildcard_origin(entry) {
+        if target.scheme() != "https" || target.port().is_some() {
+            return false;
+        }
+        let Some(url::Host::Domain(raw_host)) = target.host() else {
+            return false;
+        };
+        let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        let suffix_len = base_domain.len() + 1;
+        return host.len() > suffix_len
+            && host.ends_with(&base_domain)
+            && host.as_bytes()[host.len() - suffix_len] == b'.'
+            && !host.starts_with('.')
+            && !host[..host.len() - suffix_len].ends_with('.');
+    }
+    let target_origin = target.origin().ascii_serialization();
+    url::Url::parse(entry)
+        .ok()
+        .is_some_and(|u| u.origin().ascii_serialization().eq_ignore_ascii_case(&target_origin))
+}
+
+fn validate_origin_list(
+    label: &str,
+    list: &[String],
+    max: usize,
+    allow_wildcard: bool,
+) -> Result<(), String> {
     if list.len() > max {
-        return Err(format!("{label} 数量超出限制（最多 {max} 个）"));
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceFieldCountExceeded",
+            label,
+            max,
+        ));
     }
     for raw in list {
+        if allow_wildcard
+            && raw
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://*."))
+        {
+            let Some(base) = parse_wildcard_origin(raw) else {
+                return Err(crate::i18n_err::fmt3(
+                    "error.sourceFieldInvalidUrl",
+                    label,
+                    raw,
+                    crate::i18n_err::key("error.targetUrlInvalid"),
+                ));
+            };
+            crate::network_policy::parse_target_with_mode(&format!("https://{base}"), true)
+                .map_err(|e| crate::i18n_err::fmt3("error.sourceFieldInvalidUrl", label, raw, e))?;
+            continue;
+        }
+        if allow_wildcard
+            && raw
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://*."))
+        {
+            return Err(crate::i18n_err::fmt2(
+                "error.sourceFieldHttpsOnly",
+                label,
+                raw,
+            ));
+        }
         let parsed = crate::network_policy::parse_target(raw)
-            .map_err(|e| format!("{label} 包含非法地址（{raw}）：{e}"))?;
+            .map_err(|e| crate::i18n_err::fmt3("error.sourceFieldInvalidUrl", label, raw, e))?;
         if parsed.scheme() != "https" {
-            return Err(format!("{label} 必须使用 https:// 地址：{raw}"));
+            return Err(crate::i18n_err::fmt2(
+                "error.sourceFieldHttpsOnly",
+                label,
+                raw,
+            ));
         }
     }
     Ok(())
@@ -352,35 +1394,40 @@ fn validate_origin_list(label: &str, list: &[String], max: usize) -> Result<(), 
 
 pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
     if pkg.schema_version != CURRENT_SCHEMA_VERSION || pkg.manifest.schema_version != CURRENT_SCHEMA_VERSION {
-        return Err(format!(
-            "不支持的视频源格式版本（schemaVersion={}，当前支持 {}）",
-            pkg.schema_version, CURRENT_SCHEMA_VERSION
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceUnsupportedSchemaVersion",
+            pkg.schema_version,
+            CURRENT_SCHEMA_VERSION,
         ));
     }
     if pkg.manifest.api_version.trim() != SUPPORTED_API_VERSION {
-        return Err(format!(
-            "不兼容的契约版本（apiVersion={}，当前客户端支持 {}）",
-            pkg.manifest.api_version, SUPPORTED_API_VERSION
+        return Err(crate::i18n_err::fmt2(
+            "error.sourceIncompatibleApiVersion",
+            &pkg.manifest.api_version,
+            SUPPORTED_API_VERSION,
         ));
     }
     if !is_safe_id(&pkg.manifest.id) {
-        return Err("视频源 id 无效：仅允许 3~96 位小写字母、数字、点、横杠或下划线".into());
+        return Err(crate::i18n_err::key("error.sourceInvalidId"));
     }
     if parse_semver(&pkg.manifest.version).is_none() || pkg.manifest.version.len() > 32 || pkg.manifest.version.contains("..") || pkg.manifest.version.contains('/') || pkg.manifest.version.contains('\\') {
-        return Err("视频源版本号必须符合语义化版本（如 1.0.0）".into());
+        return Err(crate::i18n_err::key("error.sourceInvalidVersion"));
     }
     let name = pkg.manifest.name.trim();
     if name.is_empty() || name.chars().count() > 80 || name.contains('<') || name.contains('>') {
-        return Err("视频源名称无效（不能为空、不超过 80 字符且不含 HTML 标签）".into());
+        return Err(crate::i18n_err::key("error.sourceInvalidName"));
     }
     if pkg.manifest.runtime.kind != "quickjs" {
-        return Err(format!(
-            "不支持的运行环境：{}（当前版本仅支持 quickjs）",
-            pkg.manifest.runtime.kind
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceUnsupportedRuntime",
+            &pkg.manifest.runtime.kind,
         ));
     }
     if pkg.manifest.runtime.entry.contains("..") || pkg.manifest.runtime.entry.starts_with('/') || pkg.manifest.runtime.entry.starts_with('\\') {
-        return Err("runtime.entry 包含非法路径".into());
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            "runtime.entry",
+        ));
     }
     let caps = &pkg.manifest.capabilities;
     let has_playback = caps.playback.hls || caps.playback.mp4;
@@ -388,24 +1435,67 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
         && pkg.manifest.network.media_origins.is_empty()
         && pkg.manifest.network.publish_origins.is_empty();
     if !caps.search || !caps.detail.episodes || (!has_playback && !offline_demo) {
-        return Err("视频源缺少必选核心能力（需要 search、detail.episodes 与 playback）".into());
+        return Err(crate::i18n_err::key("error.sourceMissingCoreCapabilities"));
     }
     if pkg.code.trim().is_empty() {
-        return Err("视频源脚本 code 不能为空".into());
+        return Err(crate::i18n_err::key("error.sourceEmptyCode"));
     }
     if pkg.code.len() > MAX_CODE_BYTES {
-        return Err("视频源脚本超出大小上限（最大 256 KB）".into());
+        return Err(crate::i18n_err::key("error.sourceCodeSizeExceeded"));
     }
-    validate_origin_list("network.origins", &pkg.manifest.network.origins, MAX_ORIGINS)?;
-    validate_origin_list("network.mediaOrigins", &pkg.manifest.network.media_origins, MAX_ORIGINS)?;
-    validate_origin_list("network.publishOrigins", &pkg.manifest.network.publish_origins, MAX_ORIGINS)?;
-    validate_origin_list("updateUrls", &pkg.update_urls, MAX_UPDATE_URLS)?;
+    if let Some(raw_mode) = pkg.manifest.network.mode.as_deref() {
+        let mode = raw_mode.trim();
+        if !mode.eq_ignore_ascii_case("http") && !mode.eq_ignore_ascii_case("browser") {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                "network.mode",
+            ));
+        }
+    }
+    validate_origin_list("network.origins", &pkg.manifest.network.origins, MAX_ORIGINS, true)?;
+    validate_origin_list("network.mediaOrigins", &pkg.manifest.network.media_origins, MAX_ORIGINS, true)?;
+    validate_origin_list("network.publishOrigins", &pkg.manifest.network.publish_origins, MAX_PUBLISH_ORIGINS, false)?;
+    validate_origin_list("updateUrls", &pkg.update_urls, MAX_UPDATE_URLS, false)?;
     if let Some(dec) = pkg.manifest.media.as_ref().and_then(|m| m.image_decrypt.as_ref()) {
         parse_image_decrypt_bytes(dec)?;
     }
+    if let Some(unwrap) = pkg.manifest.media.as_ref().and_then(|m| m.hls_unwrap.as_ref()) {
+        parse_hls_unwrap(unwrap)?;
+    }
+    if let Some(raw_aspect) = pkg
+        .manifest
+        .media
+        .as_ref()
+        .and_then(|m| m.cover_aspect.as_deref())
+    {
+        let aspect = raw_aspect.trim();
+        if !aspect.eq_ignore_ascii_case("portrait")
+            && !aspect.eq_ignore_ascii_case("landscape")
+            && !aspect.eq_ignore_ascii_case("square")
+            && !aspect.eq_ignore_ascii_case("auto")
+        {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                "media.coverAspect",
+            ));
+        }
+    }
     if let Some(cat) = pkg.manifest.catalog.as_ref() {
+        if cat.sorts.len() > 16
+            || cat.sorts.iter().any(|sort| !sort.is_valid())
+            || has_multiple_default_sorts(&cat.sorts)
+        {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                "catalog.sorts",
+            ));
+        }
         if cat.shortcuts.len() > 8 {
-            return Err("catalog.shortcuts 数量超出限制（最多 8 个）".into());
+            return Err(crate::i18n_err::fmt2(
+                "error.sourceFieldCountExceeded",
+                "catalog.shortcuts",
+                8,
+            ));
         }
         for sc in &cat.shortcuts {
             let sc_id = sc.id.trim();
@@ -417,23 +1507,36 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
                 || sc_label.contains('<')
                 || sc_label.contains('>')
             {
-                return Err("catalog.shortcuts 条目无效（id 与 label 不能为空、不超过 64 字符且不含 HTML 标签）".into());
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceCatalogEntryInvalid",
+                    "catalog.shortcuts",
+                ));
             }
             if let Some(icon) = sc.icon.as_deref() {
                 let ic = icon.trim();
                 if ic.is_empty() || ic.chars().count() > 24 || ic.contains('<') || ic.contains('>') {
-                    return Err("catalog.shortcuts.icon 无效".into());
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        "catalog.shortcuts.icon",
+                    ));
                 }
             }
             if sc.sorts.len() > 16
                 || sc.sorts.iter().any(|sort| !sort.is_valid())
                 || has_multiple_default_sorts(&sc.sorts)
             {
-                return Err("catalog.shortcuts.sorts 条目无效".into());
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    "catalog.shortcuts.sorts",
+                ));
             }
         }
         if cat.channels.len() > 24 {
-            return Err("catalog.channels 数量超出限制（最多 24 个）".into());
+            return Err(crate::i18n_err::fmt2(
+                "error.sourceFieldCountExceeded",
+                "catalog.channels",
+                24,
+            ));
         }
         for ch in &cat.channels {
             let ch_id = ch.id.trim();
@@ -445,23 +1548,32 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
                 || ch_label.contains('<')
                 || ch_label.contains('>')
             {
-                return Err("catalog.channels 条目无效（id 与 label 不能为空、不超过 64 字符且不含 HTML 标签）".into());
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceCatalogEntryInvalid",
+                    "catalog.channels",
+                ));
             }
             if let Some(icon) = ch.icon.as_deref() {
                 let ic = icon.trim();
                 if ic.is_empty() || ic.chars().count() > 24 || ic.contains('<') || ic.contains('>') {
-                    return Err("catalog.channels.icon 无效".into());
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        "catalog.channels.icon",
+                    ));
                 }
             }
             if ch.sorts.len() > 16
                 || ch.sorts.iter().any(|sort| !sort.is_valid())
                 || has_multiple_default_sorts(&ch.sorts)
             {
-                return Err("catalog.channels.sorts 条目无效".into());
+                return Err(crate::i18n_err::fmt1(
+                    "error.sourceManifestInvalidField",
+                    "catalog.channels.sorts",
+                ));
             }
             if let Some(preview) = &ch.preview {
                 if preview.limit.is_some_and(|limit| !(1..=20).contains(&limit)) {
-                    return Err("catalog.channels.preview.limit 需在 1~20 之间".into());
+                    return Err(crate::i18n_err::key("error.sourcePreviewLimitInvalid"));
                 }
                 for (name, value) in [
                     ("cate", preview.cate.as_deref()),
@@ -472,12 +1584,18 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
                     if let Some(text) = value {
                         let text = text.trim();
                         if text.is_empty() || text.chars().count() > 64 || text.contains('<') || text.contains('>') {
-                            return Err(format!("catalog.channels.preview.{name} 无效"));
+                            return Err(crate::i18n_err::fmt1(
+                                "error.sourceManifestInvalidField",
+                                format!("catalog.channels.preview.{name}"),
+                            ));
                         }
                     }
                 }
                 if preview.more_kind.as_deref().is_some_and(|kind| !matches!(kind, "channel" | "ranks")) {
-                    return Err("catalog.channels.preview.moreKind 无效".into());
+                    return Err(crate::i18n_err::fmt1(
+                        "error.sourceManifestInvalidField",
+                        "catalog.channels.preview.moreKind",
+                    ));
                 }
             }
         }
@@ -485,9 +1603,12 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
     if let Some(links) = pkg.manifest.links.as_ref() {
         if let Some(pat) = links.video_id_path_pattern.as_deref() {
             if pat.trim().is_empty() || pat.len() > 128 {
-                return Err("links.videoIdPathPattern 长度无效（需为 1~128 字符）".into());
+                return Err(crate::i18n_err::key("error.sourceLinkPatternInvalid"));
             }
         }
+    }
+    if let Some(account) = pkg.manifest.account.as_ref() {
+        validate_account_config(account)?;
     }
     Ok(())
 }
@@ -502,17 +1623,55 @@ pub fn decode_16_bytes(raw: &str) -> Result<[u8; 16], String> {
     let bytes = B64_STD
         .decode(raw.trim().as_bytes())
         .or_else(|_| B64_URL.decode(raw.trim().as_bytes()))
-        .map_err(|_| "media.imageDecrypt 密钥/IV 编码无效".to_string())?;
+        .map_err(|_| crate::i18n_err::key("error.sourceImageDecryptInvalidEncoding"))?;
     bytes
         .try_into()
-        .map_err(|_| "media.imageDecrypt 密钥与 IV 必须为 16 字节".to_string())
+        .map_err(|_| crate::i18n_err::key("error.sourceImageDecryptInvalidLength"))
 }
 
 pub fn parse_image_decrypt_bytes(cfg: &ImageDecryptConfig) -> Result<([u8; 16], [u8; 16]), String> {
     if !cfg.algorithm.eq_ignore_ascii_case("aes-128-cbc") {
-        return Err(format!("不支持的封面解密算法：{}", cfg.algorithm));
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceImageDecryptUnsupportedAlg",
+            &cfg.algorithm,
+        ));
     }
     Ok((decode_16_bytes(&cfg.key)?, decode_16_bytes(&cfg.iv)?))
+}
+
+pub fn parse_hls_unwrap(cfg: &HlsUnwrapConfig) -> Result<HlsUnwrapSpec, String> {
+    if !cfg.kind.eq_ignore_ascii_case("png-chunk") {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            "media.hlsUnwrap.kind",
+        ));
+    }
+    let chunk_bytes = cfg.chunk.as_bytes();
+    if chunk_bytes.len() != 4
+        || !chunk_bytes[0].is_ascii_lowercase()
+        || !chunk_bytes.iter().all(u8::is_ascii_alphabetic)
+    {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            "media.hlsUnwrap.chunk",
+        ));
+    }
+    let chunk: [u8; 4] = chunk_bytes
+        .try_into()
+        .map_err(|_| crate::i18n_err::fmt1("error.sourceManifestInvalidField", "media.hlsUnwrap.chunk"))?;
+    let encoding = if cfg.encoding.eq_ignore_ascii_case("flag-zlib") {
+        HlsUnwrapEncoding::FlagZlib
+    } else if cfg.encoding.eq_ignore_ascii_case("raw") {
+        HlsUnwrapEncoding::Raw
+    } else if cfg.encoding.eq_ignore_ascii_case("zlib") {
+        HlsUnwrapEncoding::Zlib
+    } else {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            "media.hlsUnwrap.encoding",
+        ));
+    };
+    Ok(HlsUnwrapSpec { chunk, encoding })
 }
 
 #[cfg(test)]
@@ -541,5 +1700,150 @@ mod catalog_sort_tests {
                 default: true
             }
         );
+    }
+
+    fn base_account_pkg_json(account: serde_json::Value) -> serde_json::Value {
+        json!({
+            "schemaVersion": 1,
+            "manifest": {
+                "schemaVersion": 1,
+                "id": "com.example.account-test",
+                "name": "账号测试源",
+                "version": "1.0.0",
+                "apiVersion": "1",
+                "runtime": { "kind": "quickjs", "entry": "inline" },
+                "network": { "origins": ["https://example.com"] },
+                "capabilities": {
+                    "search": true,
+                    "detail": { "episodes": true },
+                    "playback": { "hls": true },
+                    "account": true
+                },
+                "account": account
+            },
+            "code": "module.exports = { search() {}, detail() {}, playback() {} };"
+        })
+    }
+
+    #[test]
+    fn account_manifest_accepts_otp_captcha_and_reserved_turnstile() {
+        let raw = base_account_pkg_json(json!({
+            "login": {
+                "fields": [
+                    { "name": "email", "type": "email", "label": "邮箱", "autoComplete": "email" },
+                    { "name": "password", "type": "password", "label": "密码", "minLength": 6, "maxLength": 64, "autoComplete": "current-password" },
+                    { "name": "captcha", "type": "captcha", "label": "图形验证码", "purpose": "login" },
+                    { "name": "cfToken", "type": "turnstile", "label": "安全验证", "required": false, "siteKey": "0x4AAAAAAA_demo", "action": "login" }
+                ],
+                "submitLabel": "立即登录",
+                "notice": "请使用注册邮箱登录"
+            },
+            "register": {
+                "enabled": true,
+                "fields": [
+                    { "name": "email", "type": "email", "label": "邮箱", "autoComplete": "email" },
+                    { "name": "emailCode", "type": "code", "label": "邮箱验证码", "targetField": "email", "purpose": "register", "sendLabel": "发送验证码", "cooldownSecs": 60, "autoComplete": "one-time-code" },
+                    { "name": "password", "type": "password", "label": "密码", "minLength": 8, "autoComplete": "new-password" },
+                    { "name": "confirmPassword", "type": "password", "label": "确认密码", "confirmOf": "password", "autoComplete": "new-password" },
+                    { "name": "inviteCode", "type": "text", "label": "邀请码", "required": false, "maxLength": 32 }
+                ]
+            },
+            "features": {
+                "favorites": false,
+                "history": true,
+                "following": false,
+                "profile": false
+            }
+        }));
+        let pkg: super::SourcePackage = serde_json::from_value(raw).expect("valid account manifest should deserialize");
+        super::validate_package(&pkg).expect("valid account manifest should pass validation");
+        let acc = pkg.manifest.account.as_ref().expect("account config should be present");
+        assert_eq!(acc.features.as_ref().and_then(|f| f.favorites), Some(false));
+        assert_eq!(acc.login.as_ref().and_then(|l| l.fields.as_ref()).map(Vec::len), Some(4));
+        assert_eq!(acc.register.as_ref().and_then(|r| r.fields.as_ref()).map(Vec::len), Some(5));
+    }
+
+    #[test]
+    fn account_manifest_rejects_reserved_names_invalid_refs_and_disabled_login() {
+        let invalid_cases: Vec<(&str, serde_json::Value)> = vec![
+            ("reserved __proto__", json!({
+                "login": { "fields": [{ "name": "__proto__", "type": "text", "label": "坏键" }] }
+            })),
+            ("reserved fields", json!({
+                "login": { "fields": [{ "name": "fields", "type": "text", "label": "坏键" }] }
+            })),
+            ("reserved challenges", json!({
+                "login": { "fields": [{ "name": "challenges", "type": "text", "label": "坏键" }] }
+            })),
+            ("disabled login", json!({
+                "login": { "enabled": false }
+            })),
+            ("code missing targetField", json!({
+                "register": { "fields": [
+                    { "name": "email", "type": "email", "label": "邮箱" },
+                    { "name": "code", "type": "code", "label": "验证码" }
+                ] }
+            })),
+            ("code targeting password", json!({
+                "register": { "fields": [
+                    { "name": "password", "type": "password", "label": "密码" },
+                    { "name": "code", "type": "code", "label": "验证码", "targetField": "password" }
+                ] }
+            })),
+            ("confirmOf self-ref", json!({
+                "register": { "fields": [
+                    { "name": "password", "type": "password", "label": "密码", "confirmOf": "password" }
+                ] }
+            })),
+            ("confirmOf non-password", json!({
+                "register": { "fields": [
+                    { "name": "email", "type": "email", "label": "邮箱" },
+                    { "name": "password", "type": "password", "label": "密码", "confirmOf": "email" }
+                ] }
+            })),
+            ("non-turnstile siteKey", json!({
+                "login": { "fields": [
+                    { "name": "username", "type": "text", "label": "账号", "siteKey": "0x123" }
+                ] }
+            })),
+            ("html tag in label", json!({
+                "login": { "fields": [
+                    { "name": "username", "type": "text", "label": "<script>alert(1)</script>" }
+                ] }
+            })),
+            ("invalid autoComplete", json!({
+                "login": { "fields": [
+                    { "name": "username", "type": "text", "label": "账号", "autoComplete": "cc-number" }
+                ] }
+            })),
+            ("too many fields", json!({
+                "login": {
+                    "fields": (0..13).map(|i| json!({
+                        "name": format!("f{i}"),
+                        "type": "text",
+                        "label": format!("字段{i}")
+                    })).collect::<Vec<_>>()
+                }
+            })),
+            ("empty explicit fields when enabled", json!({
+                "register": { "enabled": true, "fields": [] }
+            })),
+        ];
+
+        for (case, account_json) in invalid_cases {
+            let pkg: super::SourcePackage = serde_json::from_value(base_account_pkg_json(account_json))
+                .unwrap_or_else(|e| panic!("case '{case}' should deserialize: {e}"));
+            assert!(
+                super::validate_package(&pkg).is_err(),
+                "case '{case}' should fail validate_package"
+            );
+        }
+
+        // register.enabled = false with omitted fields MUST be accepted.
+        let disabled_reg: super::SourcePackage = serde_json::from_value(base_account_pkg_json(json!({
+            "register": { "enabled": false }
+        })))
+        .expect("disabled register should deserialize");
+        super::validate_package(&disabled_reg).expect("disabled register without fields should pass");
     }
 }

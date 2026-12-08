@@ -5,8 +5,10 @@ import { ILockF } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 
 /** Shared anchor for the lock and unlock affordances, including the rotated landscape stage. */
-export function playbackLockRightInset(rotated = false, immersive = false) {
-  return rotated ? "calc(var(--sab, 0px) + 12px)" : immersive ? "calc(var(--sar, 0px) + 12px)" : "12px";
+export function playbackLockRightInset(rotated = false, _immersive = false) {
+  return rotated
+    ? "calc(max(var(--sab, 0px), var(--native-sab, 0px), env(safe-area-inset-bottom, 0px)) + 12px)"
+    : "calc(max(var(--sar, 0px), var(--native-sar, 0px), env(safe-area-inset-right, 0px)) + 12px)";
 }
 
 /** Shield pointer input, hardware back, and playback/shell shortcuts without pausing the media. */
@@ -120,8 +122,8 @@ export default function PlaybackLock({
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
       if ([
         " ", "Enter", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
-        "Home", "End", "PageUp", "PageDown", "/", "1", "2", "3", "4",
-        "f", "t", "m", "l", "s", "c", "e",
+        "Home", "End", "PageUp", "PageDown", "/", "?", "1", "2", "3", "4",
+        "f", "t", "m", "l", "s", "c", "e", "d", "k", "r", "[", "]",
       ].includes(key)) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -170,7 +172,7 @@ export default function PlaybackLock({
     }}
     onClick={e => e.stopPropagation()} onWheel={e => e.stopPropagation()}>
     {(!hideUnlockUntilTapped || showUnlock) && (
-      <Button ref={buttonRef} type="button" data-playback-unlock aria-label={tr("解锁屏幕")} title={tr("解锁屏幕")} aria-pressed
+      <Button ref={buttonRef} type="button" data-playback-unlock aria-label={tr("player.unlockScreen")} title={tr("player.unlockScreen")} aria-pressed
         style={{ right: rightInset }}
         onPointerEnter={e => {
           if (!active || e.pointerType === "touch") return;

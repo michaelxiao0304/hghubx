@@ -10,17 +10,18 @@
 
 - 用 `module.exports = { ... }` 暴露方法。宿主以 `fn.call(source, input, host)` 调用：
   第一个参数是表格中的对象，第二个参数与脚本环境中的 `host` 相同，`this` 指向导出对象。
-- 同步返回可 JSON 序列化的结果，不返回 `Promise`、函数或循环引用。宿主不会等待异步方法，
-  未返回值会被转换成 `null`，不能当作有效的列表响应。
+- 返回可 JSON 序列化的结果，支持同步返回或返回 `Promise`（`async` 方法会在同一次调用的超时与内存限额内由宿主驱动微任务队列等待其落定，异常拒绝与同步 `throw` 共用同一套错误映射；永不落定的 `Promise` 会在微任务队列排空后明确报错）。不要返回函数或循环引用；未返回值会被转换成 `null`，不能当作有效的列表响应。
 - `init({})` 可省略，缺省由宿主视为成功。导入和更新会先加载代码并执行它；实现时返回
   `{ ok: true }`，失败用 `throw`，不要在初始化时清空旧数据。其余方法未导出时，宿主报
   「当前视频源未实现该方法」；不要为不支持的操作伪造成功。
 - 只有成功查询且确实没有条目时才返回空数组。网络超时、鉴权失效、限流、服务器故障、数据格式错误、
   依赖的映射写入失败应报告错误；不要在通用 `catch` 中一律返回空列表。使用不带敏感信息的错误文字；
-  宿主识别 `HTTP 401`/状态 `401` 和以 `HTTP 三位状态码` 开头的错误。不要使用以 `__` 开头的宿主内部错误标记。
+  宿主识别 `HTTP 401`/状态 `401` 和以 `HTTP 三位状态码` 开头的错误；若需把上游业务错误（如密码错误、验证码失效、冷却提示）
+  原样展示给用户而不包裹为 `SRC_RUNTIME`，可抛出带 `err.code = "APP_ERROR"`（或 `err.userFacing = true`）的异常，
+  宿主会做单行、去控制字符与 160 字符截断清洗后直接返回。不要使用以 `__` 开头的宿主内部错误标记。
 - 影片、帖子、作者和记录的 ID 用正的 JavaScript 安全整数。不同影片不能共用同一 ID，
   同一影片从首页、搜索、排行、历史及收藏进入时应有同一 ID；不要用临时列表下标、标题或随版本
-  变化的随机值。设备重启、插件升级或历史／收藏在未刷列表时打开，都应能用原数字 ID 解析。
+  变化的随机值。设备重启、插件升级或历史/收藏在未刷列表时打开，都应能用原数字 ID 解析。
   详情和播放必须按传入 ID 查找，找不到就明确报错，不要回退到列表第一条。若依赖编号映射，
   映射不能只在浏览列表时临时建立，也不能每条占一个无限增长的键。
 - 下面 `Page<T>` 表示 `{ items: T[], pagination: { page, pages, size, total } }`。
@@ -64,9 +65,10 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
   `episodes` 的条目是 `{ ep_num, title, duration, status }`。集号用唯一的正整数并按实际选集
   顺序返回；不要为了填齐缺号伪造不存在的集。时长数值用秒。
 - `PlayInfo` 提供 `id`、`ep`、`title`、`duration`（秒，未知可填 `0`）和 `video_url`，可附
-  `video_url_hevc`。返回 `streams.main` / `streams.hevc` 也可由客户端归一化为相应地址；
+  `video_url_hevc` 与可选 `headers?: { Referer?: string; "User-Agent"?: string }`。返回 `streams.main` / `streams.hevc` 也可由客户端归一化为相应地址；
   只返回 HEVC 时宿主会用它补主地址。旧包的 `ep_num` 仍可读取，新包优先用 `ep`。
   播放地址应直接返回上游 HTTPS 媒体地址（切勿拼接本地协议前缀），并符合 [宿主媒体规则](host.md)；
+  `headers` 仅白名单放行合法 `https://` `Referer`（不含控制字符、认证信息或本机/私网主机）与单行可打印 ASCII `User-Agent`（最多 256 字节），`Cookie`、`Authorization` 与其他任意请求头都会被宿主剥离丢弃；有效头仅缓存在短生命周期有界表中供本流 `/hls`、`/seg` 代理附带，并在切换线路、代理或视频源时清空。
   声明 `capabilities.playback.mp4` 提供 MP4 等直链时，上游建议支持标准 HTTP `Range` 请求以便拖动与分段加载；
   `capabilities.playback.subtitles` 为保留字段，当前客户端暂未消费外挂字幕。
   不要把本机代理地址、凭据或内部请求写入日志。
@@ -79,7 +81,7 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 
 | 导出方法 | 输入 | 成功响应及使用条件 |
 | --- | --- | --- |
-| `category` | `{ cate, page, size, sort, jsonOnly }` | `Page<VideoCard>`；`cate` 为频道或分类键，`sort` 是声明的排序键或 `null`，`jsonOnly` 为布尔值。 |
+| `category` | `{ cate, page, size, sort, order?, jsonOnly }` | `Page<VideoCard>`；`cate` 为频道或分类键，`sort` 是 `channel.sorts` 声明的频道内分类/排序键或 `null`，`jsonOnly` 为布尔值；源声明顶层 `catalog.sorts` 时，标准版频道页另通过可选 `order` 字段传入当前选中的列表排序 key（未声明该字段或由预览/TV 入口调用时省略 `order`）。 |
 | `originalVideos` | `{ cate, page, size, sort, jsonOnly }` | `Page<VideoCard>`；由使用独立原创视频入口的目录触发，不需要站点提供该入口时可省略。 |
 | `topics` | `{}` | `{ items: TopicCard[] }`。 |
 | `topic` | `{ slug, page, size }` | `{ topic: TopicCard, videos: Page<VideoCard>, related?: TopicCard[] }`；`slug` 来自专题列表。 |
@@ -124,12 +126,16 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 只在上游已有账号体系时声明 `account`。宿主管理凭据绑定的线路和会话代次；普通输入对象不附
 `expectedUserId`、`expectedOrigin`，这些是客户端与宿主间的参数，不是插件方法入参。
 需登录的插件调用从 [`host.auth`](host.md) 获取宿主允许的凭据；不要另存一份、不写入日志，
-也不要通过任意扩展线路或外部域名转发凭据。
+也不要通过任意扩展线路或外部域名转发凭据。若上游站点采用 Cookie 会话（例如 `HttpOnly` `Set-Cookie`），
+可在 `login`/`register` 中从 `res.cookies` 或 `res.cookieHeader` 读取会话值并作为 `token` 返回给宿主 `SessionStore`，
+后续受鉴权请求从 `host.auth.token` 取回并通过 `host.fetch({ ..., cookies })` 显式附带（切勿写入 `host.storage`）。
 
 | 导出方法 | 输入 | 成功响应 |
 | --- | --- | --- |
-| `login` | `{ username, password }` | `{ token, user, interactions? }`；`user.id` 必须是正整数。 |
-| `register` | `{ username, password, email }` | 同 `login`，`email` 可能是空字符串。 |
+| `login` | `{ username, password, fields?, challenges?, ... }` | `{ token, user, interactions? }`；`user.id` 必须是正整数。未声明 `manifest.account` 时仅传 `{ username, password }`；声明自定义字段时同时平铺字段键、回填顶层 `username`/`password`（及存在 `email` 字段时的 `email`），并附 `fields` 与可选 `challenges`（单次载荷上限 4 KiB）。 |
+| `register` | `{ username, password, email, fields?, challenges?, ... }` | 同 `login`，`email` 可能是空字符串；自定义字段透传与回填约定同 `login`。 |
+| `authSendCode` | `{ mode, field, target, purpose?, fields, challenges? }` | 可选；发送邮箱或短信验证码时调用。前端与宿主均自动剔除密码字段；返回 `{ ok?, cooldownSecs?, message? }`，`cooldownSecs` 夹紧至 10～600 秒（缺省采用字段声明或 60 秒）；失败直接抛错。 |
+| `authCaptcha` | `{ mode, field, purpose? }` | 可选；拉取或刷新图形验证码时调用。返回 `{ challengeId?, image, expiresInSecs? }`，宿主严格校验 `image` 须为 `data:image/(png\|jpeg\|jpg\|webp\|gif);base64,...` 且不超过 256 KiB（拒绝 `svg+xml` 与外链），`challengeId` 不超过 256 字节且不含控制字符。 |
 | `logout` | `{}` | 宿主尝试调用后清理当前会话，不读取插件返回值。 |
 | `me` | `{}` | `{ user, interactions? }`；无须返回 token。 |
 | `accountHistory` | `{ page, size }` | `Page<HistoryItem>`，四个分页字段必须有效。行结构为 `{ id, video_id, target_type: "video", last_ep, updated_at }`；`id` 是历史记录行 ID，不是影片 ID。 |
@@ -146,6 +152,7 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 `interactions` 可包含 `favorite_video_ids`、`like_video_ids`、`follow_user_ids`、
 `like_video_episodes`、`favorite_post_ids`、`like_post_ids`。
 缺字段表示没有取得状态，不是已查到空数组；如果没有读到收藏，不要返回 `favorite_video_ids: []`。
+若上游账号体系不包含云端收藏、观看历史、关注或个人主页，可在 `manifest.account.features` 中将对应项（`favorites`/`history`/`following`/`profile`，均默认 `true`）显式设为 `false`：客户端会自动隐藏不支持的入口，并在关闭云端收藏/历史时仅保留本机账号记录而不误报缺少远端数据。
 互动是把状态设为 `on`，不是无条件翻转；失败抛错，避免客户端把失败当成状态已提交。
 
 ## 线路
@@ -163,7 +170,7 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 
 - [Feed、搜索和帖子委托](../../src-tauri/src/api/feed.rs) · [详情与播放委托](../../src-tauri/src/api/video.rs) ·
   [作者目录](../../src-tauri/src/authors.rs)。
-- [账号委托与归一化](../../src-tauri/src/api/account.rs) · [互动委托](../../src-tauri/src/api/interact.rs)。
+- [账号委托与归一化](../../src-tauri/src/api/account.rs) · [插件认证载荷与验证码校验](../../src-tauri/src/source/auth.rs) · [互动委托](../../src-tauri/src/api/interact.rs)。
 - [镜像发现](../../src-tauri/src/lines/mirror.rs) · [线路探测](../../src-tauri/src/lines/probe.rs)。
 - [脚本加载与执行](../../src-tauri/src/source/runtime.rs) · [能力声明校验](../../src-tauri/src/source/manifest.rs) ·
   [前端接口](../../src/shared/api/api.ts)。

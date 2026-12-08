@@ -4,17 +4,17 @@ use crate::source::manifest::SourcePackage;
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 pub(super) const MIRROR_MAX: usize = 20;
 const RECOMMENDED_MAX: usize = 20;
 
 /// Only the package that discovered these origins can trust them.
-type PublishedMirrors = HashMap<String, (SourcePackage, Vec<String>)>;
+type PublishedMirrors = HashMap<String, (Arc<SourcePackage>, Vec<String>)>;
 static TRUSTED_MIRRORS: Lazy<RwLock<PublishedMirrors>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
-fn remember_published(pkg: SourcePackage, items: &[Value]) {
+fn remember_published(pkg: Arc<SourcePackage>, items: &[Value]) {
     let mut all = TRUSTED_MIRRORS.write().unwrap_or_else(|error| error.into_inner());
     let entry = all.entry(pkg.manifest.id.clone()).or_insert_with(|| (pkg.clone(), Vec::new()));
     if entry.0 != pkg {
@@ -42,7 +42,7 @@ pub fn is_trusted_mirror(origin: &str) -> bool {
 
 pub fn trusted_mirrors_snapshot(pkg: &SourcePackage) -> Vec<String> {
     TRUSTED_MIRRORS.read().ok().and_then(|entry| {
-        entry.get(&pkg.manifest.id).filter(|(owner, _)| owner == pkg).map(|(_, origins)| origins.clone())
+        entry.get(&pkg.manifest.id).filter(|(owner, _)| owner.as_ref() == pkg).map(|(_, origins)| origins.clone())
     }).unwrap_or_default()
 }
 
@@ -50,7 +50,7 @@ pub fn fixed() -> Value {
     let list: Vec<Value> = crate::source::active_origins()
         .into_iter()
         .enumerate()
-        .map(|(i, url)| json!({ "name": format!("主线路 {}", i + 1), "url": url }))
+        .map(|(i, url)| json!({ "name": crate::i18n_err::fmt1("network.primaryLine", i + 1), "url": url }))
         .collect();
     json!(list)
 }

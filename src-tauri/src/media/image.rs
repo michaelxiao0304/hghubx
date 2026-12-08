@@ -20,29 +20,35 @@ type ImageLoad = tokio::sync::OnceCell<ImageResult>;
 type ImageFlights = HashMap<(u64, String), Weak<ImageLoad>>;
 static IMG_LOADING: Lazy<Mutex<ImageFlights>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static IMG_GENERATION: AtomicU64 = AtomicU64::new(0);
+static IMG_FETCH_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 const IMG_CACHE_MAX: usize = 240;
 const IMG_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 
 /* ───────────────────────── AES ───────────────────────── */
 
-fn aes_cbc_decrypt(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Option<Vec<u8>> {
+fn aes_cbc_decrypt(mut data: Vec<u8>, key: &[u8; 16], iv: &[u8; 16]) -> Option<Vec<u8>> {
     if data.is_empty() || !data.len().is_multiple_of(16) {
         return None;
     }
     let cipher = Aes128::new_from_slice(key).ok()?;
     let mut prev = *iv;
-    let mut out = Vec::with_capacity(data.len());
-    for chunk in data.chunks(16) {
-        let mut ct = [0u8; 16];
-        ct.copy_from_slice(chunk);
-        let mut block = ct;
-        cipher.decrypt_block((&mut block).into());
-        for i in 0..16 {
-            out.push(block[i] ^ prev[i]);
+    let mut blocks = [aes::Block::default(); 16];
+    for group in data.chunks_mut(16 * 16) {
+        let (chunks, _) = group.as_chunks_mut::<16>();
+        let count = chunks.len();
+        for (i, chunk) in chunks.iter().enumerate() {
+            blocks[i].copy_from_slice(chunk);
         }
-        prev = ct;
+        cipher.decrypt_blocks(&mut blocks[..count]);
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            let ct = *chunk;
+            for j in 0..16 {
+                chunk[j] = blocks[i][j] ^ prev[j];
+            }
+            prev = ct;
+        }
     }
-    Some(out)
+    Some(data)
 }
 
 fn strip_padding(mut buf: Vec<u8>) -> Vec<u8> {
@@ -104,11 +110,12 @@ async fn download_image(url: &str, cache_key: &str, req_scope: crate::net::Reque
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
+    let _permit = IMG_FETCH_SEM.acquire().await.map_err(|_| "image fetch semaphore closed".to_string())?;
     let webp = if prefer_webp { crate::cover_cdn::candidate(url, req_scope).await } else { None };
     let (kind, arc) = crate::cover_cdn::load_with_fallback(url, webp, |source| async move {
         let bytes = fetch_bytes(&source).await?.1;
         if bytes.is_empty() { return Err("封面内容为空".into()); }
-        if image_kind(&bytes).is_some() { return decode_cover(bytes); }
+        if bytes.len() <= 64 * 1024 || image_kind(&bytes).is_some() { return decode_cover(bytes); }
         tokio::task::spawn_blocking(move || decode_cover(bytes)).await.map_err(|_| "封面解密失败".to_string())?
     }).await?;
     let mut cache = super::lock(&IMG_CACHE);
@@ -124,7 +131,7 @@ pub(crate) fn decode_cover(bytes: Vec<u8>) -> ImageResult {
         bytes
     } else {
         let (key, iv) = crate::source::active_image_decrypt().ok_or("当前视频源未声明加密封面参数")?;
-        let dec = aes_cbc_decrypt(&bytes, &key, &iv).ok_or_else(|| "封面解密失败".to_string())?;
+        let dec = aes_cbc_decrypt(bytes, &key, &iv).ok_or_else(|| "封面解密失败".to_string())?;
         strip_padding(dec)
     };
     let kind = image_kind(&plain).ok_or_else(|| "封面格式无效".to_string())?.to_string();
@@ -175,7 +182,7 @@ mod tests {
             prev = out_block;
         }
 
-        let decrypted = aes_cbc_decrypt(&encrypted, &test_key, &test_iv).expect("decrypt");
+        let decrypted = aes_cbc_decrypt(encrypted, &test_key, &test_iv).expect("decrypt");
         let stripped = strip_padding(decrypted);
         assert_eq!(stripped, plain);
         assert_eq!(image_kind(&stripped), Some("image/jpeg"));

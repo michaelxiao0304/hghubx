@@ -1,3 +1,5 @@
+@layer theme, base, components, utilities;
+@layer components {
 .scroll-edge-controls {
   position: absolute;
   right: calc(var(--sar, 0px) + 16px);
@@ -11,8 +13,8 @@
   transform: translateY(8px) scale(0.92);
   pointer-events: none;
   transition:
-    opacity 0.2s ease,
-    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 0.18s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .scroll-edge-controls[data-visible="true"] {
@@ -27,10 +29,17 @@
 }
 
 /* Compact mobile TabBar in short landscape */
-@media (max-height: 500px) and (orientation: landscape) {
+@media (max-height: 520px) and (orientation: landscape) {
   :is(.plat-android, .plat-harmony, .plat-ios) .ios-tab-active .scroll-edge-controls[data-inset="tab"] {
-    bottom: calc(max(6px, var(--native-sab, var(--sab, 0px))) + 66px);
+    bottom: calc(var(--native-sab, 0px) + 72px);
+    bottom: calc(max(var(--native-sab, 0px), env(safe-area-inset-bottom, 0px), 6px) + 66px);
   }
+}
+html[data-short-landscape="true"] .plat-android .ios-tab-active .scroll-edge-controls[data-inset="tab"],
+html[data-short-landscape="true"] .plat-harmony .ios-tab-active .scroll-edge-controls[data-inset="tab"],
+html[data-short-landscape="true"] .plat-ios .ios-tab-active .scroll-edge-controls[data-inset="tab"] {
+  bottom: calc(var(--native-sab, 0px) + 72px);
+  bottom: calc(max(var(--native-sab, 0px), env(safe-area-inset-bottom, 0px), 6px) + 66px);
 }
 
 /* iPhone Duo side-docked capsule: reclaim bottom space and clear right rail when docked right */
@@ -70,8 +79,8 @@ html[data-ios-duo-bar-edge="right"] .plat-ios .ios-tab-active .scroll-edge-contr
   background: var(--glass-bg-strong, var(--ios-glass));
   color: var(--p-on);
   box-shadow: 0 6px 18px rgb(0 0 0 / 0.22), inset 0 1px 0 var(--ios-highlight);
-  backdrop-filter: blur(14px) saturate(150%);
   -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
   transition:
     background-color 0.16s ease,
     border-color 0.16s ease,
@@ -80,7 +89,7 @@ html[data-ios-duo-bar-edge="right"] .plat-ios .ios-tab-active .scroll-edge-contr
     opacity 0.16s ease;
 }
 
-html.theme-light .scroll-edge-btn.ios-button {
+html.theme-light:not(.theme-dynamic) .scroll-edge-btn.ios-button {
   border-color: var(--ios-edge);
   box-shadow: 0 6px 18px rgb(30 28 22 / 0.12), inset 0 1px 0 var(--ios-highlight);
 }
@@ -98,27 +107,68 @@ html.theme-light .scroll-edge-btn.ios-button {
   }
 }
 
-/* Android / HarmonyOS WebView: disable backdrop blur to avoid GPU readback stalls (#240) */
-:is(.plat-android, .plat-harmony) .scroll-edge-btn.ios-button {
-  backdrop-filter: none;
+/* Android / HarmonyOS WebView and Linux WebKitGTK: disable backdrop blur to avoid GPU readback stalls (#240) */
+:is(.plat-android, .plat-harmony, .plat-linux) .scroll-edge-btn.ios-button {
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   background: var(--ios-glass-solid, var(--p-s2));
   border-color: var(--ios-edge);
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .scroll-edge-btn.ios-button {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     background: var(--ios-glass-solid, var(--p-s1));
     border-color: var(--ios-edge);
+  }
+}
+
+/* Material 3 Small FAB under dynamic color */
+html.theme-dynamic .scroll-edge-btn.ios-button {
+  border-radius: 14px;
+  border: 0;
+  background: var(--p-pc);
+  color: var(--p-on-pc);
+  box-shadow: var(--md3-elev-2, 0 2px 8px rgb(0 0 0 / 0.2));
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transition:
+    background-color 0.18s var(--md3-ease-emphasized, cubic-bezier(0.2, 0, 0, 1)),
+    box-shadow 0.18s var(--md3-ease-emphasized, cubic-bezier(0.2, 0, 0, 1)),
+    color 0.18s var(--md3-ease-emphasized, cubic-bezier(0.2, 0, 0, 1)),
+    transform 0.16s var(--md3-ease-emphasized, cubic-bezier(0.2, 0, 0, 1)),
+    opacity 0.16s ease;
+}
+
+html.theme-dynamic .scroll-edge-btn.ios-button:active {
+  background-image: linear-gradient(var(--md3-state-pressed, var(--p-hover)), var(--md3-state-pressed, var(--p-hover)));
+  transform: scale(0.94);
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  html.theme-dynamic .scroll-edge-btn.ios-button:hover {
+    background: var(--p-pc);
+    background-image: linear-gradient(var(--md3-state-hover, var(--p-hover)), var(--md3-state-hover, var(--p-hover)));
+    border: 0;
+    color: var(--p-on-pc);
+    box-shadow: var(--md3-elev-3, 0 4px 12px rgb(0 0 0 / 0.24));
+  }
+}
+
+@media (prefers-contrast: more) {
+  html.theme-dynamic .scroll-edge-btn.ios-button {
+    border: 1px solid var(--p-outline, var(--p-on-pc));
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .scroll-edge-controls,
   .scroll-edge-btn.ios-button {
-    transition-duration: 0.01ms !important;
+    transition-property: color, background-color, border-color, opacity !important;
+    transition-duration: 120ms !important;
     transform: none !important;
   }
+}
 }

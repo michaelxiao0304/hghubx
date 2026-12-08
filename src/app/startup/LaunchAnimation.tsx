@@ -1,10 +1,14 @@
-import { startTransition, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { platform } from "../../shared/api/api";
 import "../../styles/launch.css";
-import UsageAgreement from "../../shared/ui/UsageAgreement";
 import { hasAcceptedAgreement } from "../../shared/storage/usageAgreement";
 import { holdBackForStartup, subscribeNativeBack, type RegisterStartupBack } from "../../shared/lib/back";
+import { resolveThemeColorMeta } from "../../shared/lib/dynamicColor";
+import { syncNativeSystemBarTheme } from "../../shared/lib/systemTheme";
 import { tr } from "../../shared/i18n";
+
+const loadUsageAgreement = () => import("../../shared/ui/UsageAgreement");
+const UsageAgreement = lazy(loadUsageAgreement);
 
 // One reveal per WebView lifetime, including StrictMode and subsequent App remounts.
 let launchCompleted = false;
@@ -18,8 +22,15 @@ function releaseLaunchSurface() {
   const root = document.documentElement;
   if (!root.hasAttribute("data-hg-launching")) return;
   root.removeAttribute("data-hg-launching");
+  const isTv = root.dataset.appEdition === "tv";
+  const isLight = root.classList.contains("theme-light");
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.content = root.classList.contains("theme-light") ? "#eeece7" : "#121212";
+  if (meta) {
+    meta.content = isTv ? "#0b0d10" : resolveThemeColorMeta(isLight ? "light" : "dark");
+  }
+  if (!isTv) {
+    syncNativeSystemBarTheme(isLight ? "light" : "dark");
+  }
 }
 
 /** Exact hghubx.svg geometry split into independent GPU-composited outer layers. */
@@ -109,7 +120,7 @@ export function LaunchAnimation({
     return subscribeNativeBack(platform, finish);
   }, [finish, registerBack]);
 
-  return <div className={exiting ? "hg-launch is-exiting" : "hg-launch"} role="dialog" aria-modal="true" aria-label={tr("HGhubX 启动动画")}
+  return <div className={exiting ? "hg-launch is-exiting" : "hg-launch"} role="dialog" aria-modal="true" aria-label={tr("app.hghubxLaunchAnimation")}
     onAnimationEnd={event => { if (event.target === event.currentTarget && event.animationName === "launch-exit") finish(); }}>
     <div className="hg-launch-stage" aria-hidden="true">
       <div className="hg-launch-halo" />
@@ -177,6 +188,10 @@ export default function StartupGate({
     return () => window.cancelAnimationFrame(frame);
   }, [agreed, finished, mountChildren]);
 
+  useEffect(() => {
+    if (!agreed) void loadUsageAgreement();
+  }, [agreed]);
+
   // Overlay branch only: while the reveal covers the already-mounted App, back
   // belongs to the animation (skip it); runBack() must not navigate beneath it.
   // Released on overlay unmount; StrictMode-safe via the idempotent release.
@@ -186,7 +201,9 @@ export default function StartupGate({
     return (
       <>
         {(finished || showAgreement) && (
-          <UsageAgreement active={finished} onAccept={() => { setMountChildren(true); setAgreed(true); }} registerBack={registerBack} />
+          <Suspense fallback={null}>
+            <UsageAgreement active={finished} onAccept={() => { setMountChildren(true); setAgreed(true); }} registerBack={registerBack} />
+          </Suspense>
         )}
         {!finished && (
           <LaunchAnimation

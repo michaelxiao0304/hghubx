@@ -10,6 +10,7 @@
 
 固定线路来自当前源的声明，镜像须在本次运行中经当前源确认。自动选线可能先于发布页验证完成，此时保留原线路的会话，
 新线路只接收匿名请求。切入或切出自定义站点会清除会话，重复保存同一自定义配置保留登录。
+其他视频源的会话仍保存在各自槽位。
 
 ## 事实来源
 
@@ -33,7 +34,7 @@
   `line_probe`、`line_auto`、`line_try_main`、`line_health`；命令注册在
   [`src-tauri/src/lib.rs`](../../src-tauri/src/lib.rs) 的 `generate_handler!`。
 - 前端自动选线：[`src/shared/network/autoLine.ts`](../../src/shared/network/autoLine.ts) 的 `autoLineEnabled()`、
-  `pickLine()`、`check()`、`attach()`、`initAutoLine()`、`setAutoLine()`。
+  `setAutoLineSupported()`、`pickLine()`、`check()`、`attach()`、`initAutoLine()`、`setAutoLine()`。
 - 线路 UI：[`src/features/settings/LinePicker.tsx`](../../src/features/settings/LinePicker.tsx) 的
   `readState()`、`readMirrors()`、`probe()`、`applyLine()`、`saveCustom()`。
 - 已安装视频源检测：[`src-tauri/src/source/commands.rs`](../../src-tauri/src/source/commands.rs) 的
@@ -69,8 +70,8 @@
    定时器也会触发体检，定时间隔按 60／120／300 秒退避。手动开启自动选线会立即比较候选。
    回到前台的体检采用 300ms 防抖和 5 秒冷却。
 6. `auto_pick()` 先以 3 秒超时探测主线路 `origins[0]`（优先调用激活源 `probeLine`，未实现时回退
-   `home({ page: 1, size: 1 })`）；主线路健康则中止并发 `mirrors()` 任务并直接返回。否则从
-   `discoverMirrors` 返回且加入 `TRUSTED_MIRRORS` 的候选中最多取 10 个并发探测（6 秒超时）。
+   `home({ page: 1, size: 1 })`）；主线路健康则中止通过 `JoinSet` 托管的并发 `mirrors()` 任务并直接返回。否则从
+   `discoverMirrors` 返回且加入 `TRUSTED_MIRRORS` 的候选中最多取 10 个，经 `Semaphore(5)`、`JoinSet` 与 RAII `CancelGuard`（共享 `Arc<AtomicBool>` + `Semaphore::close()`）并发探测（6 秒超时）；首个健康镜像出现后等待 300ms 宽限期即触发 `cancel_guard.cancel()` 并 `set.abort_all()`，立即终止尚未获取信号量的排队探测任务。手动批量测速 `probe()` 同样采用 `Semaphore(6)` 滑动窗口、`JoinSet` 与 `CancelGuard` 按原输入顺序收集最多 `MIRROR_MAX` 项结果，消除固定 6 条一批的慢节点拖尾。
    判据是 `healthy_video_data()`：返回 `{ ok: true }`，或解包后的 `items`（每项含正整数 `id` 与非空 `title`）
    及 `pagination`（`page > 0`、`size > 0`、`pages`、`total`）都有效；HTTP 200 空壳或 HTML 落地页都不算健康。
 7. `pick_from_hits()` 选择 `ok=true` 且耗时最短的候选；没有候选时返回
@@ -82,8 +83,8 @@
    网络恢复、应用回到前台或手动重试均可再次验证。
 9. `Api::optional_token()`（供 `source_call` 携带可选登录态）在严格模式下检查 `trusted_auth_origin()`：
    仅当当前 origin 为激活源固定线路、本次进程内通过 `discoverMirrors` 确认过的可信镜像，或用户显式
-   保存的自定义线路时才附带 token，否则降级为游客请求。`account_source_call()` 按 `SessionStore`
-   当前 `origin` 精确匹配会话（`account_session()`）；`verify_published_origin()` 仅在启动对账
+   保存的自定义线路时才附带 token，否则降级为游客请求。`api_login` 支持可选参数 `sourceId`（Rust `source_id: Option<String>`，缺省为当前激活源；显式传入且与当前激活源不匹配时直接拒绝并返回 `error.accountOrLineChanged`，且登录 `await` 前后均核对 `source_id`、`origin` 与该源 `revision`；`api_register` 同样校验 `source_id` 与 `origin`）。账号命令（`api_logout`、`api_me`、`api_account_history`、`api_account_history_record`、`api_account_history_delete` 与 `api_like`、`api_collect`、`api_follow`、`api_post_like`、`api_post_collect`）接受可选参数 `expectedSourceId`（缺省向后兼容），由 `account_session()` 与 `account_source_call()` / `account_source_call_scoped()` 按 `SessionStore`
+   当前 `source_id`、`origin`、账号 ID 与会话 `revision` 精确核验以防跨源竞态；`verify_published_origin()` 仅在启动对账
    `app_boot`（`reconcile_on_boot`）及 401 自动重登（`verify_relogin_origins`）时按需触发，
    常规业务请求与手动 `api_login` / `api_register` 不额外拦截或触发镜像发现。
 。
@@ -118,7 +119,7 @@
 - 全部线路不可用时不得返回一个“可切换”的地址；`all-down` 必须保留当前线路，避免把可用会话
   切到无效或未验证地址。
 - 单源检测只传入该安装包声明的默认地址和允许的 origin，不继承当前线路、运行期镜像或登录 token。
-  `source_test` 沿用各源已有的列表方法；返回条目数组（包括有效空数组）才算通过。
+  `source_test` 沿用各源已有的列表方法；须返回条目数组，且对非 `search` 列表方法（`home`/`posts`/`hotTags`/`rank`）须至少包含 1 条条目（返回空数组时以 `error.sourceEmptyItemsList` 判为未通过，仅 `search` 允许有效空数组）。
   沙箱执行与检测内的宿主请求共用 12 秒时限。网络错误标作「本次未连通」，其他异常标作「本次检测未通过」，
   卡片与 TV 端「测试」提示同时展示经 `classifyApiError()` 归一化后的简明原因（`useSourceChecks` 同步持久化可跨语言重译的 `reasonCode` 与兼容旧版的 `reason`）；`short_probe_error()` 优先于 `timeout`/`dns`/`响应体超出上限` 判定「重定向目标不在」为「跨域跳转」及重定向超限/缺头为「不可达」（三条片源流探测 `allowed_origins = None` 允许 CDN 重定向，不触发跨域跳转）；二者都不代表永久失效或所有线路不可用。
 - 自动选线不持久化“候选信任”。只有激活源 `discoverMirrors` 返回后才更新 `TRUSTED_MIRRORS`；
@@ -127,8 +128,8 @@
   确认的镜像无法继承旧线路会话（`reconcile_on_boot` 保持原绑定、401 `verify_relogin_origins`
   拒绝跨线自动重登），`optional_token()` 也不向其附带可选凭据；应提示用户切回默认线路或重新刷新
   镜像列表（或手动重新登录），不要清空本地收藏/历史来“修复”。
-- 账号 401 的自动重登必须携带预期账号与线路。若当前线路已变化，或保存凭据来自不同且不互信的线路，
-  后端不发送凭据；即使重登接口成功，身份或会话代次不符也不写回原会话。
+- 账号 401 的自动重登必须携带预期视频源（`sourceId` / `expectedSourceId`）、账号与线路。若当前激活源或线路已变化，或保存凭据来自不同视频源或不互信的线路，
+  后端不发送凭据；即使重登接口成功，源、身份或会话代次不符也不写回原会话。
 - 启动时镜像发现超时不清本地登录态：若本地会话已绑定当前线路，`app_boot` 的
   `boot_credentials_visible()` 仍返回登录态；同时 `optional_token()` 在严格模式下仅向
   `trusted_auth_origin()` 放行可选凭据（`net/edge.rs` 仅负责媒体字节下载，不处理凭据），

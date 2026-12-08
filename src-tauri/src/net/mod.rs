@@ -27,10 +27,9 @@ mod proxy_env;
 mod redact;
 
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// 默认上游基址（纯壳版本为空，完全由用户导入的视频源 manifest.network.origins 提供）。
@@ -59,37 +58,33 @@ static CLIENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 // Only a different effective configuration invalidates completed media caches.
 static MEDIA_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static MEDIA_CONFIG_FINGERPRINT: Lazy<Mutex<Option<u64>>> = Lazy::new(|| Mutex::new(None));
-const CLIENT_TTL: Duration = Duration::from_secs(180);
-type ClientCache = HashMap<String, (Instant, Arc<reqwest::Client>)>;
-type ClientFlight = tokio::sync::OnceCell<Result<Arc<reqwest::Client>, String>>;
-static CLIENTS: Lazy<Mutex<ClientCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static CLIENT_BUILDING: Lazy<Mutex<HashMap<String, std::sync::Weak<ClientFlight>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static LAST_TRANSPORT_FINGERPRINT: Lazy<Mutex<Option<u64>>> = Lazy::new(|| Mutex::new(None));
+const CLIENT_TTL: Duration = crate::net_pool::DNS_PIN_TTL;
 static MEDIA_DNS_ROUTES: Lazy<Mutex<crate::media_dns::Routes>> =
     Lazy::new(|| Mutex::new(crate::media_dns::Routes::default()));
 static LAST_HEAL: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 #[allow(unused_imports)]
-pub use client::{refresh_client, UA};
+pub use client::{refresh_client, refresh_client_if_transport_changed, UA};
 pub(crate) use client::{
-    build_client, client_for_dns, get_with_dns, mark_public_dns, prefers_public_dns, proxy_active,
-    request_scope, ProxyRoute, RequestScope,
+    build_client, client_for_dns, get_with_dns, get_with_dns_headers, mark_public_dns,
+    prefers_public_dns, proxy_active, request_scope, ProxyRoute, RequestScope,
 };
 pub use crate::net_diag::{diagnose, proxy_state, test_proxy};
 pub use edge::{fetch_bytes, fetch_bytes_with_url};
 #[cfg(test)]
 pub(crate) use edge::edge_redirect_target;
 pub use line::{
-    base, bind_base, is_custom_line, normalize_base, set_base, set_custom_base,
-    sync_base_for_source, trusted_auth_origin,
+    base, bind_base, is_custom_line, normalize_base, persisted_line_binding, set_base,
+    set_custom_base, sync_base_for_source, trusted_auth_origin,
 };
 pub(crate) use proxy_env::{env_proxy_set, gnome_proxy, proxy_override, system_proxy_enabled};
 #[allow(unused_imports)]
 pub use redact::{err_text, heal_client, is_proxy_error, redact_error_proxy_auth, redact_proxy};
 
 #[cfg(test)]
-use client::{cached_client, client_key, media_config_fingerprint, update_media_generation};
+use client::{client_key, media_config_fingerprint, update_media_generation};
 #[cfg(test)]
 use edge::with_retry;
 #[cfg(test)]

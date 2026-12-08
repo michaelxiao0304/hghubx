@@ -197,10 +197,10 @@ async function speedMenuKeyboardChecks(page, paused) {
   await page.keyboard.press("End");
   await assertFocus('.player-speed-menu button:last-of-type');
   await page.keyboard.press("ArrowUp");
-  assert.equal(await page.locator(":focus").innerText(), "1.5x");
+  assert.equal(await page.locator(":focus").innerText(), "2x");
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Space");
-  await assertSelection(2);
+  await assertSelection(3);
 
   await open("Enter");
   await page.keyboard.press("Home");
@@ -268,17 +268,31 @@ async function gestureChecks(page) {
   assert.equal(await clean(), 'false', 'Center play icon must resume playback without another double tap');
   const start = Date.now();
   await tap();
+  assert.equal(await clean(), 'false', 'First tap defers clean-mode toggle during double-tap window');
   await page.waitForFunction(() => document.querySelector('.player-root')?.dataset.clean === 'true');
   const singleTapMs = Date.now()-start;
-  assert(singleTapMs < 230, 'First tap must update before the old double-tap waiting window');
+  assert(singleTapMs >= 200 && singleTapMs < 1500, `Single tap must settle after DOUBLE_TAP_MS, got ${singleTapMs}ms`);
   await page.waitForTimeout(250);
   await tap();
   await page.waitForFunction(() => document.querySelector('.player-root')?.dataset.clean === 'false');
   await page.waitForTimeout(250);
   const wasPaused = await video.evaluate(v=>v.paused);
+  await page.evaluate(() => {
+    window.__cleanMutations = 0;
+    const root = document.querySelector('.player-root');
+    window.__cleanObserver?.disconnect();
+    window.__cleanObserver = new MutationObserver(() => { window.__cleanMutations += 1; });
+    if (root) window.__cleanObserver.observe(root, { attributes: true, attributeFilter: ['data-clean'] });
+  });
   await tap(); await tap();
   await page.waitForFunction(paused => document.querySelector('video').paused !== paused, wasPaused);
-  assert.equal(await clean(), 'false', 'Double tap restores chrome and toggles playback once');
+  await page.waitForTimeout(260);
+  const cleanMutations = await page.evaluate(() => {
+    window.__cleanObserver?.disconnect();
+    return window.__cleanMutations ?? 0;
+  });
+  assert.equal(cleanMutations, 0, 'Double tap must not flicker HUD/clean mode');
+  assert.equal(await clean(), 'false', 'Double tap keeps chrome visible and toggles playback once');
   await page.evaluate(() => {
     const surface = document.querySelector('video').parentElement.parentElement;
     const bounds = surface.getBoundingClientRect();
@@ -1098,7 +1112,7 @@ async function ambientGlowChecks(page) {
     await page.getByRole("button", { name: "诊断设置", exact: true }).click();
     const settings = page.locator(".ios-settings-page");
     await settings.waitFor({ state: "visible" });
-    await settings.getByRole("button", { name: "播放设置", exact: true }).click();
+    await settings.locator("#settings-title-playback").click();
     await page.waitForFunction(() => {
       const panel = document.querySelector("#settings-playback");
       return panel && !panel.querySelector("[hidden]");
@@ -1114,15 +1128,12 @@ async function ambientGlowChecks(page) {
   await open();
   await dismissGuide();
   await waitForPlayback();
-  await page.waitForFunction(() => Number(document.querySelector(".hg-ambient-glow-canvas")?.dataset.frames || 0) > 0);
-  const on = await page.evaluate(() => ({
+  const initial = await page.evaluate(() => ({
     layers: document.querySelectorAll(".hg-ambient-glow").length,
-    frames: Number(document.querySelector(".hg-ambient-glow-canvas")?.dataset.frames || 0),
     canvas: !!document.querySelector(".hg-ambient-glow-canvas"),
   }));
-  assert.equal(on.layers, 1, "Ambient glow must render by default");
-  assert.equal(on.canvas, true, "Ambient glow needs a sample canvas");
-  assert(on.frames > 0, "Ambient glow must sample the playing video");
+  assert.equal(initial.layers, 0, "Ambient glow must be off by default");
+  assert.equal(initial.canvas, false, "Ambient glow must not mount a sample canvas when off");
 
   const settings = await openSettingsPage();
   const glow = settings.getByRole("switch", { name: "微光效果", exact: true });
@@ -1132,12 +1143,21 @@ async function ambientGlowChecks(page) {
   assert(Math.abs(glowBox.x - hevcBox.x) <= 1, "Ambient glow toggle must right-align with the priority-HD toggle");
   assert(Math.abs(glowBox.width - hevcBox.width) <= 1 && Math.abs(glowBox.height - hevcBox.height) <= 1,
     "Ambient glow toggle must match the priority-HD toggle size");
-  assert.equal(await glow.getAttribute("aria-checked"), "true", "Settings page must reflect the persisted ambient glow setting");
+  assert.equal(await glow.getAttribute("aria-checked"), "false", "Settings page must reflect the default disabled ambient glow setting");
   await glow.click();
-  await page.waitForFunction(() => document.querySelectorAll(".hg-ambient-glow").length === 0);
-  assert.equal(await glow.getAttribute("aria-checked"), "false", "Settings page switch must disable ambient glow");
-  await page.waitForFunction(() => JSON.parse(localStorage.getItem("hghubx_app_v1") || "{}").ambientGlow === false);
+  await page.waitForFunction(() => document.querySelectorAll(".hg-ambient-glow").length === 1);
+  assert.equal(await glow.getAttribute("aria-checked"), "true", "Settings page switch must enable ambient glow");
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("hghubx_app_v1") || "{}").ambientGlow === true);
   await closeSettingsPage(settings);
+  await page.waitForFunction(() => Number(document.querySelector(".hg-ambient-glow-canvas")?.dataset.frames || 0) > 0);
+  const on = await page.evaluate(() => ({
+    layers: document.querySelectorAll(".hg-ambient-glow").length,
+    frames: Number(document.querySelector(".hg-ambient-glow-canvas")?.dataset.frames || 0),
+    canvas: !!document.querySelector(".hg-ambient-glow-canvas"),
+  }));
+  assert.equal(on.layers, 1, "Enabling ambient glow must render the layer");
+  assert.equal(on.canvas, true, "Ambient glow needs a sample canvas");
+  assert(on.frames > 0, "Ambient glow must sample the playing video");
 
   await page.getByRole("button", { name: "更多播放设置", exact: true }).click();
   const more = page.getByRole("dialog", { name: "播放设置", exact: true });
@@ -1150,20 +1170,21 @@ async function ambientGlowChecks(page) {
   await page.reload();
   await dismissGuide();
   await waitForPlayback();
-  const off = await page.evaluate(() => ({
+  await page.waitForFunction(() => Number(document.querySelector(".hg-ambient-glow-canvas")?.dataset.frames || 0) > 0);
+  const reloaded = await page.evaluate(() => ({
     layers: document.querySelectorAll(".hg-ambient-glow").length,
     persisted: JSON.parse(localStorage.getItem("hghubx_app_v1") || "{}").ambientGlow,
   }));
-  assert.equal(off.layers, 0, "Disabling ambient glow must remove the layer");
-  assert.equal(off.persisted, false, "Ambient glow preference must persist");
+  assert.equal(reloaded.layers, 1, "Enabling ambient glow must persist across reload");
+  assert.equal(reloaded.persisted, true, "Ambient glow preference must persist");
 
   const settingsAfterReload = await openSettingsPage();
   const glowAfterReload = settingsAfterReload.getByRole("switch", { name: "微光效果", exact: true });
-  assert.equal(await glowAfterReload.getAttribute("aria-checked"), "false", "Settings page must restore the disabled state");
+  assert.equal(await glowAfterReload.getAttribute("aria-checked"), "true", "Settings page must restore the enabled state");
   await glowAfterReload.click();
-  await page.waitForFunction(() => document.querySelectorAll(".hg-ambient-glow").length === 1);
-  assert.equal(await persistedAmbient(), true, "Settings page switch must persist re-enabling");
-  return { defaultOn: true, sampledFrames: on.frames, offLayers: off.layers, settingsToggle: true, morePanelToggle: false };
+  await page.waitForFunction(() => document.querySelectorAll(".hg-ambient-glow").length === 0);
+  assert.equal(await persistedAmbient(), false, "Settings page switch must persist disabling");
+  return { defaultOn: false, sampledFrames: on.frames, offLayers: initial.layers, settingsToggle: true, morePanelToggle: false };
 }
 
 async function portraitFitChecks(page, dir) {
@@ -1364,10 +1385,18 @@ async function seekChecks(page, legacy) {
   await clickProgress(page, .1);
   assert.equal((await getLogs(page)).length, 0, "Default-off must not record seeks");
   await page.getByRole("button", { name: "诊断设置", exact: true }).click();
-  const diagnostics = page.getByRole("button", { name: "诊断与日志设置", exact: true });
-  assert.equal(await diagnostics.getAttribute("aria-expanded"), "false");
-  await diagnostics.click();
-  assert.equal(await diagnostics.getAttribute("aria-expanded"), "true");
+  const diagnostics = page.locator("#settings-title-diagnostics");
+  await diagnostics.waitFor();
+  const diagExpanded = await diagnostics.getAttribute("aria-expanded");
+  if (diagExpanded !== null) {
+    assert.equal(diagExpanded, "false");
+    await diagnostics.click();
+    assert.equal(await diagnostics.getAttribute("aria-expanded"), "true");
+  } else {
+    assert.notEqual(await diagnostics.getAttribute("aria-current"), "location");
+    await diagnostics.click();
+    assert.equal(await diagnostics.getAttribute("aria-current"), "location");
+  }
   await page.getByRole("switch", { name: "播放诊断日志", exact: true }).click();
   await page.waitForFunction(() => document.querySelector('[aria-label="播放诊断日志"]').getAttribute("aria-checked") === "true");
   await page.getByRole("button", { name: "诊断设置", exact: true }).click();

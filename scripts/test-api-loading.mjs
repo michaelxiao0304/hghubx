@@ -70,7 +70,9 @@ try {
   assert.equal(await image.evaluate(img => img.naturalHeight), 1);
   assert.deepEqual(coverRequests, [null, "1", "1", null]);
   report.passed.push("Category: a failed cover retries the original, stops loading and displays a decoded WebP after reconnect");
-  await visible(page.getByRole("region", { name: "热播频道", exact: true }).getByText("加载中…", { exact: true }));
+  const hotLoading = page.getByRole("region", { name: "热播频道", exact: true }).getByRole("status", { name: "加载中", exact: true });
+  await visible(hotLoading);
+  assert.equal(await hotLoading.getAttribute("aria-busy"), "true", "Pending channel must show a busy loading skeleton");
   await complete("api_category", "channel-c", "empty");
   await visible(page.getByRole("region", { name: "专题频道", exact: true }).getByText("暂无内容", { exact: true }));
   await complete("api_post_category", "post-channel", "item");

@@ -14,15 +14,21 @@
 | `manifest.version`、`manifest.apiVersion` | **必须**符合三段语义化版本 `major.minor.patch`（如 `1.0.0`，不可带 `v` 前缀或仅两段，最多 32 字节且不含 `..`/`/`/`\`；允许 `-prerelease` 后缀，但自动更新比较只看前三段数字）；API 版本用字符串 `"1"` |
 | `manifest.runtime` | `kind: "quickjs"`；开发目录可用相对入口，成品 `entry: "inline"` |
 | `manifest.capabilities` | 用布尔值声明支持的模块和播放格式（`playback.subtitles` 为保留字段，当前暂未启用）；声明与方法的关系见[方法参考](methods.md) |
-| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项 `id`、`label` 非空且最多 64 字符、不含尖括号；`icon` 最多 24 字符；`sorts` 最多 16 项；频道可额外配置 `kind`、`preview` |
+| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项 `id`、`label` 非空且最多 64 字符、不含尖括号；`icon` 最多 24 字符；`sorts` 最多 16 项；频道可额外配置 `kind`、`preview`；另可选顶层 `sorts`（最多 16 项，列表排序选项） |
 | `manifest.links.videoIdPathPattern` | 可选；匹配当前源的 URL 路径，首个捕获组应是可用的数字影片 ID；字段最多 128 字节 |
-| `manifest.media.imageDecrypt` | 仅在封面实际需要时使用；`algorithm: "aes-128-cbc"`；`key`、`iv` 为 16 字节 ASCII，或解码为 16 字节的 Base64／Base64URL |
-| `code` | 内联 JavaScript，非空，最多 256 KiB；JSON 输入和分享口令输入各最多 512 KiB |
+| `manifest.account` | 可选；声明登录/注册表单（`login`、`register`）与账号子能力（`features`）。`login.enabled` 不可为 `false`；`register.enabled: false` 可隐藏注册入口；启用且提供 `fields` 时为 1～12 项（类型支持 `text`/`email`/`tel`/`password`/`code`/`captcha`/`turnstile`，单表单最多 2 个 `code`、2 个 `captcha`、1 个 `turnstile`），`name` 须为 1～40 位 ASCII 标识符且禁保留键（`__proto__`/`prototype`/`constructor`/`fields`/`challenges`/`expectedUserId`/`expectedOrigin`/`credentialOrigin`），`code` 须声明指向 `text`/`email`/`tel` 的 `targetField`（`cooldownSecs` 限 10～600），`confirmOf` 仅可用于 `password` 且不可自引用/循环，UI 文案不含 `<`/`>` 与控制字符，`autoComplete` 须在白名单内；`features` 含 `favorites`/`history`/`following`/`profile`（默认全 `true`）；`turnstile` 当前为预留槽位 |
+| `manifest.media.imageDecrypt` | 仅在封面实际需要时使用；`algorithm: "aes-128-cbc"`；`key`、`iv` 为 16 字节 ASCII，或解码为 16 字节的 Base64/Base64URL |
+| `manifest.media.hlsUnwrap` | 可选；仅在 HLS 播放列表或分片封装在 PNG 辅助 chunk 时使用。`kind: "png-chunk"`；`chunk` 为 4 位 ASCII 字母且首字母小写的 PNG 辅助 chunk 类型名（拒绝 `IHDR`/`IDAT`/`IEND` 等关键块）；`encoding` 为 `"flag-zlib"`（首字节 `0x00` 原文、`0x01` zlib 压缩）、`"raw"` 或 `"zlib"`。仅对 PNG 响应执行解包，同源内的标准非 PNG HLS 仍原样透传 |
+| `manifest.media.coverAspect` | 可选；声明视频封面默认比例档位：`"auto"`（默认，客户端按首批加载封面宽高自动识别并按源缓存）、`"portrait"`（`3:4` 竖版）、`"landscape"`（`16:9` 横版）或 `"square"`（`1:1` 方图）；纯展示提示，不影响签名载荷 |
+| `code` | 内联 JavaScript，非空，最多 2 MiB；单源 JSON 与 `hghubx-src://` 口令各最多 2 MiB；多源分享包、短链、远程链接、订阅与外部源文件导入上限 20 MiB |
 | `updateUrls` | 可选，成品顶层的 HTTPS 地址数组，最多 8 项；开发目录里写在 `manifest.json` 顶层，由打包工具移到包顶层 |
 | `signature` | 可选；含 `algorithm`、`keyId`、`publicKey` 和 `sig`，自签包必须附公钥 |
 
 `catalog.shortcuts` 和 `catalog.channels` 的 `sorts` 最多 16 项，可为字符串 key 或
 `{ key, name, default? }`。每组至多一个 `default: true`；未指定时用第一项。
+顶层 `catalog.sorts` 用同一形状与同一上限声明列表排序选项：源声明时标准版频道页右上角漏斗菜单显示
+声明的选项（显示名用声明的 `name`，不翻译），请求 `category` 时通过独立可选字段 `order` 传入当前
+排序 key，频道二级分类仍走 `sort` 互不冲突；未声明时省略 `order`，漏斗菜单保持原有的本地指标排序。
 `icon` 支持 8 个内置图标名：`clock`、`star`、`spark`、`award`、`flame`、`film`、`layers`、`trophy`（其余回退 `film`）。
 频道 `kind` 为 `"post"` 时作为图文频道（受 `capabilities.posts` 控制），其余视为视频频道。
 频道 `preview` 可配 `limit`（1～20）、`cate`、`moreLabel`、`moreCate`、`moreName`
@@ -33,34 +39,36 @@
 
 | 清单字段 | 作用 |
 | --- | --- |
-| `network.origins` | 业务 API 固定线路；首项是默认地址。正常业务应读取 `host.info.baseUrl`，不要在脚本里覆盖用户的线路选择 |
-| `network.mediaOrigins` | 声明封面、媒体及播放链所使用的 HTTPS origin，参与清单校验、离线源判定、签名载荷和 `host.info.mediaOrigins`；**不会加入 `host.fetch` 白名单**，当前客户端本地媒体路由也不以此字段拦截媒体域名 |
-| `network.publishOrigins` | `discoverMirrors` 读取发布页所需的地址；另可使用 `origins` 中的地址 |
-| `updateUrls` | 独立的包更新地址；不自动加入业务请求白名单 |
+| `network.origins` | 业务 API 固定线路与受限子域通配符（`https://*.example.com`），最多 64 项；首个非通配符项是默认地址。通配符项仅用于 `host.fetch` / 诊断白名单匹配，不作为固定线路展示、默认 `baseUrl` 或 `trusted_auth_origin`。正常业务应读取 `host.info.baseUrl`，不要在脚本里覆盖用户的线路选择 |
+| `network.mediaOrigins` | 声明封面、媒体及播放链所使用的 HTTPS origin 或受限子域通配符（`https://*.example.com`），最多 64 项，参与清单校验、离线源判定、签名载荷和 `host.info.mediaOrigins`；**不会加入 `host.fetch` 白名单**，当前客户端本地媒体路由也不以此字段拦截媒体域名 |
+| `network.publishOrigins` | `discoverMirrors` 读取发布页所需的精确 HTTPS origin（最多 16 项，不支持通配符）；另可使用 `origins` 中的地址 |
+| `network.mode` | 可选；`"http"`（默认）或 `"browser"`。设为 `"browser"` 后，插件内常规 `GET` 文本类 `host.fetch`（非 `publishOrigins`、`responseType: "text"`、`redirect: "follow"` 且无 `body`）自动改走应用内隔离 WebView 取页（首次预热隔离会话并清理残留 DOM 后，同源请求并发走 WebView 内 `window.fetch()` 快路径，保留原始 JSON/HTML、真实状态码、`Content-Type` 与安全自定义请求头，遇验证页或跨域跳转自动升级全页导航）；`POST`/`PUT`/`DELETE`/`HEAD`、`base64` 或 `manual` 重定向仍走纯 HTTP |
+| `updateUrls` | 独立的包更新地址（最多 8 项，不支持通配符）；不自动加入业务请求白名单 |
 
-每类网络地址最多 16 项；用 HTTPS origin 声明域名和可选端口，不把路径或凭据写进
-origin。重定向也必须经过宿主的地址与网络校验。登录凭据只用于所属且获授权的线路；
-不要自行把凭据转发给发布页、第三方媒体域或其他镜像。详见[线路子系统](../subsystems/upstream-lines.md)。
+`network.origins` 与 `network.mediaOrigins` 各自最多 64 项，`network.publishOrigins` 最多 16 项；精确项用 HTTPS origin 声明域名和可选端口，不把路径或凭据写进 origin。通配符项仅允许 `https://*.<domain>.<tld>` 形式（严格 HTTPS、通配符后至少两级合法域名标签，拒绝 `https://*`、`https://*.com`、嵌套 `*`、端口、路径、查询串、认证信息、IP 字面量与本机/保留域），且运行期每次请求仍须经宿主 `network_policy`、DNS 固定与私网/SSRF 检查。重定向也必须经过宿主的地址与网络校验。登录凭据只用于所属且获授权的线路；不要自行把凭据转发给发布页、第三方媒体域或其他镜像。详见[线路子系统](../subsystems/upstream-lines.md)。
 
 ## 宿主接口
 
 每次调用都会加载源脚本和建立独立 QuickJS 上下文，`host` 既是全局对象，也作为方法第二个参数传入。
-方法应直接返回可序列化的 JSON 值：宿主不会等待 `Promise`。全局变量不是跨调用存储。
+方法可直接返回可序列化的 JSON 值，也可返回 `Promise`（如 `async` 方法）：宿主会在同一次调用的超时与内存限额内驱动 QuickJS 微任务队列等待其完成，并沿用相同的错误映射规则；永不落定的 `Promise` 会在微任务队列排空后直接报错。全局变量不是跨调用存储。
 
 | 接口 | 入参、返回及边界 |
 | --- | --- |
-| `host.info` | 只读对象：`sourceId`、`name`、`version`、`baseUrl`、三类地址清单和 `limits`（`maxHtmlBytes` 与 `maxResponseBytes` 单位为字节，`timeoutMs` 为毫秒） |
+| `host.info` | 只读对象：`sourceId`、`name`、`version`、`baseUrl`、三类地址清单、`networkMode`（`"http"` 或 `"browser"`）和 `limits`（`maxHtmlBytes` 与 `maxResponseBytes` 单位为字节，`timeoutMs` 为毫秒） |
 | `host.auth.token` | 当前调用受授权时的令牌，否则为 `null`；不要持久化，不要把它写入错误与返回数据 |
-| `host.fetch(req)` | 同步；`req: { url, method?, headers?, body?, timeoutMs? }`；支持 GET、POST、HEAD、PUT、DELETE，默认 GET（`body` 仅在 POST／PUT／DELETE 时发送）；返回 `{ ok, status, url, headers, text }`；非 2xx 要检查 `ok`，网络和策略错误会抛出异常 |
+| `host.fetch(req)` | 同步；`req: { url, method?, headers?, cookies?, body?, timeoutMs?, redirect?, responseType? }`；支持 GET、POST、HEAD、PUT、DELETE，默认 GET（`body` 仅在 POST/PUT/DELETE 时发送）；`cookies` 支持 `Record<string, string \| null>` 或 `"k=v; ..."` 串（`headers.Cookie` 也会走同一校验管道）；`redirect` 默认 `"follow"`，设为 `"manual"` 时直接返回 3xx 响应；`responseType` 默认 `"text"`，设为 `"base64"` 时对原始响应字节做标准 Base64 编码写入 `bodyBase64` 并将 `text` 置空（同样受 2 MiB 与网络策略约束）；返回 `{ ok, status, url, headers, cookies, cookieHeader, text, bodyBase64? }`；非 2xx 要检查 `ok`，网络和策略错误会抛出异常 |
+| `host.browserFetch(req)` | 同步；`req: { url, headers?, cookies?, timeoutMs?, waitForSelector?, waitMs?, render?, interactive? }`；仅支持 GET；经应用内零 IPC 隔离 WebView 获取白名单 HTTPS 响应，返回 `{ ok, status, url, headers, cookies, cookieHeader, text }`（响应体严格按精确 UTF-8 字节上限 2 MiB 截断，后台静默超时默认 15000 ms 夹紧至 5000～30000 ms，`waitMs` 夹紧至 0～5000 ms，`waitForSelector` 最多 256 字节）；`render` 默认 `false`，同源会话预热后优先走并发 `window.fetch()` 快路径（转发白名单安全头，其中 `Authorization` 仅对授权 `cookie_origins` 放行、`Referer` 仅放行同源），直接保留原始 HTML/JSON 与 `Content-Type`，遇到人机验证或跨域重定向自动升级全页导航；传入 `render: true`、`waitForSelector` 或 `waitMs > 0` 时强制走完整页面导航与 DOM 渲染；页面停留在交互验证页且 `interactive !== false` 时弹出该源隔离 WebView 由用户完成验证（最长 90 秒，同源隔离会话在切源/删源/登出/清缓存/关主窗前复用；`source_test`/线路探测与 Android TV 下不弹窗，但 Android TV 仍支持后台静默取页与同源快路径）；Cookie 仍严格遵守授权业务域同源隔离边界 |
 | `host.htmlQuery(html, selector)` | 同步；返回 `{ text, html, attrs }[]`；输入最多 2 MiB，CSS 选择器最多 256 字节，最多返回 200 项 |
 | `host.crypto` | 摘要、随机数（`len` 夹紧至 1～256 字节）、Base64、临时 ECDH（单次调用最多 16 个密钥，`ecdhP256Derive` 限 1～8 项 `infos` 且一次性消费 `handle`）、AES-GCM、HMAC；参数和返回见[类型声明](../../sdk/source-plugin/v1/index.d.ts) |
 | `host.storage.get(key)` | 返回字符串或 `null` |
 | `host.storage.set(key, value)` | 存 UTF-8 字符串；传 `null` 删除；超限或落盘错误抛出异常 |
 
-运行时内存上限 16 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化（6 秒）、线路探测（常规 6 秒、主线路自动选线首探 3 秒）等调用可用更短时限；
+运行时内存上限 32 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化（6 秒）、线路探测（常规 6 秒、主线路自动选线首探 3 秒）等调用可用更短时限；
 `host.info.limits.timeoutMs` 是本次配置。`host.fetch` 的 `timeoutMs` 默认 10000 毫秒，转秒后夹紧至 2～20 秒，最多跟随 5 次重定向；
 常规调用中单次 `host.fetch` 不按脚本剩余时限提前中断（一键检测时受剩余时限约束），但请求返回回到 JS 后若已超脚本时限会立即中止执行。
-请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 7 个受限请求头（`Host`、`Connection`、`Keep-Alive`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authorization`、`Cookie`），也不会把 `Set-Cookie` 返回给脚本。
+请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 6 个底层传输请求头（`Host`、`Connection`、`Keep-Alive`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authorization`），且不向 `res.headers` 暴露原始 `Set-Cookie`。
+Cookie 须通过单次请求的 `cookies`（对象或 `"k=v; ..."` 串，`headers.Cookie` 亦走同一校验管道）显式传入，并由响应的 `res.cookies` 与 `res.cookieHeader` 返回（同源重定向链路中的 `Set-Cookie` 按序合并并自动延续，清除型 `Max-Age<=0` 在 `res.cookies` 中记为 `""` 且不出现在 `res.cookieHeader`；单次上限 32 个 Cookie、单名 128 字节、单值 4 KiB、总头 8 KiB）。
+**Cookie 隔离边界**：仅对授权业务域（`network.origins`、已确认可信镜像及 `capabilities.lines` 下的当前线路）收发 Cookie；对 `publishOrigins`、一键检测（`source_test`）以及重定向跨出初始 origin 后的跳转一律静默不发送、不采集，且跨 origin 重定向会同步剥离 `Authorization`。宿主不提供跨调用持久化 Cookie Jar，登录态应交由 `SessionStore` 保存为 `token`，后续调用通过 `host.auth.token` 显式传入。
 
 ### 存储与稳定 ID
 
@@ -75,5 +83,5 @@ origin。重定向也必须经过宿主的地址与网络校验。登录凭据�
 
 v1 自签使用 Ed25519。公钥为无填充 Base64URL 的 32 字节原始公钥，签名是同样编码的 64 字节签名。
 [签名代码](../../src-tauri/src/source/verify.rs)定义被签名的字段：源 ID、版本、API 版本、运行时类型、
-三类网络地址、更新地址、封面解密参数和脚本摘要；**不是整个清单**。当前客户端没有内置受信任公钥；
+三类网络地址、更新地址、封面解密参数、脚本摘要、可选的 HLS 解包参数（未声明 `manifest.media.hlsUnwrap` 时省略该行）及可选的网络模式（仅当 `manifest.network.mode == "browser"` 时追加 `netmode=browser`，缺省或 `"http"` 时省略，与既有 v1 签名载荷逐字节兼容）；**不是整个清单**。当前客户端没有内置受信任公钥；
 附带公钥且签名匹配代表自签完整性，不代表官方认证，不要仅凭 `keyId` 识别发布者。

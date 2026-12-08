@@ -10,7 +10,7 @@ use tauri::State;
 pub async fn debug_log(app: tauri::AppHandle, msg: String) -> Result<(), String> {
     use tauri::Manager;
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    crate::logging::append_debug(&dir, &msg)
+    tokio::task::spawn_blocking(move || crate::logging::append_debug(&dir, &msg)).await.map_err(|e| e.to_string())?
 }
 
 /// 网络自检：系统代理 / DNS / 连通性快照，用于远程定位「打不开」。
@@ -56,14 +56,19 @@ pub fn set_text_interaction(app: tauri::AppHandle, enabled: bool) -> Result<(), 
 
 #[tauri::command]
 pub async fn app_boot(state: State<'_, Api>, verify_session: Option<bool>) -> Result<Value, String> {
+    let source_id = crate::source::active_source_id();
     let origin = base();
     let account_supported = crate::source::active_supports_account();
-    if account_supported && verify_session.unwrap_or(true) && !crate::net::is_custom_line() {
-        state.session.reconcile_on_boot(&origin).await;
+    if !source_id.is_empty() && account_supported {
+        state.session.claim_legacy_for_source(&source_id, &crate::source::active_origins());
+        if verify_session.unwrap_or(true) && !crate::net::is_custom_line() {
+            state.session.reconcile_on_boot(&source_id, &origin).await;
+        }
     }
+    let source_id = crate::source::active_source_id();
     let origin = base();
     let strict = crate::network_policy::strict_security();
-    let mut boot = if account_supported { state.session.boot_session(&origin, !strict || crate::net::trusted_auth_origin(&origin), crate::net::is_custom_line()) } else {
+    let mut boot = if account_supported { state.session.boot_session(&source_id, &origin, !strict || crate::net::trusted_auth_origin(&origin), crate::net::is_custom_line()) } else {
         json!({"logged_in": false, "user": null, "pending_session": null, "library_origin": null})
     };
     boot["base"] = json!(origin);
@@ -75,12 +80,13 @@ pub async fn app_boot(state: State<'_, Api>, verify_session: Option<bool>) -> Re
 /// 切换严格安全模式（关闭后回退到兼容清洗与网络守卫模式，立即生效并落盘）。
 #[tauri::command]
 pub async fn security_set(strict: bool) -> Result<bool, String> {
-    crate::network_policy::set_strict_security(strict)?;
+    tokio::task::spawn_blocking(move || crate::network_policy::set_strict_security(strict))
+        .await
+        .map_err(|_| "error.securitySettingsSaveFailed")??;
     crate::net::refresh_client();
-    crate::playback_log::record(
-        "security.mode_changed",
-        json!({"strict": crate::network_policy::strict_security()}),
-    );
+    if crate::playback_log::enabled() {
+        crate::playback_log::record("security.mode_changed", json!({"strict": crate::network_policy::strict_security()}));
+    }
     Ok(crate::network_policy::strict_security())
 }
 
@@ -88,7 +94,7 @@ pub async fn security_set(strict: bool) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn cache_stats(app: tauri::AppHandle) -> Result<crate::cache::CacheStatsReport, String> {
-    Ok(crate::cache::cache_stats(&app))
+    tokio::task::spawn_blocking(move || crate::cache::cache_stats(&app)).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -98,5 +104,5 @@ pub async fn cache_clear(webview: tauri::Webview) -> Result<crate::cache::CacheC
 
 #[tauri::command]
 pub async fn cache_set_limit(app: tauri::AppHandle, limit_mb: u64) -> Result<crate::cache::CacheStatsReport, String> {
-    crate::cache::set_limit_mb(&app, limit_mb)
+    tokio::task::spawn_blocking(move || crate::cache::set_limit_mb(&app, limit_mb)).await.map_err(|e| e.to_string())?
 }

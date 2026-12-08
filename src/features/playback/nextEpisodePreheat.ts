@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
-import { LOCAL } from "../../shared/api/api";
-import { useStore } from "../../shared/model/store";
+import { LOCAL, platform } from "../../shared/api/api";
 import { playbackSource } from "./mediaTransport";
 import type { PlaybackClock } from "./playbackClock";
 
@@ -19,27 +18,78 @@ function isAllowedLocalMediaUrl(candidate: string, localOrigin: string): boolean
   return candidate.startsWith(`${localOrigin}/seg?`) || candidate.startsWith(`${localOrigin}/hls?`);
 }
 
+function withPreheatQuery(url: string): string {
+  if (/[?&]preheat=1(?:&|$)/.test(url)) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}preheat=1`;
+}
+
 function extractQuotedUri(line: string): string | null {
   const match = /\bURI="([^"]+)"/i.exec(line);
   return match?.[1]?.trim() || null;
 }
 
+type StreamVariant = { url: string; width: number; height: number; bandwidth: number };
+
+function pickViewportVariant(variants: StreamVariant[], viewport?: { width: number; height: number }): string | undefined {
+  if (!variants.length) return undefined;
+  if (variants.length === 1) return variants[0].url;
+  const withRes = variants.filter((v) => v.width > 0 && v.height > 0);
+  if (withRes.length > 0) {
+    const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    const vw = viewport?.width ?? (typeof window !== "undefined" ? window.innerWidth : 1280);
+    const vh = viewport?.height ?? (typeof window !== "undefined" ? window.innerHeight : 720);
+    const maxW = vw * dpr * 1.05;
+    const maxH = vh * dpr * 1.05;
+    const fitting = withRes.filter((v) => v.width <= maxW && v.height <= maxH);
+    const pool = fitting.length > 0 ? fitting : withRes;
+    pool.sort((a, b) => {
+      const areaDiff = a.width * a.height - b.width * b.height;
+      if (areaDiff !== 0) return fitting.length > 0 ? -areaDiff : areaDiff;
+      return fitting.length > 0 ? b.bandwidth - a.bandwidth : a.bandwidth - b.bandwidth;
+    });
+    return pool[0].url;
+  }
+  const withBw = variants.filter((v) => v.bandwidth > 0);
+  if (withBw.length > 0) {
+    withBw.sort((a, b) => a.bandwidth - b.bandwidth);
+    return withBw[0].url;
+  }
+  return variants[0].url;
+}
+
 export function extractHlsPreheatTargets(
   playlistText: string,
   localOrigin: string = LOCAL,
+  viewport?: { width: number; height: number },
 ): { variantUrl?: string; assetUrls: string[] } {
   const lines = playlistText.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length || !lines[0].startsWith("#EXTM3U")) return { assetUrls: [] };
 
-  let sawStreamInf = false;
+  let pendingInf: { width: number; height: number; bandwidth: number } | null = null;
+  let sawAnyStreamInf = false;
+  const variants: StreamVariant[] = [];
   for (const line of lines) {
     if (line.startsWith("#EXT-X-STREAM-INF:")) {
-      sawStreamInf = true;
+      sawAnyStreamInf = true;
+      const res = /\bRESOLUTION=(\d+)x(\d+)/i.exec(line);
+      const bw = /\bBANDWIDTH=(\d+)/i.exec(line);
+      pendingInf = {
+        width: res ? Number(res[1]) : 0,
+        height: res ? Number(res[2]) : 0,
+        bandwidth: bw ? Number(bw[1]) : 0,
+      };
       continue;
     }
-    if (sawStreamInf && !line.startsWith("#")) {
-      return isAllowedLocalMediaUrl(line, localOrigin) ? { variantUrl: line, assetUrls: [] } : { assetUrls: [] };
+    if (pendingInf && !line.startsWith("#")) {
+      if (isAllowedLocalMediaUrl(line, localOrigin)) {
+        variants.push({ url: line, ...pendingInf });
+      }
+      pendingInf = null;
     }
+  }
+  if (sawAnyStreamInf) {
+    const picked = pickViewportVariant(variants, viewport);
+    return picked ? { variantUrl: picked, assetUrls: [] } : { assetUrls: [] };
   }
 
   const assets: string[] = [];
@@ -87,14 +137,14 @@ export async function preheatHlsStart(rawUrl: string, signal: AbortSignal, prefe
   if (!source.route.startsWith("/hls") || !source.url.startsWith(`${LOCAL}/`)) return false;
 
   try {
-    const playlistResp = await fetch(source.url, { signal });
+    const playlistResp = await fetch(withPreheatQuery(source.url), { signal });
     if (!playlistResp.ok || signal.aborted) return false;
     const text = await playlistResp.text();
     if (signal.aborted) return false;
 
     let { variantUrl, assetUrls } = extractHlsPreheatTargets(text, LOCAL);
     if (variantUrl) {
-      const variantResp = await fetch(variantUrl, { signal });
+      const variantResp = await fetch(withPreheatQuery(variantUrl), { signal });
       if (!variantResp.ok || signal.aborted) return false;
       const variantText = await variantResp.text();
       if (signal.aborted) return false;
@@ -105,9 +155,11 @@ export async function preheatHlsStart(rawUrl: string, signal: AbortSignal, prefe
     const settled = await Promise.all(
       assetUrls.map(async (assetUrl) => {
         if (signal.aborted) return false;
-        const resp = await fetch(assetUrl, { signal });
+        const resp = await fetch(withPreheatQuery(assetUrl), { signal });
         if (!resp.ok || signal.aborted) return false;
-        await resp.arrayBuffer();
+        if (resp.status !== 204) {
+          await resp.arrayBuffer();
+        }
         return !signal.aborted;
       }),
     );
@@ -127,7 +179,54 @@ export function rememberAttemptedKey(set: Set<string>, key: string): boolean {
   return true;
 }
 
-const NEXT_FEED_PREHEAT_AFTER_SECONDS = 3;
+/* 延后下一部视频预热（桌面/Android/HarmonyOS 5 秒，iOS 8 秒），避免用户快速滑过 Feed 时叠加并发预热、
+   ArrayBuffer 分配与取消风暴；同时要求当前视频已平稳缓冲且处于活跃播放态。 */
+export const NEXT_FEED_PREHEAT_AFTER_SECONDS = platform === "ios" ? 8 : 5;
+export const PREHEAT_MIN_BUFFER_SECONDS = 4;
+
+const activePlaybackVideos = new Set<HTMLVideoElement>();
+
+/** Track active foreground <video> elements so preheat only runs once current playback buffers smoothly. */
+export function registerActivePlaybackVideo(video: HTMLVideoElement): () => void {
+  activePlaybackVideos.add(video);
+  return () => {
+    activePlaybackVideos.delete(video);
+  };
+}
+
+export function getBufferedAheadSeconds(video: HTMLVideoElement): number {
+  const ranges = video.buffered;
+  if (!ranges || ranges.length === 0) return 0;
+  const t = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const start = ranges.start(i);
+    const end = ranges.end(i);
+    if (t >= start - 0.5 && t <= end + 0.5) {
+      return Math.max(0, end - t);
+    }
+  }
+  return 0;
+}
+
+export function isVideoBufferedSmoothly(video: HTMLVideoElement, minAheadSeconds = PREHEAT_MIN_BUFFER_SECONDS): boolean {
+  if (video.paused || video.seeking || video.ended || video.readyState < 3) return false;
+  const ahead = getBufferedAheadSeconds(video);
+  if (ahead >= minAheadSeconds) return true;
+  const d = video.duration;
+  if (Number.isFinite(d) && d > 0) {
+    const remaining = Math.max(0, d - video.currentTime);
+    if (remaining <= 0.5 || ahead >= Math.max(0, remaining - 0.5)) return true;
+  }
+  return false;
+}
+
+export function isCurrentPlaybackBufferedSmoothly(minAheadSeconds = PREHEAT_MIN_BUFFER_SECONDS): boolean {
+  if (activePlaybackVideos.size === 0) return true;
+  for (const video of activePlaybackVideos) {
+    if (video.isConnected && isVideoBufferedSmoothly(video, minAheadSeconds)) return true;
+  }
+  return false;
+}
 
 export function useNextEpisodePreheat(opts: {
   enabled: boolean;
@@ -135,18 +234,23 @@ export function useNextEpisodePreheat(opts: {
   duration: number;
   nextUrl: string;
   scopeKey: string;
+  preferDirect?: boolean;
+  active?: boolean;
+  paused?: boolean;
+  isBuffered?: () => boolean;
   nextFeedEnabled?: boolean;
   nextFeedUrl?: string;
   nextFeedScopeKey?: string;
 }) {
   const {
-    enabled, clock, duration, nextUrl, scopeKey,
+    enabled, clock, duration, nextUrl, scopeKey, preferDirect = false,
+    active = true, paused = false, isBuffered,
     nextFeedEnabled = false, nextFeedUrl = "", nextFeedScopeKey = "",
   } = opts;
-  const store = useStore();
-  const preferDirect = Boolean(store?.capabilities?.playback.mp4 && !store?.capabilities?.playback.hls);
   const attemptedRef = useRef(new Set<string>());
   const flightRef = useRef<{ key: string; controller: AbortController } | null>(null);
+  const isBufferedRef = useRef(isBuffered);
+  isBufferedRef.current = isBuffered;
 
   useEffect(() => {
     const cancelFlight = () => {
@@ -155,8 +259,9 @@ export function useNextEpisodePreheat(opts: {
         flightRef.current = null;
       }
     };
-    const hasEpTarget = enabled && Boolean(nextUrl) && duration > 0;
-    const hasFeedTarget = nextFeedEnabled && Boolean(nextFeedUrl);
+    const canRun = active && !paused;
+    const hasEpTarget = canRun && enabled && Boolean(nextUrl) && duration > 0;
+    const hasFeedTarget = canRun && nextFeedEnabled && Boolean(nextFeedUrl);
     if (!hasEpTarget && !hasFeedTarget) {
       cancelFlight();
       return;
@@ -164,6 +269,7 @@ export function useNextEpisodePreheat(opts: {
 
     const epKey = hasEpTarget ? `${scopeKey}|${nextUrl}` : "";
     const feedKey = hasFeedTarget ? `${nextFeedScopeKey}|${nextFeedUrl}` : "";
+    let visiblePlayStartMs = Date.now();
     const trigger = (key: string, url: string) => {
       if (flightRef.current?.key === key || attemptedRef.current.has(key)) return;
       cancelFlight();
@@ -175,22 +281,44 @@ export function useNextEpisodePreheat(opts: {
       });
     };
     const check = () => {
-      if (document.hidden) return;
+      if (!canRun || (typeof document !== "undefined" && document.hidden)) return;
+      const bufferedOk = isBufferedRef.current ? isBufferedRef.current() : isCurrentPlaybackBufferedSmoothly();
+      if (!bufferedOk) return;
       const t = clock.getSnapshot();
       if (hasEpTarget && shouldPreheatNext(t, duration)) {
         trigger(epKey, nextUrl);
         return;
       }
-      if (hasFeedTarget && t >= NEXT_FEED_PREHEAT_AFTER_SECONDS && !flightRef.current) {
+      const elapsedVisibleMs = Date.now() - visiblePlayStartMs;
+      if (
+        hasFeedTarget
+        && t >= NEXT_FEED_PREHEAT_AFTER_SECONDS
+        && elapsedVisibleMs >= NEXT_FEED_PREHEAT_AFTER_SECONDS * 1000
+        && !flightRef.current
+      ) {
         trigger(feedKey, nextFeedUrl);
       }
+    };
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        cancelFlight();
+        return;
+      }
+      visiblePlayStartMs = Date.now();
+      check();
     };
 
     check();
     const unsub = clock.subscribe(check);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     return () => {
       unsub();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
       if (flightRef.current && (flightRef.current.key === epKey || flightRef.current.key === feedKey)) cancelFlight();
     };
-  }, [enabled, clock, duration, nextUrl, scopeKey, nextFeedEnabled, nextFeedUrl, nextFeedScopeKey, preferDirect]);
+  }, [active, paused, enabled, clock, duration, nextUrl, scopeKey, nextFeedEnabled, nextFeedUrl, nextFeedScopeKey, preferDirect]);
 }
