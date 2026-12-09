@@ -2,6 +2,7 @@ import type { Plugin } from "vite";
 import postcss, { type Plugin as PostcssPlugin } from "postcss";
 import presetEnv from "postcss-preset-env";
 import { transform } from "lightningcss";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 function findClosingParen(input: string, openIndex: number): number {
@@ -177,7 +178,7 @@ export const legacyValueFallbacks: PostcssPlugin = {
   },
 };
 
-// Minimal Chrome 60 fallbacks for shared startup/agreement markup bundled into TV builds.
+// Minimal legacy Chromium (52+) fallbacks for shared startup/agreement markup bundled into TV builds.
 // TV-specific flex-gap fallbacks live in `tv.css`, `player.css`, and `search.css`.
 const TV_COMPATIBILITY_CSS = [
   "*, *::before, *::after { box-sizing:border-box; }",
@@ -201,6 +202,194 @@ export type LegacyCssOptions = {
   edition?: "standard" | "tv";
 };
 
+export interface CascadeLayerDepths {
+  componentsDepth: number;
+  utilitiesDepth: number;
+  unlayeredDepth: number;
+  preLayerCount: number;
+  postLayerCount: number;
+}
+
+interface BundleItemLike {
+  type: string;
+  fileName: string;
+  isEntry?: boolean;
+  source?: string | Uint8Array;
+  viteMetadata?: { importedCss?: Set<string> };
+}
+
+export function findMainCssAsset<T extends BundleItemLike>(
+  bundle: Record<string, T>,
+): (T & { type: "asset"; source: string | Uint8Array }) | null {
+  const items = Object.values(bundle);
+  for (const item of items) {
+    if (item.type !== "chunk" || !item.isEntry) continue;
+    const importedCss = item.viteMetadata?.importedCss;
+    if (!importedCss || importedCss.size === 0) continue;
+    for (const cssFile of importedCss) {
+      const candidate = bundle[cssFile] ?? items.find((b) => b.type === "asset" && b.fileName === cssFile);
+      if (candidate && candidate.type === "asset" && candidate.source !== undefined) {
+        return candidate as T & { type: "asset"; source: string | Uint8Array };
+      }
+    }
+  }
+
+  const htmlAsset = items.find((item) => item.type === "asset" && /(?:^|\/)index\.html$/.test(item.fileName));
+  if (htmlAsset && htmlAsset.source !== undefined) {
+    const html = typeof htmlAsset.source === "string"
+      ? htmlAsset.source
+      : Buffer.from(htmlAsset.source).toString("utf8");
+    const linkMatch = /<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+\.css)["']/i.exec(html)
+      ?? /<link\b[^>]*href=["']([^"']+\.css)["'][^>]*rel=["']stylesheet["']/i.exec(html);
+    if (linkMatch) {
+      const rel = linkMatch[1].replace(/^\/+/, "");
+      const candidate = bundle[rel] ?? items.find((b) => b.type === "asset" && b.fileName === rel);
+      if (candidate && candidate.type === "asset" && candidate.source !== undefined) {
+        return candidate as T & { type: "asset"; source: string | Uint8Array };
+      }
+    }
+  }
+
+  const fallback = items.find(
+    (item) => item.type === "asset" && /(?:^|\/)(?:style|index)-[^/]+\.css$/.test(item.fileName),
+  );
+  return fallback && fallback.source !== undefined
+    ? (fallback as T & { type: "asset"; source: string | Uint8Array })
+    : null;
+}
+
+function measureRuleNotDepth(css: string, pattern: RegExp, label: string): number {
+  const match = pattern.exec(css);
+  if (!match) {
+    throw new Error(`measureMainCssCascadeLayers: failed to locate ${label} depth probe in main stylesheet`);
+  }
+  return match[1].length / 9;
+}
+
+export function measureMainCssCascadeLayers(mainCss: string): CascadeLayerDepths {
+  const componentsDepth = measureRuleNotDepth(
+    mainCss,
+    /\.ios-page((?::not\(#\\#\))+)\{/,
+    "@layer components (.ios-page)",
+  );
+  const utilitiesDepth = measureRuleNotDepth(
+    mainCss,
+    /\.flex((?::not\(#\\#\))+)\{display:flex/,
+    "@layer utilities (.flex)",
+  );
+  const step = utilitiesDepth - componentsDepth;
+  const preLayerCount = componentsDepth - 2;
+  let unlayeredDepth = 0;
+  for (const match of mainCss.matchAll(/(?::not\(#\\#\))+/g)) {
+    const depth = match[0].length / 9;
+    if (depth > unlayeredDepth) unlayeredDepth = depth;
+  }
+  const postLayerCount = unlayeredDepth - (utilitiesDepth + 1);
+  if (step !== 1 || preLayerCount < 0 || postLayerCount < 0) {
+    throw new Error(
+      `measureMainCssCascadeLayers: unexpected cascade-layer depths (components=${componentsDepth}, utilities=${utilitiesDepth}, unlayered=${unlayeredDepth})`,
+    );
+  }
+  return { componentsDepth, utilitiesDepth, unlayeredDepth, preLayerCount, postLayerCount };
+}
+
+export function buildCascadeLayerPadScaffold(layers: CascadeLayerDepths, prefix: string): string {
+  const preNames = Array.from({ length: layers.preLayerCount }, (_, i) => `__hg_${prefix}_pre_${i}`);
+  const postNames = Array.from({ length: layers.postLayerCount }, (_, i) => `__hg_${prefix}_post_${i}`);
+  const layerOrder = [...preNames, "theme", "base", "components", "utilities", ...postNames];
+  return [
+    `@layer ${layerOrder.join(", ")};`,
+    ...preNames.map((name, i) => `@layer ${name} { .__hg-${prefix}-pad-pre-${i} { opacity: 1; } }`),
+    `@layer theme { .__hg-${prefix}-pad-theme { opacity: 1; } }`,
+    `@layer base { .__hg-${prefix}-pad-base { opacity: 1; } }`,
+    `@layer components { .__hg-${prefix}-pad-components { opacity: 1; } }`,
+    `@layer utilities { .__hg-${prefix}-pad-utilities { opacity: 1; } }`,
+    ...postNames.map((name, i) => `@layer ${name} { .__hg-${prefix}-pad-post-${i} { opacity: 1; } }`),
+  ].join("\n");
+}
+
+export function createStripPadScaffoldPlugin(prefix: string): PostcssPlugin {
+  const re = new RegExp(`^\\.__hg-${prefix}-pad-[\\w-]+\\b`);
+  return {
+    postcssPlugin: `hghubx-strip-${prefix}-pad-scaffold`,
+    Once(root) {
+      root.walkRules((rule) => {
+        if (re.test(rule.selector)) rule.remove();
+      });
+    },
+  };
+}
+
+export const MODERN_CSS_TARGETS = {
+  chrome: 111 << 16,
+  safari: (16 << 16) | (2 << 8),
+};
+
+function hash8(content: string | Uint8Array): string {
+  return createHash("sha256").update(content).digest("hex").slice(0, 8);
+}
+
+/**
+ * Legacy-only PostCSS pass: fold Tailwind v4's `@layer properties` fallback block
+ * into `@layer theme` (layer 0) so cascade-layer polyfill stays at 4 layers max
+ * (`theme`, `base`, `components`, `utilities`) instead of 5, avoiding depth-4
+ * `:not(#\#)` on `*, ::before, ::after` and depth-5 on unlayered rules.
+ */
+export const foldPropertiesLayer: PostcssPlugin = {
+  postcssPlugin: "hghubx-fold-properties-layer",
+  Once(root) {
+    root.walkAtRules("layer", (atRule) => {
+      if (!atRule.nodes || atRule.nodes.length === 0) {
+        const names = atRule.params
+          .split(",")
+          .map((part) => part.trim())
+          .filter((name) => name.length > 0 && name !== "properties");
+        if (names.length === 0) {
+          atRule.remove();
+        } else {
+          atRule.params = names.join(", ");
+        }
+        return;
+      }
+      if (atRule.params.trim() === "properties") {
+        atRule.params = "theme";
+      }
+    });
+  },
+};
+
+export function findLegacyMainCssAsset<T extends BundleItemLike>(
+  bundle: Record<string, T>,
+): (T & { type: "asset"; source: string | Uint8Array }) | null {
+  const items = Object.values(bundle);
+  const legacy = items.find(
+    (item) => item.type === "asset" && /(?:^|\/)(?:style|index)-legacy-[^/]+\.css$/.test(item.fileName),
+  );
+  if (legacy && legacy.source !== undefined) {
+    return legacy as T & { type: "asset"; source: string | Uint8Array };
+  }
+  return findMainCssAsset(bundle);
+}
+
+function buildDualCssLoaderSnippet(modernHref: string, legacyHref: string): string {
+  // Keep ES5-only and free of literal `<` inside the script body so Tauri's
+  // HTML CSP hasher and legacy WebViews parse it identically.
+  const modernLit = JSON.stringify(modernHref);
+  const legacyLit = JSON.stringify(legacyHref);
+  return (
+    `<script>(function(){var m=typeof CSSLayerBlockRule==="function"` +
+    `&&typeof CSS!=="undefined"&&typeof CSS.supports==="function"` +
+    `&&CSS.supports("height","100dvh")` +
+    `&&CSS.supports("color","color-mix(in srgb,red,blue)")` +
+    `&&CSS.supports("translate","0");` +
+    `window.__HG_MODERN_CSS__=m;` +
+    `var h=m?${modernLit}:${legacyLit};` +
+    `if(document.readyState==="loading"){document.write("\\x3clink rel=\\"stylesheet\\" href=\\""+h+"\\"\\x3e");}` +
+    `else{var l=document.createElement("link");l.rel="stylesheet";l.href=h;document.head.appendChild(l);}` +
+    `})();</script><noscript><link rel="stylesheet" href="${legacyHref}"></noscript>`
+  );
+}
+
 export function legacyCss(options: LegacyCssOptions = {}): Plugin {
   const chrome = options.chrome ?? 66;
   const safari = options.safari;
@@ -212,6 +401,19 @@ export function legacyCss(options: LegacyCssOptions = {}): Plugin {
   const targets = safari !== undefined
     ? { chrome: chrome << 16, safari: safari << 16 }
     : { chrome: chrome << 16 };
+  const makePresetEnv = () =>
+    presetEnv({
+      browsers,
+      stage: 2,
+      features: {
+        "cascade-layers": true,
+        "nesting-rules": true,
+        "custom-properties": false,
+        "focus-visible-pseudo-class": false,
+        "focus-within-pseudo-class": false,
+        "has-pseudo-class": false,
+      },
+    });
   return {
     name: "hghubx-legacy-css",
     apply: "build",
@@ -220,31 +422,96 @@ export function legacyCss(options: LegacyCssOptions = {}): Plugin {
       const compatibility = isTv
         ? TV_COMPATIBILITY_CSS
         : readFileSync(new URL("../src/styles/legacy-webview.css", import.meta.url), "utf8");
-      for (const asset of Object.values(bundle)) {
-        if (asset.type !== "asset" || !asset.fileName.endsWith(".css")) continue;
-        const source = typeof asset.source === "string" ? asset.source : Buffer.from(asset.source).toString("utf8");
+      const cssAssets = Object.values(bundle).filter(
+        (asset): asset is Extract<typeof asset, { type: "asset" }> =>
+          asset.type === "asset" && asset.fileName.endsWith(".css"),
+      );
+      if (cssAssets.length === 0) return;
+
+      const processLegacyAndMinify = async (
+        fileName: string,
+        cssInput: string,
+        extraPlugins: PostcssPlugin[] = [],
+      ): Promise<Uint8Array> => {
         const result = await postcss([
+          foldPropertiesLayer,
           legacyValueFallbacks,
-          presetEnv({
-            browsers,
-            stage: 2,
-            features: {
-              "cascade-layers": true,
-              "nesting-rules": true,
-              "custom-properties": false,
-              "focus-visible-pseudo-class": false,
-              "focus-within-pseudo-class": false,
-              "has-pseudo-class": false,
-            },
-          }),
-        ]).process(`${source}\n${compatibility}`, { from: asset.fileName, map: false });
+          makePresetEnv(),
+          ...extraPlugins,
+        ]).process(cssInput, { from: fileName, map: false });
         for (const warning of result.warnings()) this.warn(warning.toString());
-        asset.source = transform({
-          filename: asset.fileName,
+        return transform({
+          filename: fileName,
           code: Buffer.from(result.css),
           targets,
           minify: true,
         }).code;
+      };
+
+      // TV edition: single legacy Chromium (52+) stylesheet with static <link rel="stylesheet">.
+      if (isTv) {
+        for (const asset of cssAssets) {
+          const source = typeof asset.source === "string"
+            ? asset.source
+            : Buffer.from(asset.source).toString("utf8");
+          asset.source = await processLegacyAndMinify(asset.fileName, `${source}\n${compatibility}`);
+        }
+        return;
+      }
+
+      // Standard edition (cssCodeSplit: false): emit dual modern (native @layer, zero :not(#\#),
+      // no legacy-webview.css) + legacy (Chrome 66 / Safari 13) stylesheets selected at boot.
+      const mainAsset = cssAssets.length === 1 ? cssAssets[0] : findMainCssAsset(bundle);
+      if (!mainAsset) {
+        throw new Error("hghubx-legacy-css: main entry stylesheet not found in bundle");
+      }
+      const mainRaw = typeof mainAsset.source === "string"
+        ? mainAsset.source
+        : Buffer.from(mainAsset.source).toString("utf8");
+
+      const modernMinified = transform({
+        filename: mainAsset.fileName,
+        code: Buffer.from(mainRaw),
+        targets: MODERN_CSS_TARGETS,
+        minify: true,
+      }).code;
+      const legacyMinified = await processLegacyAndMinify(
+        mainAsset.fileName,
+        `${mainRaw}\n${compatibility}`,
+      );
+
+      mainAsset.source = modernMinified;
+      const legacyFileName = `assets/style-legacy-${hash8(legacyMinified)}.css`;
+      this.emitFile({
+        type: "asset",
+        fileName: legacyFileName,
+        source: legacyMinified,
+      });
+
+      const htmlAsset = Object.values(bundle).find(
+        (item): item is Extract<typeof item, { type: "asset" }> =>
+          item.type === "asset" && /(?:^|\/)index\.html$/.test(item.fileName),
+      );
+      if (htmlAsset && htmlAsset.source !== undefined) {
+        const html = typeof htmlAsset.source === "string"
+          ? htmlAsset.source
+          : Buffer.from(htmlAsset.source).toString("utf8");
+        const escapedFile = mainAsset.fileName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const linkRe = new RegExp(
+          `<link\\b[^>]*\\bhref=["']([^"']*${escapedFile})["'][^>]*>`,
+          "i",
+        );
+        const match = linkRe.exec(html);
+        if (!match) {
+          throw new Error(`hghubx-legacy-css: could not locate <link> for ${mainAsset.fileName} in index.html`);
+        }
+        const modernHref = match[1];
+        const prefix = modernHref.slice(0, modernHref.length - mainAsset.fileName.length);
+        const legacyHref = `${prefix}${legacyFileName}`;
+        htmlAsset.source = html.replace(
+          match[0],
+          buildDualCssLoaderSnippet(modernHref, legacyHref),
+        );
       }
     },
   };

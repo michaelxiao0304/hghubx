@@ -94,6 +94,10 @@ export function useFeedViewport({
   }, []);
 
   const [renderIndex, setRenderIndex] = useState(startIndex);
+  const renderIndexRef = useRef(renderIndex);
+  renderIndexRef.current = renderIndex;
+  const onNearEndRef = useRef(onNearEnd);
+  onNearEndRef.current = onNearEnd;
   const [nativeFs, setNativeFs] = useState(() => !!getFullscreenElement());
   const [fallbackFs, setFallbackFs] = useState(false);
   const fallbackFsRef = useRef(false);
@@ -324,7 +328,7 @@ export function useFeedViewport({
       anchoredScroll.current = targetTop;
       if (Math.abs(el.scrollTop - targetTop) > 0.5) el.scrollTop = targetTop;
       setRenderIndex(target);
-      if (onNearEnd && mode === "home" && target >= idsRef.current.length - 3) onNearEnd();
+      if (onNearEndRef.current && mode === "home" && target >= idsRef.current.length - 3) onNearEndRef.current();
       resolveSwipe(target);
     };
     const reduced = typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -358,7 +362,7 @@ export function useFeedViewport({
       }
     };
     anim.raf = window.requestAnimationFrame(step);
-  }, [boxRef, pinchRef, clearGoSettle, onNearEnd, mode, resolveSwipe]);
+  }, [boxRef, pinchRef, clearGoSettle, mode, resolveSwipe]);
 
   /* 若桌面端或其他引擎的 smooth scrollTo 与 snap-mandatory 冲突在中途停住，
      在滚动停顿或超时上限后把位置收敛回目标整数页。 */
@@ -380,10 +384,10 @@ export function useFeedViewport({
       }
       window.clearTimeout(swipeTimer.current);
       setRenderIndex(target);
-      if (onNearEnd && mode === "home" && target >= idsRef.current.length - 3) onNearEnd();
+      if (onNearEndRef.current && mode === "home" && target >= idsRef.current.length - 3) onNearEndRef.current();
       resolveSwipe(target);
     }, Math.max(0, delayMs));
-  }, [boxRef, pinchRef, onNearEnd, mode, resolveSwipe]);
+  }, [boxRef, pinchRef, mode, resolveSwipe]);
 
   /* 滚动定位 */
   const onScroll = useCallback(() => {
@@ -421,7 +425,16 @@ export function useFeedViewport({
       if (pending.el !== el || Math.abs(h - pending.height) > 1 || idsRef.current[pending.target] !== pending.id) {
         clearGoSettle();
       } else if (Math.abs(el.scrollTop - pending.target * h) <= 1) {
+        const target = pending.target;
         clearGoSettle();
+        window.clearTimeout(swipeTimer.current);
+        if (renderIndexRef.current !== target) {
+          renderIndexRef.current = target;
+          setRenderIndex(target);
+        }
+        if (onNearEndRef.current && mode === "home" && target >= idsRef.current.length - 3) onNearEndRef.current();
+        resolveSwipe(target);
+        return;
       } else {
         /* 保持待定切页守卫直到到达目标或超时收敛，避免 150ms swipeTimer 抢跑清掉守卫。 */
         window.clearTimeout(swipeTimer.current);
@@ -432,8 +445,11 @@ export function useFeedViewport({
     const i = Math.max(0, Math.min(effectiveVideoIds.length - 1, Math.round(el.scrollTop / h)));
     const id = idsRef.current[i];
     if (id === undefined) return;
-    if (renderIndex !== i) setRenderIndex(i);
-    if (onNearEnd && mode === "home" && i >= effectiveVideoIds.length - 3) onNearEnd();
+    if (renderIndexRef.current !== i) {
+      renderIndexRef.current = i;
+      setRenderIndex(i);
+    }
+    if (onNearEndRef.current && mode === "home" && i >= effectiveVideoIds.length - 3) onNearEndRef.current();
     window.clearTimeout(swipeTimer.current);
     swipeTimer.current = window.setTimeout(() => {
       // A layout transition can change the geometry before resize/scroll is delivered.
@@ -451,7 +467,7 @@ export function useFeedViewport({
       }
       resolveSwipe(i);
     }, 150);
-  }, [boxRef, pinchRef, effectiveVideoIds.length, onNearEnd, resolveSwipe, suppressScroll, clearGoSettle, scheduleGoSettle, mode, renderIndex]);
+  }, [boxRef, pinchRef, effectiveVideoIds.length, resolveSwipe, suppressScroll, clearGoSettle, scheduleGoSettle, mode]);
 
   const go = useCallback((delta: number) => {
     if (!effectiveVideoIds.length) return;

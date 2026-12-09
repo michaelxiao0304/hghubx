@@ -5,18 +5,67 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | { [key:
 
 export type HlsUnwrapEncoding = "flag-zlib" | "raw" | "zlib";
 
+export type ImageDecryptKeyEncoding = "utf8" | "hex" | "base64";
+
+export type ImageDecryptConfig =
+  | { algorithm: "aes-128-cbc"; key: string; iv: string; keyEncoding?: ImageDecryptKeyEncoding }
+  | { algorithm: "aes-128-ecb"; key: string; keyEncoding?: ImageDecryptKeyEncoding }
+  | { algorithm: "aes-256-cbc"; key: string; iv: string; keyEncoding?: ImageDecryptKeyEncoding }
+  | { algorithm: "aes-256-ecb"; key: string; keyEncoding?: ImageDecryptKeyEncoding }
+  | {
+      algorithm: "xor";
+      /** 重复异或密钥（按 keyEncoding 解码后 1~256 字节）。 */
+      key: string;
+      /** 密钥编码，默认 "utf8"，可选 "hex" | "base64"。 */
+      keyEncoding?: ImageDecryptKeyEncoding;
+      /** 起始字节偏移（0~65536，默认 0）。 */
+      offset?: number;
+      /** 最多参与异或的字节数（1~16777216；省略则持续至末尾）。 */
+      limit?: number;
+    }
+  | {
+      /** 剥离固定前缀字节（stripBytes），或省略 stripBytes 时按图片魔数扫描前 maxScanBytes（<= 4096）字节。 */
+      algorithm: "prefix-strip";
+      stripBytes?: number;
+      maxScanBytes?: number;
+    }
+  | {
+      /** 扫描前 maxScanBytes（16~4096，默认 4096）字节定位 JPEG/PNG/WebP/GIF/AVIF/HEIF 魔数并剥离前缀。 */
+      algorithm: "magic-scan";
+      maxScanBytes?: number;
+    };
+
+export interface SourceImageHeaders {
+  /** 仅接受公网且不含控制字符/认证信息的 https:// 地址（最多 2048 字节）。 */
+  Referer?: string;
+  /** 仅接受单行可打印 ASCII（最多 256 字节）。 */
+  "User-Agent"?: string;
+}
+
 export type SourceNetworkMode = "http" | "browser";
 
 export type SourceCoverAspect = "portrait" | "landscape" | "square" | "auto";
 
-export interface HlsUnwrapConfig {
-  /** 从 PNG 响应的自定义辅助 chunk 提取 HLS 播放列表或分片字节。 */
-  kind: "png-chunk";
-  /** 4 位 ASCII 字母且首字母小写的 PNG 辅助 chunk 类型名（如 `hlSd`）。 */
-  chunk: string;
-  /** chunk 载荷编码：`flag-zlib`（首字节 0x00 原文 / 0x01 zlib）、`raw` 或 `zlib`。 */
-  encoding: HlsUnwrapEncoding;
-}
+export type HlsUnwrapConfig =
+  | {
+      /** 从 PNG 响应的自定义辅助 chunk 提取 HLS 播放列表或分片字节。 */
+      kind: "png-chunk";
+      /** 4 位 ASCII 字母且首字母小写的 PNG 辅助 chunk 类型名（如 `hlSd`）。 */
+      chunk: string;
+      /** chunk 载荷编码：`flag-zlib`（首字节 0x00 原文 / 0x01 zlib）、`raw` 或 `zlib`。 */
+      encoding: HlsUnwrapEncoding;
+    }
+  | {
+      /** 从伪装图片/自定义前缀封装的 HLS 分片剥离固定 N 字节前缀（1~65536；自动跳过 m3u8 清单与小体积密钥）。 */
+      kind: "prefix-strip";
+      stripBytes: number;
+    }
+  | {
+      /** 在前 maxScanBytes（1~8192，默认 8192）字节内扫描 188 字节步进 MPEG-TS `0x47` 同步节拍，可选回退识别 fMP4（`ftyp`/`styp`/`moof`）。 */
+      kind: "ts-sync";
+      maxScanBytes?: number;
+      allowFmp4?: boolean;
+    };
 
 export interface SourceManifest {
   schemaVersion: 1;
@@ -40,14 +89,18 @@ export interface SourceManifest {
   };
   capabilities: SourceCapabilities;
   media?: {
-    imageDecrypt?: { algorithm: "aes-128-cbc"; key: string; iv: string };
-    /** 可选；仅在 HLS 播放列表或分片封装在 PNG 辅助 chunk 时声明。 */
+    imageDecrypt?: ImageDecryptConfig;
+    /** 可选；仅在 HLS 播放列表或分片使用 PNG 辅助 chunk 或伪装图片头封装时声明。 */
     hlsUnwrap?: HlsUnwrapConfig;
+    /** 可选；仅对匹配这些 HTTPS origin（或 `https://*.domain.tld` 通配符）的封面附加 `imageHeaders`；省略时默认限定于 `network.origins` 与 `network.mediaOrigins`。 */
+    imageHosts?: string[];
+    /** 可选；/img 封面防盗链安全请求头白名单（仅允许 Referer 与 User-Agent，严格拒绝 Cookie、Authorization、Host 及其他头）。 */
+    imageHeaders?: SourceImageHeaders;
     /** 可选封面比例提示：默认 "auto"（客户端按实际加载封面自动识别并缓存）；也可显式声明 "portrait"（3:4）、"landscape"（16:9）或 "square"（1:1）。 */
     coverAspect?: SourceCoverAspect;
   };
-  /** List sort options for the channel sort menu (see `catalogSortDefaultKey`). */
-  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[]; sorts?: CatalogSort[] };
+  /** List sort options (`sorts` for channel/tag menus, `authorSorts` for author directory; see `catalogSortDefaultKey`). */
+  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[]; sorts?: CatalogSort[]; authorSorts?: CatalogSort[] };
   links?: { videoIdPathPattern?: string };
   account?: SourceAccountConfig;
 }
@@ -216,32 +269,272 @@ export interface HostInfo {
   readonly limits: { maxHtmlBytes: number; maxResponseBytes: number; timeoutMs: number };
 }
 
+export type CryptoHashAlg = "md5" | "sha1" | "sha256" | "sha384" | "sha512";
+export type CryptoPbkdf2Alg = "sha1" | "sha256" | "sha384" | "sha512";
+export type CryptoHkdfAlg = "sha256" | "sha384" | "sha512";
+export type CryptoAesBits = 128 | 192 | 256;
+export type CryptoAesPadding = "pkcs7" | "none";
+export type CryptoBytesInput = Uint8Array | Uint8ClampedArray | ArrayBuffer | number[];
+
+export interface CryptoDataInput {
+  dataUtf8?: string;
+  dataB64?: string;
+  dataB64Url?: string;
+  dataHex?: string;
+}
+
+export interface CryptoHmacInput extends CryptoDataInput {
+  keyB64?: string;
+  keyB64Url?: string;
+  keyHex?: string;
+  keyUtf8?: string;
+}
+
+export interface CryptoAesKeyInput {
+  /** 可选显式校验密钥位宽（128 / 192 / 256）；省略时按实际字节长度（16 / 24 / 32）自动选择。 */
+  bits?: CryptoAesBits;
+  keyB64?: string;
+  keyB64Url?: string;
+  keyHex?: string;
+  keyUtf8?: string;
+}
+
+export interface CryptoAesPlaintextInput {
+  plaintextB64?: string;
+  plaintextB64Url?: string;
+  plaintextHex?: string;
+  plaintextUtf8?: string;
+}
+
+export interface CryptoAesCiphertextInput {
+  ciphertextB64?: string;
+  ciphertextB64Url?: string;
+  ciphertextHex?: string;
+}
+
+export interface CryptoAesEncryptResult {
+  ciphertextB64: string;
+  ciphertextB64Url: string;
+  ciphertextHex: string;
+}
+
+export interface CryptoAesDecryptResult {
+  plaintextB64: string;
+  plaintextHex: string;
+  plaintextUtf8: string;
+}
+
+export interface CryptoAesPaddingOption {
+  /** 默认 "pkcs7"；设为 "none" 时关闭填充并要求输入为 16 字节整数倍。 */
+  padding?: CryptoAesPadding;
+  /** 设为 true 时等价于 padding: "none"（不可与 padding: "pkcs7" 同时传入）。 */
+  noPadding?: boolean;
+}
+
+export interface CryptoAesIvInput {
+  ivB64?: string;
+  ivB64Url?: string;
+  ivHex?: string;
+  ivUtf8?: string;
+}
+
+export interface CryptoAesCbcEncryptInput extends CryptoAesKeyInput, CryptoAesIvInput, CryptoAesPlaintextInput, CryptoAesPaddingOption {}
+export interface CryptoAesCbcDecryptInput extends CryptoAesKeyInput, CryptoAesIvInput, CryptoAesCiphertextInput, CryptoAesPaddingOption {}
+export interface CryptoAesEcbEncryptInput extends CryptoAesKeyInput, CryptoAesPlaintextInput, CryptoAesPaddingOption {}
+export interface CryptoAesEcbDecryptInput extends CryptoAesKeyInput, CryptoAesCiphertextInput, CryptoAesPaddingOption {}
+
+export interface CryptoAesCtrBaseInput extends CryptoAesKeyInput, CryptoAesIvInput {
+  counterB64?: string;
+  counterB64Url?: string;
+  counterHex?: string;
+  counterUtf8?: string;
+  nonceB64?: string;
+  nonceB64Url?: string;
+  nonceHex?: string;
+  nonceUtf8?: string;
+  /** 大端计数器低位递增位宽（32~128，默认 128）。 */
+  counterBits?: number;
+}
+export interface CryptoAesCtrEncryptInput extends CryptoAesCtrBaseInput, CryptoAesPlaintextInput {}
+export interface CryptoAesCtrDecryptInput extends CryptoAesCtrBaseInput, CryptoAesCiphertextInput {}
+
+export interface CryptoAesGcmBaseInput extends CryptoAesKeyInput, CryptoAesIvInput {
+  /** 12 字节（96 位）GCM Nonce；也兼容经 iv* 字段传入。 */
+  nonceB64?: string;
+  nonceB64Url?: string;
+  nonceHex?: string;
+  nonceUtf8?: string;
+  aadUtf8?: string;
+  aadB64?: string;
+  aadB64Url?: string;
+  aadHex?: string;
+}
+export interface CryptoAesGcmEncryptInput extends CryptoAesGcmBaseInput, CryptoAesPlaintextInput {}
+export interface CryptoAesGcmDecryptInput extends CryptoAesGcmBaseInput, CryptoAesCiphertextInput {
+  /** 可选分离式 16 字节 GCM 认证标签；省略时视为已拼接在密文末尾。 */
+  tagB64?: string;
+  tagB64Url?: string;
+  tagHex?: string;
+}
+
+export interface CryptoPbkdf2Input {
+  /** 默认 "sha256"。 */
+  alg?: CryptoPbkdf2Alg;
+  passwordUtf8?: string;
+  passwordB64?: string;
+  passwordB64Url?: string;
+  passwordHex?: string;
+  saltUtf8?: string;
+  saltB64?: string;
+  saltB64Url?: string;
+  saltHex?: string;
+  /** 迭代次数，必须为 1~250000 的正整数。 */
+  iterations: number;
+  /** 派生长度（1~256 字节，默认 32）；也兼容 len 字段。 */
+  keyLen?: number;
+  len?: number;
+}
+
+export interface CryptoHkdfInput {
+  /** 默认 "sha256"。 */
+  alg?: CryptoHkdfAlg;
+  ikmB64?: string;
+  ikmB64Url?: string;
+  ikmHex?: string;
+  ikmUtf8?: string;
+  keyB64?: string;
+  keyB64Url?: string;
+  keyHex?: string;
+  keyUtf8?: string;
+  saltB64?: string;
+  saltB64Url?: string;
+  saltHex?: string;
+  saltUtf8?: string;
+  infoB64?: string;
+  infoB64Url?: string;
+  infoHex?: string;
+  infoUtf8?: string;
+  /** 派生长度（1~1024 字节，默认 32）；也兼容 keyLen 字段。 */
+  len?: number;
+  keyLen?: number;
+}
+
+export interface CryptoDerivedResult {
+  b64: string;
+  b64url: string;
+  hex: string;
+}
+
+export interface CryptoCompressInput extends CryptoDataInput {
+  /** 压缩级别 0~9，默认 6。 */
+  level?: number;
+}
+
+export interface CryptoDecompressInput {
+  dataB64?: string;
+  dataB64Url?: string;
+  dataHex?: string;
+  /** 解压输出字节上限（1~8388608，默认 8 MiB），超限即中止以防压缩炸弹。 */
+  maxBytes?: number;
+}
+
+export interface CryptoDecompressResult {
+  b64: string;
+  text: string;
+}
+
+export interface HostCrypto {
+  sha256Hex(text: string): string;
+  md5Hex(text: string): string;
+  sha1Hex(text: string): string;
+  sha384Hex(text: string): string;
+  sha512Hex(text: string): string;
+  hash(input: CryptoDataInput & { alg: CryptoHashAlg }): { hex: string; b64: string; b64url: string };
+  hashHex(alg: CryptoHashAlg, data: string | CryptoDataInput): string;
+  /** len 会被夹紧至 1~256 字节，默认 16。 */
+  randomBytes(len?: number): { b64: string; b64url: string; hex: string };
+  base64Encode(text: string): { b64: string; b64url: string };
+  /** 按 UTF-8 宽容解码返回文本（保留历史行为）；二进制载荷请使用 base64DecodeBytes / base64ToHex。 */
+  base64Decode(b64: string): string;
+  base64DecodeBytes(b64: string): Uint8Array;
+  base64EncodeBytes(bytes: CryptoBytesInput): { b64: string; b64url: string };
+  hexDecodeBytes(hex: string): Uint8Array;
+  hexEncodeBytes(bytes: CryptoBytesInput): string;
+  utf8ToBytes(text: string): Uint8Array;
+  bytesToUtf8(bytes: CryptoBytesInput): string;
+  base64ToHex(b64: string): string;
+  hexToBase64(hex: string): { b64: string; b64url: string };
+  utf8ToHex(text: string): string;
+  hexToUtf8(hex: string): string;
+  /** 单次脚本执行最多创建 16 个临时密钥对。 */
+  ecdhP256Create(): { handle: number; publicKeyB64Url: string; publicKeyB64: string };
+  /** handle 为一次性消费（派生后立即销毁）；infos 限 1~8 项。 */
+  ecdhP256Derive(handle: number, peerPubB64Url: string, saltB64Url: string, infos: string[]): string[];
+  aes256GcmEncrypt(input: {
+    keyB64: string;
+    nonceB64: string;
+    plaintextB64?: string;
+    plaintextUtf8?: string;
+    aadUtf8?: string;
+    aadB64?: string;
+    aadB64Url?: string;
+    aadHex?: string;
+  }): {
+    ciphertextB64: string;
+    ciphertextB64Url: string;
+  };
+  aes256GcmDecrypt(input: {
+    keyB64: string;
+    nonceB64: string;
+    ciphertextB64?: string;
+    ciphertextB64Url?: string;
+    aadUtf8?: string;
+    aadB64?: string;
+    aadB64Url?: string;
+    aadHex?: string;
+    tagB64?: string;
+    tagB64Url?: string;
+    tagHex?: string;
+  }): {
+    plaintextB64: string;
+    plaintextUtf8: string;
+  };
+  aesGcmEncrypt(input: CryptoAesGcmEncryptInput): CryptoAesEncryptResult;
+  aesGcmDecrypt(input: CryptoAesGcmDecryptInput): CryptoAesDecryptResult;
+  aesCbcEncrypt(input: CryptoAesCbcEncryptInput): CryptoAesEncryptResult;
+  aesCbcDecrypt(input: CryptoAesCbcDecryptInput): CryptoAesDecryptResult;
+  aesEcbEncrypt(input: CryptoAesEcbEncryptInput): CryptoAesEncryptResult;
+  aesEcbDecrypt(input: CryptoAesEcbDecryptInput): CryptoAesDecryptResult;
+  aesCtrEncrypt(input: CryptoAesCtrEncryptInput): CryptoAesEncryptResult;
+  aesCtrDecrypt(input: CryptoAesCtrDecryptInput): CryptoAesDecryptResult;
+  hmacSha256(input: CryptoHmacInput): { b64: string; hex: string };
+  hmacMd5(input: CryptoHmacInput): { b64: string; hex: string };
+  hmacSha1(input: CryptoHmacInput): { b64: string; hex: string };
+  hmacSha512(input: CryptoHmacInput): { b64: string; hex: string };
+  hmac(input: CryptoHmacInput & { alg: CryptoHashAlg }): { b64: string; b64url: string; hex: string };
+  pbkdf2(input: CryptoPbkdf2Input): CryptoDerivedResult;
+  hkdf(input: CryptoHkdfInput): CryptoDerivedResult;
+  gzipCompress(input: string | CryptoCompressInput): CryptoDerivedResult;
+  gzip(input: string | CryptoCompressInput): CryptoDerivedResult;
+  gzipDecompress(input: string | CryptoDecompressInput): CryptoDecompressResult;
+  gunzip(input: string | CryptoDecompressInput): CryptoDecompressResult;
+  zlibDeflate(input: string | CryptoCompressInput): CryptoDerivedResult;
+  zlibInflate(input: string | CryptoDecompressInput): CryptoDecompressResult;
+  deflateRaw(input: string | CryptoCompressInput): CryptoDerivedResult;
+  inflateRaw(input: string | CryptoDecompressInput): CryptoDecompressResult;
+}
+
 export interface SourceHost {
   readonly info: HostInfo;
   readonly auth: { readonly token: string | null };
   /** 同步；timeoutMs 默认 10000 且转秒后夹紧至 2~20 秒；body 仅 POST/PUT/DELETE 发送；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。 */
   fetch(input: HostFetchRequest): HostFetchResponse;
+  /** 异步并发；返回真实 Promise，沿用与 fetch 完全一致的安全白名单、SSRF/DNS 固定、同源 Cookie 隔离、重定向、超时与浏览器模式路由规则；单次调用最多 8 路并发在途（最多 32 个未决请求），适合配合 Promise.all / Promise.race 并行拉取上游接口。 */
+  fetchAsync(input: HostFetchRequest): Promise<HostFetchResponse>;
   /** 同步；经应用内隔离 WebView 以 GET 方式获取白名单 HTTPS 响应与同源 Cookie（响应体上限 2 MiB UTF-8；默认在同源会话预热后优先走并发 window.fetch() 快路径保留原始 JSON/HTML，需 DOM 渲染时传 render: true 或 waitForSelector/waitMs）。 */
   browserFetch(input: HostBrowserFetchRequest): HostFetchResponse;
   htmlQuery(html: string, selector: string): { text: string; html: string; attrs: Record<string, string> }[];
-  readonly crypto: {
-    sha256Hex(text: string): string;
-    /** len 会被夹紧至 1~256 字节，默认 16。 */
-    randomBytes(len?: number): { b64: string; b64url: string };
-    base64Encode(text: string): { b64: string; b64url: string };
-    base64Decode(b64: string): string;
-    /** 单次脚本执行最多创建 16 个临时密钥对。 */
-    ecdhP256Create(): { handle: number; publicKeyB64Url: string; publicKeyB64: string };
-    /** handle 为一次性消费（派生后立即销毁）；infos 限 1~8 项。 */
-    ecdhP256Derive(handle: number, peerPubB64Url: string, saltB64Url: string, infos: string[]): string[];
-    aes256GcmEncrypt(input: { keyB64: string; nonceB64: string; plaintextB64?: string; plaintextUtf8?: string; aadUtf8?: string }): {
-      ciphertextB64: string; ciphertextB64Url: string;
-    };
-    aes256GcmDecrypt(input: { keyB64: string; nonceB64: string; ciphertextB64?: string; ciphertextB64Url?: string; aadUtf8?: string }): {
-      plaintextB64: string; plaintextUtf8: string;
-    };
-    hmacSha256(input: { keyB64: string; dataB64?: string; dataUtf8?: string }): { b64: string; hex: string };
-  };
+  readonly crypto: HostCrypto;
   readonly storage: {
     get(key: string): string | null;
     /** null 删除键。单源最多 64 键；配额或写入失败会抛出。 */
@@ -324,7 +617,115 @@ export interface SourcePlaybackHeaders {
   Referer?: string;
   /** 仅接受单行可打印 ASCII（最多 256 字节），由宿主媒体代理附带。 */
   "User-Agent"?: string;
+  /** 仅接受合法 RFC 6454 http(s) origin（无路径、查询串、认证信息或私网主机），由宿主媒体代理附带。 */
+  Origin?: string;
 }
+export interface SourcePlaybackDecryptHlsKeyEntry {
+  /** 16 字节 AES-128 HLS 密钥（默认支持 Base64/Base64URL、32 位 Hex 或 16 字节 ASCII）。 */
+  key: string;
+  encoding?: ImageDecryptKeyEncoding;
+  /** 可选 16 字节十六进制 IV（`0x` + 32 位十六进制或 32 位十六进制）。 */
+  iv?: string;
+  /** 可选；仅覆写匹配该 URI 的 `#EXT-X-KEY` 条目；省略时覆写本流所有非 NONE `#EXT-X-KEY`（或无 KEY 标签时自动注入）。 */
+  uri?: string;
+}
+export type SourcePlaybackHlsKey = string | SourcePlaybackDecryptHlsKeyEntry;
+export type SourcePlaybackDecryptHlsKey =
+  | ({ kind: "hls-key" } & SourcePlaybackDecryptHlsKeyEntry)
+  | {
+      kind: "hls-key";
+      /** 同一播放列表包含多个不同 `#EXT-X-KEY` URI 时按序声明（最多 8 项）。 */
+      entries: SourcePlaybackDecryptHlsKeyEntry[];
+    };
+export type SourcePlaybackDecryptMp4CencKeySpec =
+  | string
+  | {
+      /** 16 字节 ISO/IEC 23001-7 密钥。 */
+      key: string;
+      encoding?: ImageDecryptKeyEncoding;
+    };
+export interface SourcePlaybackDecryptMp4Cenc {
+  kind: "mp4-cenc";
+  /** 可选加密方案过滤；省略或 `"auto"` 时自动按 `schm` 识别 `cenc`、`cens`、`cbc1`、`cbcs`。 */
+  scheme?: "auto" | "cenc" | "cens" | "cbc1" | "cbcs";
+  /** 单密钥或默认 16 字节密钥（默认支持 Base64/Base64URL、32 位 Hex 或 16 字节 ASCII）。 */
+  key?: string;
+  encoding?: ImageDecryptKeyEncoding;
+  /** 可选 16 字节 Key ID（32 位 Hex、标准 UUID 或 Base64）；指定时仅解密匹配该 KID 的轨道。 */
+  kid?: string;
+  /** 可选多轨道多 KID 密钥表（键为 16 字节 KID 的 Hex/UUID/Base64，最多 32 项）。 */
+  keys?: Record<string, SourcePlaybackDecryptMp4CencKeySpec>;
+}
+export type SourcePlaybackDecryptByteStep =
+  | {
+      op: "strip-prefix";
+      /** 固定剥离前导字节数（1～65536）。 */
+      bytes: number;
+    }
+  | {
+      op: "magic-scan";
+      /** 目标容器魔数；默认 `"auto"`（按序匹配 `m3u8`/`ts`/`fmp4`/`mp4`/`webm`）。 */
+      magic?: "auto" | "mp4" | "ts" | "fmp4" | "webm" | "m3u8";
+      /** 最大前导扫描字节数（16～65536，默认 8192）。 */
+      maxScanBytes?: number;
+    }
+  | {
+      op: "png-chunk";
+      /** 4 字节首字母小写 PNG 辅助 chunk 名。 */
+      chunk: string;
+      /** chunk 载荷编码，默认 `"flag-zlib"`。 */
+      encoding?: "flag-zlib" | "raw" | "zlib";
+    }
+  | {
+      op: "decompress";
+      /** 有界解压编码（播放列表上限 8 MiB、分片上限 64 MiB）。 */
+      codec: "gzip" | "zlib" | "deflate-raw";
+    }
+  | {
+      op: "xor";
+      /** 重复异或密钥（最长 256 字节）；支持原生 HTTP Range 随机访问窗口解密。 */
+      key: string;
+      encoding?: ImageDecryptKeyEncoding;
+      /** 可选起始字节偏移（0～65536，默认 0）。 */
+      offset?: number;
+      /** 可选最大作用字节数（1～67108864；省略表示直到流尾）。 */
+      limit?: number;
+    }
+  | {
+      op: "rc4";
+      /** RC4 密钥（最长 256 字节）。 */
+      key: string;
+      encoding?: ImageDecryptKeyEncoding;
+      offset?: number;
+      limit?: number;
+    }
+  | {
+      op: "aes";
+      /** `"ctr"` 支持原生 HTTP Range 随机访问窗口解密（128-bit 大端计数器）；`"cbc"`/`"ecb"` 走整包缓冲解密。 */
+      mode: "cbc" | "ctr" | "ecb";
+      /** 16 / 24 / 32 字节 AES-128/192/256 密钥。 */
+      key: string;
+      encoding?: ImageDecryptKeyEncoding;
+      /** `"cbc"` / `"ctr"` 必填 16 字节 IV；`"ecb"` 省略。 */
+      iv?: string;
+      /** 可选 IV 编码；省略时沿用 `encoding` 或自动识别。 */
+      ivEncoding?: ImageDecryptKeyEncoding;
+      /** `"cbc"`/`"ecb"` 默认 `"pkcs7"`；`"ctr"` 固定无填充。 */
+      padding?: "pkcs7" | "none";
+      offset?: number;
+      limit?: number;
+    };
+export interface SourcePlaybackDecryptBytes {
+  kind: "bytes";
+  /** 作用目标：默认 `"segment"`（直链或 HLS 分片/初始化段）；`"playlist"` 仅作用于播放列表；`"all"` 同时作用于播放列表与分片。 */
+  target?: "segment" | "playlist" | "all";
+  /** 按序执行的字节变换步骤（1～8 步）。 */
+  steps: SourcePlaybackDecryptByteStep[];
+}
+export type SourcePlaybackDecrypt =
+  | SourcePlaybackDecryptHlsKey
+  | SourcePlaybackDecryptMp4Cenc
+  | SourcePlaybackDecryptBytes;
 export interface SourcePlayback {
   id: SourceId | string;
   ep?: number | string;
@@ -332,11 +733,19 @@ export interface SourcePlayback {
   /** 视频时长（秒）；未知时建议返回 0。 */
   duration?: number;
   title: string;
-  /** 可播放时必须有非空上游 HTTPS 地址（勿写本地协议前缀）；也可经 video_url_hevc 或 streams.main / streams.hevc 返回。 */
+  /** 可播放时必须有非空上游 HTTPS 地址（勿写本地协议前缀）；也可经 video_url_hevc、streams.main / streams.hevc 或内联 playlist 返回。 */
   video_url?: string;
   video_url_hevc?: string;
   streams?: { main?: string; hevc?: string; preview?: string };
-  /** 可选流媒体请求头白名单（仅允许 Referer 与 User-Agent，其余头会被宿主静默丢弃）。 */
+  /** 可选；插件已解密/拼装好的内联 `#EXTM3U` 播放列表文本（上限 1 MiB）。由宿主驻留内存并经现有 `/hls` 路由改写分发，绝不落盘或写入日志。 */
+  playlist?: string;
+  /** 可选；用于解析内联 `playlist` 中相对分片/密钥 URI 的上游 HTTP(S) 基址（省略时回退使用 `video_url`）。 */
+  playlistBaseUrl?: string;
+  /** 可选；统一的流级声明式解密管线（单条或最多 8 条有序数组，支持 `hls-key`、`mp4-cenc` 与可组合 `bytes` 变换）。宿主在返回前端前剥离该字段并按当前源与请求作用域驻留内存（随清缓存/切源/代理变更清空，绝不落盘或写入日志）。 */
+  decrypt?: SourcePlaybackDecrypt | SourcePlaybackDecrypt[];
+  /** 可选（兼容简写，等价于 `decrypt: { kind: "hls-key", ... }`）；单流作用域的 16 字节 AES-128 `#EXT-X-KEY` 密钥。 */
+  hlsKey?: SourcePlaybackHlsKey;
+  /** 可选流媒体请求头白名单（仅允许 Referer、User-Agent 与 Origin，其余头会被宿主静默丢弃）。 */
   headers?: SourcePlaybackHeaders;
 }
 
@@ -530,7 +939,7 @@ export interface SourcePlugin {
   topic?: SourceMethod<SourcePageRequest & { slug: string }, SourceTopicDetail>;
   tags?: SourceMethod<NoInput, { categories: SourceTagGroup[] }>;
   hotTags?: SourceMethod<NoInput, SourceItems<{ name: string; slug: string }>>;
-  /** 标准版「全部标签」页传入的 tag 为 SourceTag.name（显示名），而非 id 或 slug。 */
+  /** 标准版「全部标签」页传入的 tag 为 SourceTag.name（显示名），而非 id 或 slug；声明顶层 catalog.sorts 时 sort 可为其中任一 key。 */
   tagVideos?: SourceMethod<SourcePageRequest & { tag: string; sort?: string | null }, SourcePage<SourceVideoCard>>;
   rank?: SourceMethod<{ kind: "hot" | "recommend" | "potential" }, SourceItems<SourceRankItem> & { type: string }>;
   searchHot?: SourceMethod<NoInput, SourceItems<{ video_id: SourceId; title: string; plays: string }>>;
@@ -546,7 +955,8 @@ export interface SourcePlugin {
   postTag?: SourceMethod<SourcePageRequest & { tag: string }, SourcePage<SourcePost>>;
   postComments?: SourceMethod<ById & SourcePageRequest, Omit<SourceCommentPage, "ep"> & { ep?: number }>;
 
-  popularAuthors?: SourceMethod<SourcePageRequest, SourceItems<SourceDirectoryAuthor> & { pagination?: SourcePagination; supported?: boolean }>;
+  /** 声明顶层 catalog.authorSorts 时传入当前选中的排序 key；未声明或搜索页预览入口省略 sort。 */
+  popularAuthors?: SourceMethod<SourcePageRequest & { sort?: string | null }, SourceItems<SourceDirectoryAuthor> & { pagination?: SourcePagination; supported?: boolean }>;
   user?: SourceMethod<ById, SourceUser>;
   userStats?: SourceMethod<ById, { user_id: SourceId; like_count: number; following: number; followers: number; video_count: number; post_count: number }>;
   userVideos?: SourceMethod<ById & SourcePageRequest, SourcePage<SourceVideoCard>>;

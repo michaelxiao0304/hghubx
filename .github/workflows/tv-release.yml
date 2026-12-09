@@ -104,7 +104,13 @@ jobs:
           pnpm tauri android init --ci
       - name: 编译 APK（${{ matrix.abi }}）
         run: pnpm tauri android build --apk --split-per-abi --target ${{ matrix.abi }}
-      - name: 签名 APK
+      - name: Android 7.1 / WebView 52 兼容修补与 DEX 校验
+        run: |
+          set -euo pipefail
+          mapfile -t APKS < <(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk' | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then echo "::error::没有找到 release APK"; exit 1; fi
+          python3 scripts/patch-tv-apk.py "${APKS[@]}"
+      - name: 对齐并签名 APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -120,18 +126,23 @@ jobs:
           KS="$RUNNER_TEMP/release.keystore"
           echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
           BT="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          ZIPALIGN="$ANDROID_HOME/build-tools/$BT/zipalign"
           APKSIGNER="$ANDROID_HOME/build-tools/$BT/apksigner"
           mkdir -p artifacts
           found=0
           for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
             abi="$(basename "$(dirname "$(dirname "$f")")")"
+            aligned="$RUNNER_TEMP/${PREFIX}_${VERSION}_${abi}.aligned.apk"
             out="artifacts/${PREFIX}_${VERSION}_${abi}.apk"
+            "$ZIPALIGN" -p -f 4 "$f" "$aligned"
             "$APKSIGNER" sign \
               --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
               --ks-pass "pass:$STORE_PASSWORD" --key-pass "pass:$KEY_PASSWORD" \
               --v4-signing-enabled false \
-              --out "$out" "$f"
+              --out "$out" "$aligned"
+            rm -f "$aligned"
             "$APKSIGNER" verify --print-certs "$out" | head -3
+            "$ZIPALIGN" -c -p 4 "$out"
             found=$((found+1))
           done
           rm -f "$KS"

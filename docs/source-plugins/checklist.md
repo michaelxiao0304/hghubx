@@ -1,0 +1,539 @@
+# 视频源开发流程与验收清单
+
+[插件开发入口](README.md) · [插件方法参考](methods.md) · [包格式与宿主接口](host.md) · [v1 类型声明](../../sdk/source-plugin/v1/index.d.ts)
+
+```text
+  [步骤 1 探站] ────► [步骤 2 编码] ────► [步骤 3 验收打包] ────► 尽快交付单文件 JSON
+     1 轮探站            1 轮落盘             1 轮验活打包
+                                                   │
+                                            仅报错时定向修复（≤ 2 轮）
+```
+
+| 阶段 | 推荐节奏 | 轮次建议 | 必须产出的结果 |
+| :--- | :--- | :--- | :--- |
+| 步骤 1 · 自动探站 | 一次出全报 | 1 轮 | 运行 `probe-site.mjs` 拿齐判型、接口、加密与域名建议 |
+| 步骤 2 · 双文件编码 | 一次落盘 | 1 轮 | 尽早同时落盘 `manifest.json` 与 `source.js` |
+| 步骤 3 · 验收与打包 | 一键闭环 | 1 轮 | 运行 `verify-source.mjs --pack` 全绿生成 `.json` |
+| 报错修复（如失败） | 定向微调 | ≤ 2 轮 | 只按终端「原因 / 修法」改报错行并重跑，禁推倒重写 |
+
+> [!CAUTION]
+> **五条防跑偏铁律（收到制源请求时严格遵守）**
+> 1. **首屏即停**：只读本文前 200 行，看到「停止阅读路标」立刻动手；禁通读全文、翻目录或翻 `host.md`/`index.d.ts`。
+> 2. **探站只跑 1 次脚本**：先跑 `probe-site.mjs` 并以第 `[5]` 节结论为准；除非标 `[MISS]`，禁手工 `curl`/`grep` 超 2 次。无终端直接说明限制，禁编造接口。
+> 3. **第 3 轮前落盘双文件**：直接照抄下方骨架，只替换探站实测的域名、路径、字段与 `media` 块，未打通的能力一律 `false`。
+> 4. **唯一合法写法（禁编造 API）**：请求**只用** `host.fetchAsync({ url, method, headers, timeoutMs })`（返回 `{ ok, status, text }`，**无** `host.http`/`res.bodyText`/`res.json()`）；末尾**只用** `module.exports = { init, home, search, detail, playback }`；禁用 `fetch`/`new URL`/`URLSearchParams`/`atob`/`btoa`/`Buffer`/`TextEncoder`/`console`/`setTimeout`/`DOMParser`/`window`/`document`/`require`/`export default`/`host.storage.remove`；未知 ID 与错误信封必须 `throw`。
+> 5. **以 `verify-source.mjs --pack` 全绿为唯一门槛**：禁把 `--check` 当通过，禁手拼 JSON，禁改 HGhubX 本体；报错只改报错行重跑，最多 2 轮。
+
+---
+
+## 快速执行卡（3 步极速闭环）
+
+### 步骤 1：准备 SDK 并自动探站（1 条命令）
+
+```sh
+(test -f /tmp/hghubx-sdk/scripts/probe-site.mjs || git clone --depth 1 https://github.com/zxsos/HGhubX.git /tmp/hghubx-sdk) && node /tmp/hghubx-sdk/scripts/probe-site.mjs "<目标网址>"
+```
+
+报告输出：判型（`REST_JSON`/`MacCMS_JSON`/`SSR_HTML`）、接口样例与分页、封面魔数与自动试解出的 `imageDecrypt`、播放真链，及第 `[5]` 节可直贴的 `network`/`media` 配置与建议词。
+
+### 步骤 2：同时写入 `./mysource/manifest.json` 与 `./mysource/source.js`
+
+**最小合法 `manifest.json`（纯 JSON 无注释；用探站第 `[5]` 节的 `network` 与 `media` 块覆盖对应字段）**
+
+```json
+{
+  "schemaVersion": 1, "id": "com.example.mysite", "name": "示例站点", "version": "1.0.0", "apiVersion": "1",
+  "description": "一句话说明频道与搜索范围", "author": "author",
+  "runtime": { "kind": "quickjs", "entry": "source.js" },
+  "network": { "origins": ["https://api.example.com"], "mediaOrigins": ["https://*.cdn.example.com"], "publishOrigins": [] },
+  "capabilities": {
+    "home": true, "search": true,
+    "catalog": { "categories": false, "topics": false, "tags": false, "rankings": false, "authors": false },
+    "detail": { "episodes": true, "related": false, "comments": false },
+    "playback": { "hls": true, "mp4": false, "subtitles": false },
+    "posts": false, "account": false, "lines": false
+  },
+  "media": { "coverAspect": "auto" }
+}
+```
+
+**最小纯 QuickJS `source.js` 骨架（按探站第 `[2]` 节样例替换路径与字段名）**
+
+```js
+"use strict";
+var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+function getBaseUrl() {
+  var fb = (host.info && Array.isArray(host.info.origins) && host.info.origins[0]) || "https://api.example.com";
+  return String((host.info && host.info.baseUrl) || fb).replace(/\/+$/, "");
+}
+function absHttpsUrl(raw) {
+  var s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.indexOf("//") === 0) return "https:" + s;
+  return s.charAt(0) === "/" ? getBaseUrl() + s : s.replace(/^http:\/\//i, "https://");
+}
+function splitCover(raw) {
+  var s = String(raw || "").trim(), idx = s.indexOf("#");
+  if (idx === -1) return { cover: absHttpsUrl(s), fallbacks: [] };
+  var fb = [];
+  if (s.slice(idx + 1, idx + 4) === "fb=") { try { fb.push(absHttpsUrl(decodeURIComponent(s.slice(idx + 4)))); } catch (e) {} }
+  return { cover: absHttpsUrl(s.slice(0, idx)), fallbacks: fb.filter(Boolean) };
+}
+function toInt(v, d) { var n = parseInt(v, 10); return isNaN(n) ? (d || 0) : n; }
+function makeUserError(msg) { var e = new Error(String(msg)); e.code = "APP_ERROR"; return e; }
+function fetchJsonAsync(path) {
+  return host.fetchAsync({
+    url: getBaseUrl() + path, method: "GET", timeoutMs: 10000,
+    headers: { "User-Agent": UA, "Accept": "application/json", "Referer": getBaseUrl() + "/" }
+  }).then(function (res) {
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    var j; try { j = JSON.parse(String(res.text || "{}")); } catch (e) { throw new Error("上游返回非有效 JSON"); }
+    if (j && j.status === 0) throw makeUserError(j.msg || "上游业务失败");
+    return j;
+  });
+}
+function mapCard(r) {
+  var id = Number(r && (r.id || r.vod_id));
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  var c = splitCover(r.cover || r.cover_full || r.pic), eps = Math.max(1, toInt(r.episode_count, 1));
+  var item = {
+    id: id, title: String(r.title || r.name || "").trim() || String(id), cover: c.cover,
+    description: String(r.description || "").trim(),
+    tags: Array.isArray(r.tags) ? r.tags.map(String).filter(Boolean).slice(0, 6) : [],
+    score: Number(r.score) || 0, episode_count: eps, total_episodes: Math.max(eps, toInt(r.total_episodes, eps)),
+    hot: toInt(r.hot), like_count: toInt(r.like_count), collect_count: toInt(r.collect_count),
+    comment_count: toInt(r.comment_count), is_finished: Boolean(r.is_finished), is_original: toInt(r.is_original)
+  };
+  if (c.fallbacks.length) item.cover_fallbacks = c.fallbacks;
+  return item;
+}
+function buildPage(res, page, size) {
+  var d = res.data || res, raw = Array.isArray(d.items) ? d.items : (Array.isArray(d.list) ? d.list : []);
+  var items = raw.map(mapCard).filter(Boolean), pg = d.pagination || d;
+  var total = Math.max(toInt(pg.total), items.length);
+  var pages = toInt(pg.pages || pg.pagecount) || (total > 0 ? Math.ceil(total / size) : 0);
+  if (pages > 0 && page > pages) items = [];
+  return { items: items, pagination: { page: page, pages: pages, size: size, total: total } };
+}
+module.exports = {
+  init: function () { return { ok: true }; },
+  home: function (input) {
+    var page = Math.max(1, toInt(input && input.page, 1)), size = Math.min(40, Math.max(1, toInt(input && input.size, 20)));
+    return fetchJsonAsync("/api/videos?page=" + page + "&size=" + size).then(function (r) { return buildPage(r, page, size); });
+  },
+  search: function (input) {
+    var q = String((input && input.q) || "").trim();
+    var page = Math.max(1, toInt(input && input.page, 1)), size = Math.min(40, Math.max(1, toInt(input && input.size, 20)));
+    if (!q) return { keyword: "", items: [], pagination: { page: 1, pages: 0, size: size, total: 0 } };
+    return fetchJsonAsync("/api/search?q=" + encodeURIComponent(q) + "&page=" + page + "&size=" + size).then(function (r) {
+      var p = buildPage(r, page, size);
+      return { keyword: q, items: p.items, pagination: p.pagination };
+    });
+  },
+  detail: function (input) {
+    var id = Number(input && input.id);
+    if (!Number.isSafeInteger(id) || id <= 0) throw makeUserError("无效影片编号");
+    return fetchJsonAsync("/api/videos/" + id).then(function (res) {
+      var d = res.data || res;
+      if (!d || Array.isArray(d) || !(d.id || d.vod_id)) throw makeUserError("未找到该影片");
+      var c = splitCover(d.cover || d.cover_full || d.pic), counts = d.counts || {};
+      var eps = (Array.isArray(d.episodes) ? d.episodes : []).map(function (e, i) {
+        return { ep_num: toInt(e.ep_num, i + 1), title: String(e.title || ("第 " + (i + 1) + " 集")).trim(), duration: Math.max(0, toInt(e.duration)), status: 1 };
+      });
+      if (!eps.length) eps = [{ ep_num: 1, title: "第 1 集", duration: Math.max(0, toInt(d.duration)), status: 1 }];
+      var authorName = typeof d.author === "string" ? d.author : (d.author && d.author.name);
+      var out = {
+        id: id, title: String(d.title || "").trim() || String(id), description: String(d.description || "").trim(), cover: c.cover,
+        tags: Array.isArray(d.tags) ? d.tags.map(String).filter(Boolean).slice(0, 6) : [], score: Number(d.score) || 0,
+        episode_count: eps.length, total_episodes: Math.max(eps.length, toInt(d.total_episodes, eps.length)), episodes: eps,
+        counts: { like: toInt(counts.like), collect: toInt(counts.collect), comment: toInt(counts.comment), hot: toInt(counts.hot) },
+        author: { id: 1, name: String(authorName || "官方").trim() || "官方", avatar: "" },
+        duration: Math.max(0, toInt(d.duration, eps[0] ? eps[0].duration : 0)),
+        is_finished: Boolean(d.is_finished), is_original: toInt(d.is_original)
+      };
+      if (c.fallbacks.length) out.cover_fallbacks = c.fallbacks;
+      return out;
+    });
+  },
+  playback: function (input) {
+    var id = Number(input && input.id), ep = Math.max(1, toInt(input && input.ep, 1));
+    if (!Number.isSafeInteger(id) || id <= 0) throw makeUserError("无效影片编号");
+    return fetchJsonAsync("/api/videos/" + id + "/play?ep=" + ep).then(function (res) {
+      var d = res.data || res, url = absHttpsUrl(d && (d.video_url || d.url || d.play_url));
+      if (!/^https:\/\//i.test(url)) throw makeUserError("未找到可用的播放地址");
+      var out = { id: id, ep: ep, title: String((d && d.title) || ("第 " + ep + " 集")), duration: Math.max(0, toInt(d && d.duration)), video_url: url, streams: { main: url } };
+      var hevc = absHttpsUrl(d && d.video_url_hevc);
+      if (/^https:\/\//i.test(hevc)) { out.video_url_hevc = hevc; out.streams.hevc = hevc; }
+      return out;
+    });
+  }
+};
+```
+
+### 步骤 3：一条命令全链路验收并打包（失败只改报错行重跑）
+
+```sh
+node /tmp/hghubx-sdk/scripts/verify-source.mjs ./mysource --search "<探站第5节建议词>" --pack ./out
+```
+
+全部 `[PASS]` 后自动生成并回读校验 `./out/<源ID>-v<版本>.json`，直接交付该文件路径。
+
+> [!IMPORTANT]
+> **停止阅读路标（按探站判型分流）**
+> - **`REST_JSON`** → **立刻停读并执行步骤 1**，按本卡骨架直接编码。
+> - **`MacCMS_JSON`** → **仅续读「[配方 1：MacCMS v10](#配方-1maccms-v10-json-接口与选集解析)」**。
+> - **`SSR_HTML`** → **仅续读「[配方 2：SSR HTML](#配方-2ssr-html-网页解析hosthtmlquery)」**，勿猜 JSON 接口。
+> - **`WAF_BLOCKED`** → **立刻停手，禁猜接口或绕过**；仅续读「[配方 7：CF/人机验证](#配方-7cloudflare--人机验证站点networkmode-browser)」。
+> - 仅当扩展能力、字符串 ID、账号或报错时跳读下方目录。
+
+---
+
+## 按需速查目录
+
+- [参考 A：能力声明与导出方法 1:1 对照表](#参考-a能力声明与导出方法-11-对照表)
+- [参考 B：QuickJS 禁用 API 与替代速查表](#参考-bquickjs-禁用-api-与替代速查表)
+- [参考 C：常见验收报错排障表](#参考-c常见验收报错排障表)
+- [参考 D：常用实战代码配方](#参考-d常用实战代码配方)
+- [参考 E：交付前自检清单](#参考-e交付前自检清单)
+
+---
+
+## 参考 A：能力声明与导出方法 1:1 对照表
+
+在 `manifest.capabilities` 中把某项设为 `true` 时，必须补齐对应全部方法；拿不到真实数据时一律保持 `false`。
+
+| `manifest.capabilities` 开关 | 必选导出方法 | 最容易写错的点 |
+| :--- | :--- | :--- |
+| `home: true` | `home({ page, size })` | 客户端「检测」默认调它，第 1 页必须返回 ≥ 1 条；翻页越界须返回 `items: []` |
+| `search: true` | `search({ q, page, size, kind })` | 必须回传 `keyword: q`；仅当上游乱码词兜底吐热榜时加本地过滤，避免误杀演员/别名命中 |
+| `detail.episodes: true` | `detail({ id })` | `episodes[].ep_num` 是从 1 起始的正整数集号；未知 ID 必须 `throw`，禁回退第 1 条 |
+| `playback.hls` 或 `mp4: true` | `playback({ id, ep })` | 按真实集号 `ep` 定位；返回上游原始 `https://` 地址，禁拼 `/hls` 本地前缀 |
+| `catalog.categories: true` | `category({ cate, page, size, sort, order?, jsonOnly })` | 不支持专题必须显式写 `"topics": false`；`sort` 为频道内二级分类，`order` 为顶层排序 |
+| `catalog.topics: true` | `topics()`、`topic({ slug, page, size })` | `TopicCard` 须有 `id`、`slug`、`title`、`cover`；`topic()` 返回 `{ topic, videos }` |
+| `catalog.tags: true` | `tags()`、`hotTags()`、`tagVideos({ tag, page, size, sort })` | `tagVideos` 收到的 `tag` 是 `TagItem.name`（显示名）而非 `slug`；`tags()` 建议填准 `video_count` |
+| `catalog.rankings: true` | `rank({ kind })`、`searchHot()` | 两个方法缺一不可；条目影片编号字段是 `video_id`（不是 `id` 或排名序号） |
+| `catalog.authors: true` | `popularAuthors()`、`user()`、`userStats()`、`userVideos()` | 作者主页与列表均使用稳定正整数作者 ID |
+| `detail.related: true` | `related({ id })` | 返回 `{ items: VideoCard[] }`，去重并排除失效条目 |
+| `detail.comments: true` | `comments({ id, ep, page, size })`（有 `posts` 时补 `postComments`） | 返回 `{ ep, items, pagination }`；评论时间字段是 `time`，头像字段是 `avatar` |
+| `posts: true` | `posts()`、`post()`（按需补分类/标签/播放方法） | 同步在 `search` 中处理 `kind: "post"` |
+| `account: true` | `login()`、`logout()`、`me()` 与实际支持的互动/历史方法 | 登录态交由宿主 `SessionStore`（`host.auth.token`），禁存 `host.storage` |
+| `lines: true` | `discoverMirrors()`、`probeLine({ baseUrl })` | `discoverMirrors` 只返回业务镜像 HTTPS origin，不返回媒体 CDN |
+
+### 稳定正整数 ID 选型（冷沙箱直开必查）
+
+| 上游标识形态 | 推荐方案 | 示例 |
+| :--- | :--- | :--- |
+| 纯正整数（≤ 15 位） | 直接转 `Number`，零存储 | `123456` → `123456` |
+| 多源聚合「源代号 + 正整数」 | 固定源编号表双射编码，零存储 | `sourceCode * 1e9 + vodId`（`Math.floor(id / 1e9)` 还原源，`id % 1e9` 还原原 ID） |
+| 仅字符串 slug / UUID | 确定性 52-bit 哈希 + 4 桶 × 250 条持久化映射（见配方 3） | 绝不每条影片单占一键（`host.storage` 限 64 键、每值 32 KiB） |
+
+---
+
+## 参考 B：QuickJS 禁用 API 与替代速查表
+
+HGhubX 插件运行在纯净 QuickJS ECMAScript 沙箱中（非 Node.js、非浏览器）。下表左侧写法一律禁止出现在 `source.js` 中：
+
+| 禁止写法 | QuickJS 运行结果 | 正确替代写法 |
+| :--- | :--- | :--- |
+| `fetch(...)` / `XMLHttpRequest` | `ReferenceError` | `host.fetchAsync(req)` / `host.fetch(req)` / `host.browserFetch(req)` |
+| `new URL(u, base)` / `new URLSearchParams(...)` | `ReferenceError` | 字符串拼接 + `encodeURIComponent` / `decodeURIComponent` |
+| `atob(...)` / `btoa(...)` | `ReferenceError` | `host.crypto.base64Decode` / `host.crypto.base64Encode` |
+| `Buffer.from(...)` / `TextEncoder` / `TextDecoder` | `ReferenceError` | `host.crypto.utf8ToBytes` / `bytesToUtf8` / `base64DecodeBytes` / `hexEncodeBytes` |
+| `console.log(...)` / `.warn` / `.error` | `ReferenceError` | 直接删除调试输出 |
+| `setTimeout` / `setInterval` / `AbortController` | `ReferenceError` | 使用 `host.fetchAsync` 的 `timeoutMs` 参数 |
+| `require(...)` / `import` / `export default` | `ReferenceError` 或语法错误 | 单文件自包含，末尾写 `module.exports = { ... }` |
+| `DOMParser` / `document` / `window` | `ReferenceError` | `host.htmlQuery(html, selector)` |
+| `crypto.subtle` / `crypto.createHash` | `ReferenceError` | `host.crypto.*`（完整列表见 [host.md](host.md#宿主接口)） |
+| `host.storage.remove(k)` / `.delete(k)` / `.clear()` | `TypeError` | `host.storage.set(k, null)` |
+| `eval(...)` / `new Function(...)` | 高危且易被上游语法击穿 | 用正则或纯状态机解析 JSON/对象数据 |
+
+---
+
+## 参考 C：常见验收报错排障表
+
+| 验收报错或客户端现象 | 常见根因 | 一行修法 |
+| :--- | :--- | :--- |
+| 检测到 QuickJS 沙箱禁用 API / `is not defined` | 残留 `fetch`、`URL`、`atob`、`Buffer`、`console`、`setTimeout` 等 | 按参考 B 逐行替换并重跑 `verify-source.mjs` |
+| 封面响应非明文图片且未声明 `imageDecrypt` | 封面经过 AES/XOR/前缀伪装，或缺少防盗链 `Referer` | 把 `probe-site.mjs` 第 `[5]` 节生成的 `imageDecrypt` / `imageHeaders` 粘贴进 `manifest.media` |
+| `imageDecrypt` 解密后非有效图片 | `algorithm`、`key`、`iv` 或 `keyEncoding` 与上游不一致 | 对照 `probe-site.mjs` 第 `[3]` 节内存试解结果核对密钥与编码 |
+| 封面或播放域名未声明在 `mediaOrigins` | 封面、子清单、密钥或分片跳转到了未登记的 CDN 域名 | 将报错列出的域名（或 `https://*.主域`）加入 `manifest.network.mediaOrigins` |
+| 播放真链探活失败（403/404/非 `#EXTM3U`） | 拿到的是 HTML 播放页、坏线路或缺少防盗链 `Referer` | 返回真实上游 `.m3u8`/`.mp4`；需防盗链时在 `playback()` 返回 `headers: { Referer }` |
+| 冷沙箱 `detail()` 失败或未知 ID 未抛错 | 依赖内存缓存建立映射，或未检查上游错误信封/空列表 | 改用稳定数字 ID / 持久化分桶映射；空列表或 `status === 0` 时 `throw makeUserError(...)` |
+| `home` 第 2 页与第 1 页重复或翻页死循环 | 分页参数名写错（`page`/`pg`/`p`），或越界页未拦截 | 对照 `probe-site.mjs` 实测分页参数，并在 `page > pages` 时返回 `items: []` |
+| 乱码词搜索返回大量结果 | 上游无命中时兜底返回热榜/最新列表 | 在 `search()` 中对结果做关键词相关性过滤，无匹配返回 `items: []` |
+| 命中 Cloudflare/WAF 人机验证（HTTP 403/503） | 站点开启了人机验证，命令行不含交互 WebView | 禁绕过或编造接口；按[配方 7](#配方-7cloudflare--人机验证站点networkmode-browser)请用户保存过检 HTML 离线分析并配置 `network.mode: "browser"` |
+
+---
+
+## 参考 D：常用实战代码配方
+
+以下代码均遵循纯净 QuickJS 约束，可直接复制到 `source.js` 或 `manifest.json` 改写使用。
+
+### 配方 1：MacCMS v10 JSON 接口与选集解析
+
+MacCMS v10 接口通常为 `/api.php/provide/vod/`（列表 `?ac=detail&pg={page}` 或 `?ac=list&pg={page}`，搜索 `?ac=detail&wd={q}&pg={page}`，详情 `?ac=detail&ids={id}`）；选集与地址在 `vod_play_from` / `vod_play_url` 中按 `$$$`（线路）→ `#`（分集）→ `$`（标题与直链）切分，优先选择含 `m3u8` 的直链线路：
+
+```js
+var MACCMS_API = "/api.php/provide/vod/";
+
+function parseMacCmsEpisodes(vod) {
+  var froms = String((vod && vod.vod_play_from) || "").split("$$$");
+  var groups = String((vod && vod.vod_play_url) || "").split("$$$");
+  var best = [];
+  var bestScore = -1;
+  for (var g = 0; g < groups.length; g++) {
+    var segs = groups[g].split("#").filter(Boolean);
+    var parsed = [];
+    for (var i = 0; i < segs.length; i++) {
+      var parts = segs[i].split("$");
+      var url = absHttpsUrl(parts.length > 1 ? parts[parts.length - 1] : parts[0]);
+      if (!/^https:\/\//i.test(url)) continue;
+      parsed.push({
+        ep_num: parsed.length + 1,
+        title: String(parts.length > 1 ? parts[0] : ("第 " + (parsed.length + 1) + " 集")).trim(),
+        url: url
+      });
+    }
+    if (!parsed.length) continue;
+    var hasM3u8 = /m3u8/i.test(froms[g] || "") || /\.m3u8(\?|$)/i.test(parsed[0].url);
+    var score = (hasM3u8 ? 10000 : 0) + parsed.length;
+    if (score > bestScore) { bestScore = score; best = parsed; }
+  }
+  return best;
+}
+
+function mapMacCard(v) {
+  var id = Number(v && v.vod_id);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  var eps = parseMacCmsEpisodes(v);
+  return {
+    id: id, title: String(v.vod_name || id).trim(), cover: absHttpsUrl(v.vod_pic),
+    description: String(v.vod_blurb || v.vod_content || "").replace(/<[^>]+>/g, "").trim(),
+    tags: String(v.vod_class || "").split(/[,/，\s]+/).filter(Boolean).slice(0, 6),
+    score: Number(v.vod_score) || 0, episode_count: Math.max(1, eps.length),
+    total_episodes: Math.max(1, eps.length), hot: parseInt(v.vod_hits, 10) || 0,
+    like_count: 0, collect_count: 0, comment_count: 0, is_finished: true, is_original: 0
+  };
+}
+
+// detail({ id }) 与 playback({ id, ep }) 均请求 MACCMS_API + "?ac=detail&ids=" + id：
+// 若 !res.list || !res.list.length 则 throw makeUserError("未找到该影片")；
+// playback 按 ep_num === ep 定位对应项的 url 返回 { id, ep, title, duration: 0, video_url: url, streams: { main: url } }。
+```
+
+### 配方 2：SSR HTML 网页解析（`host.htmlQuery`）
+
+`host.htmlQuery(html, selector)` 返回 `{ text, html, attrs }[]`（单次最多 200 条），宿主对同一份 HTML 自动复用解析缓存。按探站第 `[1]`/`[2]` 节给出的分类页、卡片选择器、图片属性与详情/播放页路径改写即可：
+
+```js
+function fetchHtmlAsync(path) {
+  return host.fetchAsync({
+    url: absHttpsUrl(path), method: "GET", timeoutMs: 10000,
+    headers: { "User-Agent": UA, "Accept": "text/html,*/*", "Referer": getBaseUrl() + "/" }
+  }).then(function (res) {
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return String(res.text || "");
+  });
+}
+
+function parseHtmlList(html) {
+  var cards = host.htmlQuery(html, ".video-card");
+  var items = [];
+  var seen = Object.create(null);
+  for (var i = 0; i < cards.length; i++) {
+    var boxHtml = cards[i].html;
+    var link = host.htmlQuery(boxHtml, "a[href]")[0];
+    if (!link) continue;
+    var m = String(link.attrs.href || "").match(/(?:\/(?:voddetail|video|detail|watch)\/|[?&]id=)(\d+)/);
+    var id = m ? Number(m[1]) : 0;
+    if (!Number.isSafeInteger(id) || id <= 0 || seen[id]) continue;
+    seen[id] = true;
+    var img = host.htmlQuery(boxHtml, "img")[0];
+    var cover = img ? (img.attrs["data-original"] || img.attrs["data-src"] || img.attrs.src || "") : "";
+    var titleNode = host.htmlQuery(boxHtml, ".title, h3")[0];
+    items.push({
+      id: id,
+      title: String((titleNode && titleNode.text) || link.attrs.title || link.text || id).trim(),
+      cover: absHttpsUrl(cover),
+      description: "", tags: [], score: 0, episode_count: 1, total_episodes: 1,
+      hot: 0, like_count: 0, collect_count: 0, comment_count: 0, is_finished: true, is_original: 0
+    });
+  }
+  return items;
+}
+
+// 1) 首页仅有导航栏无卡片时：home() 直接请求探站第 [1] 节跟进的分类页（如 "/vodtype/1-" + page + ".html"）；
+// 2) 详情页/播放页提取内联 .m3u8/.mp4 时先反转义 \/ 与 \u0026：
+function extractStreamFromHtml(html) {
+  var unescaped = String(html || "").replace(/\\\//g, "/").replace(/\\u0026/gi, "&");
+  var m = unescaped.match(/https?:\/\/[^"'\\\s<>]+\.(?:m3u8|mp4)(?:\?[^"'\\\s<>]*)?/i);
+  return m ? absHttpsUrl(m[0]) : "";
+}
+```
+
+### 配方 3：字符串 ID / Slug 固定 4 桶映射（≤ 4 键，不爆 64 键配额）
+
+仅当上游无纯数字 ID 且无法双射编码时使用（4 桶 × 250 条 = 1000 条，远小于 32 KiB/键上限）：
+
+```js
+var BUCKET_COUNT = 4;
+var BUCKET_LIMIT = 250;
+
+function slugToId(slug) {
+  var hex = host.crypto.sha256Hex(String(slug || "").trim());
+  var id = parseInt(hex.slice(0, 13), 16);
+  return id > 0 ? id : 1;
+}
+
+function saveSlugMapping(slug) {
+  var s = String(slug || "").trim();
+  if (!s) return 0;
+  var id = slugToId(s);
+  var key = "sm_" + (id % BUCKET_COUNT);
+  var map = {};
+  try { map = JSON.parse(host.storage.get(key) || "{}"); } catch (e) { map = {}; }
+  var idKey = String(id);
+  if (map[idKey] === s) return id;
+  delete map[idKey];
+  map[idKey] = s;
+  var keys = Object.keys(map);
+  while (keys.length > BUCKET_LIMIT) delete map[keys.shift()];
+  host.storage.set(key, JSON.stringify(map));
+  return id;
+}
+
+function resolveSlugById(id) {
+  var key = "sm_" + (Number(id) % BUCKET_COUNT);
+  var map = {};
+  try { map = JSON.parse(host.storage.get(key) || "{}"); } catch (e) { map = {}; }
+  return map[String(id)] || "";
+}
+```
+
+### 配方 4：`host.fetchAsync` 多线路健康降级（并发 ≤ 8 路）
+
+```js
+function resolveHealthyPlayUrl(candidateUrls) {
+  var list = candidateUrls.slice(0, 4);
+  return Promise.allSettled(list.map(function (u) {
+    return host.fetchAsync({
+      url: u,
+      method: "GET",
+      headers: { "User-Agent": UA, "Referer": getBaseUrl() + "/" },
+      timeoutMs: 5000
+    }).then(function (res) {
+      if (!res.ok || String(res.text || "").indexOf("#EXTM3U") === -1) throw new Error("HTTP " + res.status);
+      return u;
+    });
+  })).then(function (results) {
+    for (var i = 0; i < results.length; i++) {
+      if (results[i].status === "fulfilled") return results[i].value;
+    }
+    throw makeUserError("所有播放线路均不可用");
+  });
+}
+```
+
+### 配方 5：封面防盗链/解密、HLS 封装解包与流级声明式解密
+
+静态规则写在 `manifest.json` 的 `media` 下（客户端代理自动处理）：
+
+```json
+{
+  "media": {
+    "coverAspect": "auto",
+    "imageHosts": ["https://*.img.example.com"],
+    "imageHeaders": { "Referer": "https://api.example.com/" },
+    "imageDecrypt": { "algorithm": "aes-128-cbc", "key": "16bytesecretkey!", "iv": "16bytesecretiv!!" },
+    "hlsUnwrap": { "kind": "png-chunk", "chunk": "hlSd", "encoding": "flag-zlib" }
+  }
+}
+```
+
+每集密钥不同或需在脚本内解出清单文本时，在 `playback()` 返回值里使用内联 `playlist` 与 `decrypt`：
+
+```js
+return {
+  id: id,
+  ep: ep,
+  title: "第 " + ep + " 集",
+  duration: 0,
+  video_url: "https://cdn.example.com/" + id + "/index.m3u8",
+  playlist: "#EXTM3U\n#EXT-X-VERSION:3\n...",
+  playlistBaseUrl: "https://cdn.example.com/" + id + "/",
+  headers: { "Referer": "https://api.example.com/", "Origin": "https://api.example.com" },
+  decrypt: [
+    { kind: "bytes", target: "segment", steps: [{ op: "strip-prefix", bytes: 64 }] },
+    { kind: "hls-key", key: "00112233445566778899aabbccddeeff", encoding: "hex" }
+  ]
+};
+```
+
+### 配方 6：Cookie 会话登录站点（交由宿主 `SessionStore` 托管）
+
+不要把登录 Cookie 存进 `host.storage`；`login()` 返回 `res.cookieHeader` 作为 `token`，后续受鉴权接口经 `cookies: host.auth.token` 透传：
+
+```js
+login: function (input) {
+  var body = "username=" + encodeURIComponent(input.username || "") + "&password=" + encodeURIComponent(input.password || "");
+  return host.fetchAsync({
+    url: getBaseUrl() + "/api/login",
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA },
+    body: body,
+    timeoutMs: 10000
+  }).then(function (res) {
+    if (!res.ok) throw makeUserError("登录失败（HTTP " + res.status + "）");
+    var data = JSON.parse(String(res.text || "{}"));
+    var cookieToken = String(res.cookieHeader || "").trim();
+    if (!cookieToken || !data.user || !Number.isSafeInteger(Number(data.user.id))) {
+      throw makeUserError(String(data.message || "账号或密码错误"));
+    }
+    return {
+      token: cookieToken,
+      user: {
+        id: Number(data.user.id),
+        username: String(data.user.username || input.username || ""),
+        nickname: String(data.user.nickname || data.user.username || ""),
+        avatar: absHttpsUrl(data.user.avatar),
+        avatar_color: "#4f46e5"
+      }
+    };
+  });
+}
+```
+
+### 配方 7：Cloudflare / 人机验证站点（`network.mode: "browser"`）
+
+当 `probe-site.mjs` 报告 **`判型：WAF_BLOCKED`**（如 `Just a moment...` 或 `cf-mitigated: challenge`）时，说明目标站点启用了人机验证：
+
+1. **立刻停手，严禁猜测或绕过**：不得编造不存在的 `/api/...` 接口或占位源码，也不得尝试调用绕过脚本或无头浏览器绕过人机验证。
+2. **由用户提供真实过检样本（离线分析）**：告知用户该站点受人机验证拦截，请用户在自己的浏览器中正常打开站点并完成人机验证后，保存**首页/列表页 HTML** 与 **1 个详情页 HTML** 发给 AI，再用离线模式分析真实结构：
+   ```sh
+   node /tmp/hghubx-sdk/scripts/probe-site.mjs "<目标网址>" --home-html ./home.html --detail-html ./detail.html
+   ```
+3. **声明 `network.mode: "browser"`（HGhubX 原生隔离 WebView 过检）**：插件脚本仍正常调用 `host.fetchAsync(...)`，并在 `manifest.json` 声明浏览器模式；用户导入 HGhubX 后，客户端会在命中验证页时自动弹出隔离 WebView 由用户完成验证并复用同源会话（详情见 [host.md](host.md#宿主接口)）：
+   ```json
+   {
+     "network": {
+       "mode": "browser",
+       "origins": ["https://example.com"],
+       "mediaOrigins": ["https://*.cdn.example.com"],
+       "publishOrigins": []
+     }
+   }
+   ```
+4. **交付前核验边界**：离线 Node 环境不含交互 WebView，`verify-source.mjs` 执行到联网步骤遇到人机验证会中止并给出明确提示；请先确保 **Stage 0 静态契约与 QuickJS 净度**及 `node /tmp/hghubx-sdk/scripts/pack-source.mjs ./mysource --check` 全部通过，再执行 `pack-source.mjs ./mysource --out-dir ./out` 打包，并在回复中明确告知用户「已通过静态与语法预检，需导入 HGhubX 客户端完成人机验证与播放实测」。
+
+---
+
+## 参考 E：交付前自检清单
+
+交付单文件 `.json` 前确认以下 5 项均已由 `verify-source.mjs --pack` 实测 `[PASS]`，并在回复中附上成品路径与关键实测数字：
+
+- [ ] **静态与净度**：`manifest` 符合 v1 Schema（三段版本号、未实现能力为 `false`、`mediaOrigins` 覆盖封面与播放全链路），`source.js` QuickJS 禁用 API 为 0。
+- [ ] **列表与搜索**：`home` 第 1 页 ≥ 1 条且第 1/2 页无重复；`search` 回传 `keyword: q`，命中词返回结果，乱码词返回 0 条。
+- [ ] **冷沙箱直开**：不共享内存状态下直调 `detail({ id })` 返回有效 1 起始 `episodes`，未知 ID 明确抛错。
+- [ ] **封面与播放真链**：封面实测返回有效明文图片或经 `imageDecrypt` 解出真实图片魔数；`playback()` 返回上游 `https://` 真实 HLS/MP4 且分片可达。
+- [ ] **成品闭环**：`verify-source.mjs <目录> --search "<词>" --pack ./out` 退出码 `0`，生成的 `./out/<源ID>-v<版本>.json` 回读校验与 SHA-256 一致且 ≤ 2 MiB。

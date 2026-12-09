@@ -6,6 +6,48 @@ if (!("globalThis" in window)) {
   Object.defineProperty(window, "globalThis", { value: window, configurable: true, writable: true });
 }
 
+if (!Object.values) {
+  Object.defineProperty(Object, "values", {
+    configurable: true, writable: true,
+    value(target: Record<string, unknown>) {
+      if (target == null) throw new TypeError("Cannot convert undefined or null to object");
+      const obj = Object(target) as Record<string, unknown>;
+      return Object.keys(obj).map(key => obj[key]);
+    },
+  });
+}
+
+if (!Object.entries) {
+  Object.defineProperty(Object, "entries", {
+    configurable: true, writable: true,
+    value(target: Record<string, unknown>) {
+      if (target == null) throw new TypeError("Cannot convert undefined or null to object");
+      const obj = Object(target) as Record<string, unknown>;
+      return Object.keys(obj).map(key => [key, obj[key]] as [string, unknown]);
+    },
+  });
+}
+
+if (!Object.getOwnPropertyDescriptors) {
+  Object.defineProperty(Object, "getOwnPropertyDescriptors", {
+    configurable: true, writable: true,
+    value(target: object) {
+      if (target == null) throw new TypeError("Cannot convert undefined or null to object");
+      const obj = Object(target);
+      const out: Record<PropertyKey, PropertyDescriptor> = {};
+      const define = (key: PropertyKey) => {
+        const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+        if (descriptor !== undefined) {
+          Object.defineProperty(out, key, { value: descriptor, enumerable: true, configurable: true, writable: true });
+        }
+      };
+      Object.getOwnPropertyNames(obj).forEach(define);
+      if (Object.getOwnPropertySymbols) Object.getOwnPropertySymbols(obj).forEach(define);
+      return out;
+    },
+  });
+}
+
 if (!Object.fromEntries) {
   Object.defineProperty(Object, "fromEntries", {
     configurable: true, writable: true,
@@ -74,6 +116,38 @@ if (!Array.prototype.flatMap) {
   });
 }
 
+if (!String.prototype.padStart) {
+  Object.defineProperty(String.prototype, "padStart", {
+    configurable: true, writable: true,
+    value(this: string, targetLength: number, padString?: string) {
+      if (this == null) throw new TypeError("String.prototype.padStart called on null or undefined");
+      const str = String(this);
+      const maxLength = Math.floor(Number(targetLength)) || 0;
+      if (str.length >= maxLength) return str;
+      const pad = padString === undefined ? " " : String(padString);
+      if (pad === "") return str;
+      const fillLen = maxLength - str.length;
+      return pad.repeat(Math.ceil(fillLen / pad.length)).slice(0, fillLen) + str;
+    },
+  });
+}
+
+if (!String.prototype.padEnd) {
+  Object.defineProperty(String.prototype, "padEnd", {
+    configurable: true, writable: true,
+    value(this: string, targetLength: number, padString?: string) {
+      if (this == null) throw new TypeError("String.prototype.padEnd called on null or undefined");
+      const str = String(this);
+      const maxLength = Math.floor(Number(targetLength)) || 0;
+      if (str.length >= maxLength) return str;
+      const pad = padString === undefined ? " " : String(padString);
+      if (pad === "") return str;
+      const fillLen = maxLength - str.length;
+      return str + pad.repeat(Math.ceil(fillLen / pad.length)).slice(0, fillLen);
+    },
+  });
+}
+
 if (!String.prototype.trimStart) {
   const legacyTrimLeft = (String.prototype as unknown as { trimLeft?: () => string }).trimLeft;
   if (typeof legacyTrimLeft === "function") {
@@ -117,6 +191,19 @@ if (!String.prototype.matchAll) {
         },
       };
       return iterator;
+    },
+  });
+}
+
+// Chromium 51-57 ships IntersectionObserver without Entry.prototype.isIntersecting.
+if (
+  typeof IntersectionObserverEntry !== "undefined" &&
+  !("isIntersecting" in IntersectionObserverEntry.prototype)
+) {
+  Object.defineProperty(IntersectionObserverEntry.prototype, "isIntersecting", {
+    configurable: true,
+    get(this: IntersectionObserverEntry) {
+      return this.intersectionRatio > 0;
     },
   });
 }

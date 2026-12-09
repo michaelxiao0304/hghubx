@@ -4,6 +4,7 @@
 
 | 需要做什么 | 从这里开始 |
 | --- | --- |
+| 按步骤开发/优化一个源、避坑与交付前自检（推荐 AI 与新手先读） | [开发流程与自检清单](checklist.md) |
 | 创建、打包、导入和更新一个源 | 本页 |
 | 导入 MoonTV/LunaTV 订阅或同步到电视 | [站点订阅兼容](#站点订阅兼容) |
 | 查首页、搜索、详情、播放及扩展接口 | [插件方法参考](methods.md) |
@@ -18,6 +19,7 @@
 ```sh
 cp -R examples/sources/demo-offline my-source
 node scripts/pack-source.mjs my-source --check
+node scripts/verify-source.mjs my-source --search "示例"
 node scripts/pack-source.mjs my-source --out-dir /tmp/hghubx-source-out
 ```
 
@@ -51,16 +53,18 @@ module.exports = source;
 
 | 操作 | 命令 |
 | --- | --- |
-| 预检开发目录 | `node scripts/pack-source.mjs my-source --check` |
-| 输出 JSON 和分享口令文件 | `node scripts/pack-source.mjs my-source --out-dir /tmp/hghubx-source-out` |
+| 自动实探目标站点（接口、加密、封面与播放流） | `node scripts/probe-site.mjs "https://example.com"` |
+| 一键严格沙箱验收并打包成品 JSON + 分享口令 | `node scripts/verify-source.mjs my-source --search "关键词" --pack ./out` |
+| 仅预检开发目录（离线结构与语法） | `node scripts/pack-source.mjs my-source --check` |
+| 仅打包 JSON 和分享口令文件 | `node scripts/pack-source.mjs my-source --out-dir /tmp/hghubx-source-out` |
 | 自签后打包 | `node scripts/pack-source.mjs my-source --key-file /path/to/source-private.pem --key-id my-source --out-dir /tmp/hghubx-source-out` |
-| 预检 JSON 成品 | `node scripts/pack-source.mjs --check-package /tmp/hghubx-source-out/你的源ID-v1.0.0.json` |
+| 预检已打包的 JSON 成品 | `node scripts/pack-source.mjs --check-package /tmp/hghubx-source-out/你的源ID-v1.0.0.json` |
 
-预检离线进行，检查 v1 包约束和 JavaScript 语法，不执行插件、不请求上游。成品附有公钥时还会核对当前 v1 签名载荷；签名匹配不等于客户端信任发布者。语法预检用 Node.js，客户端仍以 QuickJS 实际运行结果为准。
+预检离线进行，检查 v1 包约束和 JavaScript 语法，**不执行插件、不请求上游、也不拦截 Node 独有全局对象**（如 `URL`、`fetch`、`atob`、`Buffer`、`console`）。成品附有公钥时还会核对当前 v1 签名载荷；签名匹配不等于客户端信任发布者。语法预检用 Node.js，客户端仍以 QuickJS 实际运行结果为准。
 
-客户端在「导入视频源」接收 JSON、分享口令或 HTTPS 链接；支持时可直接选本地文件。TV 也可用局域网推源。导入后，从源管理激活要核对的源。标准版的「检测」是一次列表可用性检查，有效空列表也可能通过，不代替搜索、详情、播放和更新的验收。
+客户端在「导入视频源」接收 JSON、分享口令（`hghubx-src://` / `hghubx-bundle://`）或 HTTPS 链接，支持直接选本地 `.json`/`.hgsrc` 文件，也支持跨平台 `hghubx://import?url=<HTTPS链接>` 深链唤起（深链会先弹出预览卡片展示名称、版本、安装/更新状态、作者、签名指纹、能力与域名，预览阶段只做静态校验与 Ed25519 验签、**不执行 `init()`**，用户确认后直接安装内存暂存包而不二次拉取远端）。TV 也可用局域网互联或局域网推源导入。导入后，从源管理激活要核对的源。标准版的「检测」会对默认列表入口（`home`/`posts`/`hotTags`/`rank`）要求返回至少 1 条条目（空数组判为未通过，仅 `search` 允许有效空结果），但它仍不代替搜索、详情、播放和更新的完整验收。
 
-发布前建议逐项核对：
+发布或交付前，必须按[开发流程与验收清单](checklist.md#参考-e交付前自检清单)完成**严格沙箱实测**、**封面魔数/解密核验**与**播放真链探活**，再逐项核对：
 
 1. 列表、搜索命中、正常无结果、上游失败各一次；多页列表继续加载时没有重复 ID。
 2. 从新列表、历史和收藏分别打开同一影片；重启后不先刷新列表，再打开原记录。
@@ -93,11 +97,10 @@ MoonTV/LunaTV 的 `api_site` 读取站点的 `api`、`name`，缺少名称时使
 
 **手机/电脑：**打开「设置」→「视频源与连接」→「视频源」，在「导入视频源」提交清单，在「订阅清单」勾选站点并点「导入所选」。
 
-**电视：**不能直接导入原始订阅清单。先在手机端导入并启用要同步的站点。让手机和电视连到同一局域网；
-在电视端打开首次使用的「导入视频源」，或「设置」→「手机同步」查看二维码/配对码。
-在手机端打开「设置」→「视频源与连接」→「连接 TV」，扫码配对，或输入配对码后点「配对并同步」；已配对可用「双向同步」。
-同步的是手机当前启用的单个源，不是整个订阅或所有已安装站点。手上已有单个 v1 源包或分享口令时，
-也可在电视的局域网推送页面直接推送该包。
+**电视：**不能直接导入原始订阅清单。先在手机或电脑标准版导入要同步的站点，并让两台设备连到同一局域网；
+在电视端打开首次使用的「导入视频源」，或进入「设置」→「局域网互联」查看发现态、二维码或 4 位连接码。
+在标准版打开「设置」→「局域网互联」，点击发现到的电视设备（或扫码 / 输入 `IP:端口` 与连接码）完成配对后，即可在「传视频源」中勾选推送单个或多个已安装源。
+手上已有单个 v1 源包或分享口令时，也可通过旧版浏览器推源页直接推送该包。
 
 具体识别规则见[订阅解析](../../src-tauri/src/source/subscription.rs)。
 

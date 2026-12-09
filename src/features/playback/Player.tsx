@@ -3,7 +3,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExtern
 import { createPortal } from "react-dom";
 import { fmtTime, isMobile } from "../../shared/api/api";
 import type { EnhanceStrength } from "../../shared/model/store";
-import { BufferingIndicator } from "./BufferingIndicator";
 import { createPlaybackClock, type PlaybackClock } from "./playbackClock";
 import { PlaybackFeedback } from "./PlaybackFeedback";
 import { useSeekInput } from "./useSeekInput";
@@ -14,7 +13,6 @@ import { useInlinePlayerFullscreen } from "./useInlinePlayerFullscreen";
 import { nextQuickRate, stepPlaybackRate } from "./playbackRates";
 import "../../styles/post-player.css";
 import { ICompress, IExpand, ILockF, IPauseF, IPlayF, IVol, IVolMute } from "../../shared/ui/icons";
-import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { tr } from "../../shared/i18n";
 
 type Props = {
@@ -337,7 +335,7 @@ export default function Player({
           {!playing && !waiting && !loadingStatus && !errMsg && !controlsLocked && (
             <Button onClick={toggle} aria-label={tr("settings.group.playback")}
               className="absolute inset-0 flex items-center justify-center">
-              <span className="w-16 h-16 rounded-full bg-black/45 backdrop-blur-sm flex items-center justify-center elev-2 pressable">
+              <span className="w-16 h-16 rounded-full bg-black/60 flex items-center justify-center elev-2 pressable">
                 <IPlayF size={26} className="text-white ml-0.5" />
               </span>
             </Button>

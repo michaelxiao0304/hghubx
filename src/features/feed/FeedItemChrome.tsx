@@ -1,7 +1,7 @@
-import type { Dispatch, MutableRefObject, PointerEvent as ReactPointerEvent, ReactNode, SetStateAction } from "react";
+import { memo, type Dispatch, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction } from "react";
 import { Button } from "../../shared/ui/ios/controls";
 import { PlaybackFeedback } from "../playback/PlaybackFeedback";
-import { fmt, fmtTime } from "../../shared/api/api";
+import { fmt } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
 import { useNavigationActions, usePreferences, useSourceState, type Toast } from "../../shared/model/store";
 import { isPlaybackButtonAlwaysVisible, type PlaybackButton } from "../../shared/model/playbackControls";
@@ -18,7 +18,6 @@ import type { FeedPanel } from "./useFeedViewport";
 import "../../styles/video-details.css";
 import { tr } from "../../shared/i18n";
 import { hasPlaybackCapability, isDemoOfflineSource } from "../../shared/lib/demoSource";
-import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
 function MobileTagHint() {
@@ -103,7 +102,7 @@ type Props = {
   topTools?: ReactNode;
 };
 
-export default function FeedItemChrome({
+const FeedItemChrome = memo(function FeedItemChrome({
   isActive, pageActive = true, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
   curEp, duration, meta, post, desktopScrubbing = false,
   landscapeVideo, capsuleOn, zoom, setZoom,
@@ -201,8 +200,8 @@ export default function FeedItemChrome({
             right: "calc(var(--feed-sar, var(--sar, 0px)) + 12px)",
             top: "calc(var(--sat, 0px) + 56px)",
           }}>
-          <div className="flex flex-col items-stretch gap-1 p-1 rounded-[18px] backdrop-blur-xl elev-2"
-            style={{ background: "rgba(12,15,22,.58)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.09)" }}>
+          <div className="flex flex-col items-stretch gap-1 p-1 rounded-[18px] elev-2"
+            style={{ background: "rgba(12,15,22,.82)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
             <Button type="button" onClick={() => setZoom({ s: 1, x: 0, y: 0, g: false })}
               className="whitespace-nowrap flex items-center justify-center gap-1 min-h-0 h-[26px] px-3 rounded-full text-[12px] font-semibold pressable transition-colors duration-150"
               style={{ color: "rgba(255,255,255,.9)" }}>{tr("feed.restoreX", zoom.s.toFixed(1))}</Button>
@@ -436,14 +435,16 @@ export default function FeedItemChrome({
       {isActive && !playbackDisabled && paused && !loadingStatus && !err && !scrubbing && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
           <Button type="button" aria-label={tr("settings.group.playback")} onClick={onTogglePlay}
-            className="w-[66px] h-[66px] rounded-full flex items-center justify-center backdrop-blur-md pointer-events-auto pressable"
-            style={{ background: "rgba(0,0,0,.55)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
+            className="w-[66px] h-[66px] rounded-full flex items-center justify-center pointer-events-auto pressable"
+            style={{ background: "rgba(0,0,0,.64)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.14)" }}>
             <IPlayF size={28} className="hg-ink ml-0.5" />
           </Button>
         </div>
       )}
-      {showFeedback && !playbackDisabled && <PlaybackFeedback error={err} waiting={(waiting && !paused) || !!loadingStatus} status={loadingStatus}
+      {effectiveActive && showFeedback && !playbackDisabled && <PlaybackFeedback error={err} waiting={(waiting && !paused) || !!loadingStatus} status={loadingStatus}
         onRetry={onRetryStream} onLogin={onLogin} onNetwork={onNetwork} />}
     </>
   );
-}
+});
+
+export default FeedItemChrome;

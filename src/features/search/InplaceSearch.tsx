@@ -1,10 +1,10 @@
 import { Button, Form, Input } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { fmt, isMobile } from "../../shared/api/api";
 import type { Post, VideoCard } from "../../shared/api/types";
-import { usePreferences } from "../../shared/model/store";
-import { MediaCard, Masonry } from "../../shared/ui/cards";
+import { useSearchHistory } from "../../shared/model/store";
+import { MediaCard, Masonry, VirtualMediaGrid } from "../../shared/ui/cards";
 import { FilteredContent } from "../../shared/ui/FilteredContent";
 import { Empty } from "../../shared/ui/ui";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
@@ -70,6 +70,8 @@ export function useInplaceSearchShortcut(
   }, [enabled, scopeRef]);
 }
 
+const getInplacePostKey = (post: Post) => post.id;
+
 /** 栏目内搜索保持自身范围；与全局搜索共用请求、缓存和失败恢复逻辑。 */
 export function InplaceSearch({ kind, postLabel = tr("common.posts"), onOpenVideo, onOpenPost, onClose, wide }: {
   kind: "video" | "post";
@@ -79,7 +81,12 @@ export function InplaceSearch({ kind, postLabel = tr("common.posts"), onOpenVide
   onClose: () => void;
   wide?: boolean;
 }) {
-  const { searchHist, addSearch, removeSearch, clearSearchHist } = usePreferences();
+  const { searchHist, addSearch, removeSearch, clearSearchHist } = useSearchHistory();
+  const onOpenPostRef = useRef(onOpenPost);
+  onOpenPostRef.current = onOpenPost;
+  const renderPostCard = useCallback((post: Post) => (
+    <MediaCard title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post" subtitle={tr("common.views", fmt(post.hot))} onOpen={() => onOpenPostRef.current?.(post)} />
+  ), []);
   const [q, setQ] = useState("");
   const [submitted, setSubmitted] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -180,11 +187,15 @@ export function InplaceSearch({ kind, postLabel = tr("common.posts"), onOpenVide
           <section aria-label={tr("search.sectionSearchResults")} aria-busy={loading}>
             {result && count > 0 ? <>
               {kind === "post" ? (
-                <FilteredContent items={posts} scopeKey={JSON.stringify([submitted, kind, result.keyword, result.kind])}>{visible => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
-                  {visible.map((post) => (
-                    <MediaCard key={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post" subtitle={tr("common.views", fmt(post.hot))} onOpen={() => onOpenPost?.(post)} />
-                  ))}
-                </div>}</FilteredContent>
+                <FilteredContent items={posts} scopeKey={JSON.stringify([submitted, kind, result.keyword, result.kind])}>{visible => (
+                  <VirtualMediaGrid
+                    items={visible}
+                    wide={wide}
+                    scopeKey={JSON.stringify([submitted, kind, result.keyword, result.kind])}
+                    getKey={getInplacePostKey}
+                    renderItem={renderPostCard}
+                  />
+                )}</FilteredContent>
               ) : <Masonry videos={items} scopeKey={JSON.stringify([submitted, kind, result.keyword, result.kind])} wide={wide} onOpen={(v, visible) => onOpenVideo?.(v, visible, result.keyword)} />}
             </> : loading ? <div className="flex justify-center py-12"><Loader label={tr("search.searching")} className="w-8 h-8 spinner" /></div>
               : !error && <Empty icon={<ISearch size={26} />}

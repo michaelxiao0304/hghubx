@@ -12,6 +12,7 @@ const source = join(root, "src-tauri", "tv", "android");
 const main = join(android, "app", "src", "main");
 const manifestPath = join(main, "AndroidManifest.xml");
 const activityPath = join(main, "java", "com", "hghubx", "tv", "MainActivity.kt");
+const rootGradlePath = join(android, "build.gradle.kts");
 const gradlePath = join(android, "app", "build.gradle.kts");
 const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.tv.conf.json"), "utf8"));
 
@@ -26,7 +27,7 @@ if (!existsSync(android)) {
   console.log("[tv] skip patch: src-tauri/gen/android does not exist yet");
   process.exit(0);
 }
-for (const path of [manifestPath, activityPath, gradlePath]) {
+for (const path of [manifestPath, activityPath, rootGradlePath, gradlePath]) {
   if (!existsSync(path)) fail(`缺少 ${path}；请先使用 tauri.tv.conf.json 运行 tauri android init`);
 }
 const gradle = readFileSync(gradlePath, "utf8");
@@ -106,6 +107,7 @@ function setUpdateFileProvider(xml) {
 let manifest = readFileSync(manifestPath, "utf8");
 manifest = setPermission(manifest, "android.permission.REQUEST_INSTALL_PACKAGES");
 manifest = setPermission(manifest, "android.permission.CHANGE_WIFI_MULTICAST_STATE");
+manifest = setPermission(manifest, "android.permission.ACCESS_NETWORK_STATE");
 manifest = setFeature(manifest, "android.software.leanback");
 manifest = setFeature(manifest, "android.hardware.touchscreen");
 const applications = matches(manifest, /<application\b[^>]*>/g);
@@ -152,6 +154,17 @@ if (!/^package com\.hghubx\.app\r?\n/.test(sourceBrowserFetchRaw)) {
 const tvSourceBrowserFetch = sourceBrowserFetchRaw.replace(/^package com\.hghubx\.app\b/, "package com.hghubx.tv");
 const tvSourceBrowserFetchPath = join(dirname(activityPath), "SourceBrowserFetchBridge.kt");
 
+const lanNetworkSrcPath = join(root, "src-tauri", "android", "LanNetworkBridge.kt");
+if (!existsSync(lanNetworkSrcPath)) {
+  fail("缺少 src-tauri/android/LanNetworkBridge.kt");
+}
+const lanNetworkRaw = readFileSync(lanNetworkSrcPath, "utf8");
+if (!/^package com\.hghubx\.app\r?\n/.test(lanNetworkRaw)) {
+  fail("LanNetworkBridge.kt 包声明与预期不一致");
+}
+const tvLanNetwork = lanNetworkRaw.replace(/^package com\.hghubx\.app\b/, "package com.hghubx.tv");
+const tvLanNetworkPath = join(dirname(activityPath), "LanNetworkBridge.kt");
+
 const generatedActivity = readFileSync(activityPath, "utf8");
 const tvActivity = readFileSync(join(source, "MainActivity.kt"), "utf8");
 // Only replace the known Tauri 2.10 template or our own previous patch. Fail
@@ -171,16 +184,51 @@ const previousTvActivityHashes = new Set([
   "f8320e5ebd8ee76776fad2b5752f09e4a4fa04f0630f6ef28e7d28663ef20c6f",
   "f7098b66e46eb972a01fb90e98a47a7baddfa8cc97a6a7b3eed7e7dddce046d9",
   "1dc03829c77419a30b34021c10423a1081269205864beaa6efcffaed315f440b",
+  "ca32a8e11aa13bd03d87f4777c2b6b65c011f53a0adc07509555107e365a6415",
+  "95b0bc780f6d507118798b870546ffd55f03e78d6e89f74f0060fb080e4999dd",
+  "8e6c3ef3af7281839839ce46529879e1e9f4256f88efb5752339a9383c91deba",
+  "3c2ad4d306bdf1f9dbfffecbfd148750b9a019af2dfee1864ee01924c8912ec7",
 ]);
 if (![templateActivity, tvActivity].some((expected) => normalize(expected) === normalizedGenerated) &&
     !previousTvActivityHashes.has(createHash("sha256").update(normalizedGenerated).digest("hex"))) {
   fail("MainActivity 与已知 Tauri 模板不同，请审阅原生改动后更新 TV patch");
 }
 
+// Android 7.1 (API 25) compatibility: Tauri Android pulls Jackson 2.15.3, whose
+// ExceptionUtil references java.lang.BootstrapMethodError (API 26+) and crashes
+// on startup before MainActivity renders. Pin Jackson across all Android Gradle
+// subprojects (:app, :tauri-android, Tauri plugins) to FasterXML's official
+// Android API < 26 compatible 2.13.5 line.
+const rootGradleRaw = readFileSync(rootGradlePath, "utf8");
+const jacksonMarker = "// hghubx-tv-android7-jackson-compat";
+const jacksonBlock = `${jacksonMarker}
+allprojects {
+    configurations.configureEach {
+        if (name.endsWith("CompileClasspath") || name.endsWith("RuntimeClasspath")) {
+            resolutionStrategy {
+                force(
+                    "com.fasterxml.jackson.core:jackson-core:2.13.5",
+                    "com.fasterxml.jackson.core:jackson-annotations:2.13.5",
+                    "com.fasterxml.jackson.core:jackson-databind:2.13.5",
+                    "com.fasterxml.jackson.datatype:jackson-datatype-json-org:2.13.5"
+                )
+            }
+        }
+    }
+}
+`;
+const rootGradlePatched = rootGradleRaw.includes(jacksonMarker)
+  ? rootGradleRaw
+  : `${rootGradleRaw.trimEnd()}\n\n${jacksonBlock}`;
+
 // Everything above is parsed before writing any TV overrides. Generated files
 // can always be restored by regenerating the Android project from its config.
 cpSync(join(source, "res"), join(main, "res"), { recursive: true, force: true });
 writeFileSync(manifestPath, manifest);
 writeFileSync(tvSourceBrowserFetchPath, tvSourceBrowserFetch);
+writeFileSync(tvLanNetworkPath, tvLanNetwork);
 writeFileSync(activityPath, tvActivity);
-console.log("[tv] HGhubX TV：独立包、Leanback 入口、应用内更新安装器、横屏 banner、后台取页服务与原生安全视口已写入");
+if (rootGradlePatched !== rootGradleRaw) {
+  writeFileSync(rootGradlePath, rootGradlePatched);
+}
+console.log("[tv] HGhubX TV：独立包、Leanback 入口、应用内更新安装器、横屏 banner、后台取页服务、Android 7.1 Jackson 2.13.5 兼容锁定与原生安全视口已写入");

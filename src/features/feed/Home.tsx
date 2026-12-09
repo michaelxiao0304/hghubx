@@ -140,6 +140,7 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
   const { accountScope } = useAccountScope();
   const { theater } = usePlaybackChrome();
   const sourceId = activeSource?.id ?? "";
+  const sourceRev = activeSource ? `${activeSource.version}@${activeSource.installedAt}` : "";
   const { preferences, revision, blockReason, storageError } = useContentPreferences();
   const pinnedTags = preferences.pinnedTags;
   const pinnedKey = useMemo(() => [...pinnedTags].sort().join("\0"), [pinnedTags]);
@@ -178,6 +179,8 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
   accountScopeRef.current = accountScope;
   const sourceIdRef = useRef(sourceId);
   sourceIdRef.current = sourceId;
+  const sourceRevRef = useRef(sourceRev);
+  sourceRevRef.current = sourceRev;
   const pinnedTagsRef = useRef(pinnedTags);
   pinnedTagsRef.current = pinnedTags;
   const pinnedKeyRef = useRef(pinnedKey);
@@ -211,10 +214,11 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     const requestEpoch = lineEpochRef.current;
     const requestAccountScope = accountScopeRef.current;
     const requestSourceId = sourceIdRef.current;
+    const requestSourceRev = sourceRevRef.current;
     const requestPinnedKey = pinnedKeyRef.current;
     const requestPinned = [...pinnedTagsRef.current];
     const requestScope = `${requestAccountScope}:${requestEpoch}:${requestPinnedKey}`;
-    const recentKey = `${requestAccountScope}:${requestSourceId || "default"}`;
+    const recentKey = `${requestAccountScope}:${requestSourceId || "default"}@${requestSourceRev}`;
     const prevFeedDeck = [...feedDeckRef.current];
     const prevFeedVisited = new Set(feedVisitedRef.current);
     const prevPinnedDecks = new Map([...pinnedDeckRef.current.decks.entries()].map(([k, v]) => [k, [...v]]));
@@ -364,6 +368,15 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     void load(false);
   }, [active, filtering, ids.length, hiddenCount, loading, done, error, load, revision]);
   const loadNextFilteredPage = () => { autoFill.current = 1; void load(false); };
+  const loadingStateRef = useRef(loading);
+  loadingStateRef.current = loading;
+  const doneRef = useRef(done);
+  doneRef.current = done;
+  const handleNearEnd = useCallback(() => {
+    if (!loadingStateRef.current && !doneRef.current && Date.now() >= retryAt.current) {
+      void load(false);
+    }
+  }, [load]);
 
 
   return (
@@ -376,7 +389,7 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
         <ErrorBoundary name="home-feed" edition="standard" resetKeys={[refreshCycle, feedScope]} onReset={() => setRefreshCycle((cycle) => cycle + 1)}>
           <Suspense fallback={<div className="absolute inset-0 flex items-center justify-center"><Loader className="w-9 h-9 spinner" /></div>}>
             <Feed key={refreshCycle} videoIds={ids} mode="home" active={active} bottomInset={bottomInset} onBlocked={onBlocked}
-              onNearEnd={() => { if (!loading && !done && Date.now() >= retryAt.current) void load(false); }} />
+              onNearEnd={handleNearEnd} />
           </Suspense>
         </ErrorBoundary>
       ) : hiddenCount > 0 ? (

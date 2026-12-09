@@ -1337,7 +1337,6 @@
     "network.supportsHttpHttpsAndSocksOn": "รองรับ HTTP, HTTPS และ SOCKS บนมือถือ 127.0.0.1 หมายถึงตัวโทรศัพท์เอง หากใช้พร็อกซีจากคอมพิวเตอร์ ให้กรอก IP ภายในเครือข่ายของคอมพิวเตอร์",
     "network.switchFailed": "การสลับล้มเหลว",
     "network.switchedToCustomOriginRequiresSigning": "เปลี่ยนไปใช้ {0} แล้ว เว็บไซต์ที่กำหนดเองนี้ต้องเข้าสู่ระบบอีกครั้ง",
-    "network.switchedToSessionPreserved": "เปลี่ยนไปใช้ {0} แล้ว โดยยังคงสถานะการเข้าสู่ระบบไว้",
     "network.system": "ตามระบบ",
     "network.systemNoProxyDetected": "ตามระบบ · ไม่พบพร็อกซี",
     "network.systemProxyDetected": "ตามระบบ · ตรวจพบพร็อกซี",

@@ -119,6 +119,7 @@ function publish(next: Partial<Snapshot>) {
   listeners.forEach(fn => fn());
 }
 const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
+export const subscribePlaybackLog = subscribe;
 export const usePlaybackLog = () => useSyncExternalStore(subscribe, () => state);
 export const playbackLogEnabled = () => state.enabled && !state.pending && !state.error;
 
@@ -334,14 +335,28 @@ function isLocalMediaWrapper(url: URL) {
     || (url.hostname === "127.0.0.1" && (/^\/([0-9a-f]{64}\/)?(img|hls|seg)$/.test(url.pathname)));
 }
 
+const MEDIA_RESOURCE_CACHE_MAX = 128;
+const mediaResourceCache = new Map<string, string>();
+const sharedTextEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
 export function mediaResource(raw: string) {
+  const cached = mediaResourceCache.get(raw);
+  if (cached !== undefined) return cached;
+  let target = raw;
   try {
     const url = new URL(raw);
-    if (isLocalMediaWrapper(url)) raw = url.searchParams.get("u") || raw;
+    if (isLocalMediaWrapper(url)) target = url.searchParams.get("u") || raw;
   } catch { /* still fingerprint invalid targets without logging their contents */ }
   let hash = 2166136261;
-  for (const b of new TextEncoder().encode(raw)) hash = Math.imul(hash ^ b, 16777619) >>> 0;
-  return `r${hash.toString(16).padStart(8, "0")}`;
+  const bytes = sharedTextEncoder ? sharedTextEncoder.encode(target) : Array.from(target, ch => ch.charCodeAt(0) & 0xff);
+  for (let i = 0; i < bytes.length; i += 1) hash = Math.imul(hash ^ bytes[i], 16777619) >>> 0;
+  const id = `r${hash.toString(16).padStart(8, "0")}`;
+  if (mediaResourceCache.size >= MEDIA_RESOURCE_CACHE_MAX) {
+    const oldest = mediaResourceCache.keys().next().value;
+    if (oldest !== undefined) mediaResourceCache.delete(oldest);
+  }
+  mediaResourceCache.set(raw, id);
+  return id;
 }
 
 /**
@@ -367,8 +382,10 @@ function ranges(value: TimeRanges) {
 const round = (n: number) => Number.isFinite(n) ? Math.round(n * 1000) / 1000 : null;
 const engines = new WeakMap<Hls, string>();
 export function mediaSnapshot(v: HTMLVideoElement, hls?: Hls | null) {
+  // WebKitGTK 2.52 GStreamer caches duration=0 when video.seekable is queried before HAVE_METADATA.
+  const seekable = v.readyState >= 1 ? ranges(v.seekable) : [];
   return { time: round(v.currentTime), duration: round(v.duration), paused: v.paused, seeking: v.seeking, ready: v.readyState, network: v.networkState,
-    buffered: ranges(v.buffered), seekable: ranges(v.seekable), muted: v.muted, volume: v.volume, rate: v.playbackRate,
+    buffered: ranges(v.buffered), seekable, muted: v.muted, volume: v.volume, rate: v.playbackRate,
     buffering_enabled: hls?.bufferingEnabled, loading_enabled: hls?.loadingEnabled, media_error: v.error?.code ?? null,
     engine: hls ? engines.get(hls) : "native", prefer_managed: hls?.config.preferManagedMediaSource,
     visible: getComputedStyle(v).visibility !== "hidden" && v.getClientRects().length > 0 };
@@ -377,15 +394,22 @@ export function mediaSnapshot(v: HTMLVideoElement, hls?: Hls | null) {
 export function usePlayerDiagnostics(
   videoRef: RefObject<HTMLVideoElement | null>,
   hlsRef: RefObject<Hls | null>,
-  context: Data & { active: boolean },
+  context: Data & { active: boolean; sourceUrl?: string },
   sampleVideoFrames: boolean,
 ) {
   const id = useRef<string>("");
   if (!id.current) id.current = `player-${++nextPlayer}`;
   const current = useRef(context); current.current = context;
+  const resolveContext = (): Data => {
+    const { sourceUrl, ...rest } = current.current;
+    if (rest.resource === undefined && typeof sourceUrl === "string") {
+      rest.resource = mediaResource(sourceUrl);
+    }
+    return rest;
+  };
   const snapshot = () => {
     const v = videoRef.current;
-    return { player: id.current, ...current.current, ...(v ? mediaSnapshot(v, hlsRef.current) : {}) };
+    return { player: id.current, ...resolveContext(), ...(v ? mediaSnapshot(v, hlsRef.current) : {}) };
   };
   const trace = (event: string, data: Data = {}) => {
     if (!playbackLogEnabled()) return;
@@ -422,7 +446,7 @@ export function usePlayerDiagnostics(
     let timeoutReported = 0;
     const emit = (event: string, data: Data = {}) => {
       if (playbackLogEnabled()) {
-        try { tracePlayback(event, { player: id.current, ...current.current, ...mediaSnapshot(v, hlsRef.current), ...data }); } catch { /* detached or changing ranges */ }
+        try { tracePlayback(event, { player: id.current, ...resolveContext(), ...mediaSnapshot(v, hlsRef.current), ...data }); } catch { /* detached or changing ranges */ }
       }
     };
     const finish = (method: string, frameTime?: number) => {
@@ -541,7 +565,7 @@ export function usePlayerDiagnostics(
   useEffect(() => {
     syncHeartbeatRef.current?.();
     trace("player.context");
-  }, [context.active, context.view, context.video_id, context.episode, context.resource]);
+  }, [context.active, context.view, context.video_id, context.episode, context.resource, context.sourceUrl]);
   return { trace, requestSeek };
 }
 

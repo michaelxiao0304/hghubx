@@ -134,7 +134,7 @@ mod tests {
                 let payload = if url == original { png.to_vec() }
                     else if webp_available { webp_pixel.clone() } else { b"not an image".to_vec() };
                 requests.borrow_mut().push(url);
-                std::future::ready(crate::media::decode_cover(payload))
+                std::future::ready(crate::media_unwrap::decode_image_sync(payload, None))
             }).await.unwrap();
             if webp_available {
                 assert_eq!(kind, "image/webp");

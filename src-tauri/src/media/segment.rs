@@ -33,18 +33,23 @@ struct SegmentScope {
     hls_unwrap: Option<crate::source::manifest::HlsUnwrapSpec>,
 }
 
-fn segment_scope() -> SegmentScope {
+fn segment_scope_with(hls_unwrap: Option<crate::source::manifest::HlsUnwrapSpec>) -> SegmentScope {
     SegmentScope {
         request: crate::net::request_scope(),
         cache_generation: SEG_CACHE_GENERATION.load(Ordering::Acquire),
-        hls_unwrap: crate::source::active_hls_unwrap(),
+        hls_unwrap,
     }
+}
+
+fn segment_scope() -> SegmentScope {
+    segment_scope_with(crate::source::active_hls_unwrap())
 }
 
 fn segment_cache_key(scope: SegmentScope, url: &str) -> String {
     let unwrap_tag = crate::media_unwrap::scope_tag(scope.hls_unwrap);
+    let dec_id = crate::media_referer::scoped_decrypt_plan_id(url);
     format!(
-        "{}:{}:{}:{unwrap_tag}:{url}",
+        "{}:{}:{}:{unwrap_tag}:{dec_id}:{url}",
         u8::from(scope.request.strict),
         scope.request.generation,
         scope.cache_generation
@@ -115,21 +120,31 @@ where
     true
 }
 
-pub(crate) fn get_cached_segment(url: &str, refresh: bool) -> Option<(String, Arc<Vec<u8>>)> { cached_segment(segment_scope(), url, refresh) }
+pub(crate) fn get_cached_segment(url: &str, hls_unwrap: Option<crate::source::manifest::HlsUnwrapSpec>, refresh: bool) -> Option<(String, Arc<Vec<u8>>)> {
+    cached_segment(segment_scope_with(hls_unwrap), url, refresh)
+}
 pub(crate) fn is_cached_segment(url: &str) -> bool {
     let key = segment_cache_key(segment_scope(), url);
     super::lock(&KEY_CACHE).contains(&key) || super::lock(&SEG_CACHE).contains(&key)
 }
 
 /// 分片 / AES Key 带内存缓存：拖动进度条时避免重复拉取同一片造成卡顿；同时触发滑窗并发预读。
-pub async fn load_segment(url: &str, refresh: bool) -> SegmentResult {
+pub async fn load_segment(url: &str, hls_unwrap: Option<crate::source::manifest::HlsUnwrapSpec>, refresh: bool) -> SegmentResult {
     let _player_wait = crate::media_prefetch::enter_player_wait(url);
     crate::media_prefetch::on_segment_access(url);
-    load_segment_raw(url, refresh).await
+    load_segment_raw_with_unwrap(url, hls_unwrap, refresh).await
 }
 
 pub(crate) async fn load_segment_raw(url: &str, refresh: bool) -> SegmentResult {
-    let scope = segment_scope();
+    load_segment_raw_with_unwrap(url, crate::source::active_hls_unwrap(), refresh).await
+}
+
+pub(crate) async fn load_segment_raw_with_unwrap(
+    url: &str,
+    hls_unwrap: Option<crate::source::manifest::HlsUnwrapSpec>,
+    refresh: bool,
+) -> SegmentResult {
+    let scope = segment_scope_with(hls_unwrap);
     if let Some((ctype, hit)) = cached_segment(scope, url, refresh) {
         return Ok((Some(ctype), hit));
     }
@@ -143,11 +158,13 @@ async fn download_segment(url: &str, scope: SegmentScope, refresh: bool) -> Segm
     if let Some((ctype, hit)) = cached_segment(scope, url, refresh) {
         return Ok((Some(ctype), hit));
     }
+    let dec = crate::media_referer::lookup_stream_decrypt_with_role(url);
     let (ctype, raw_bytes) = fetch_bytes(url).await?;
-    let (bytes, mime) = crate::media_unwrap::decode_segment_response(url, ctype, raw_bytes, scope.hls_unwrap).await?;
-    let len = bytes.len();
-    let arc = Arc::new(bytes);
-    store_segment_for_scope(scope, segment_scope(), url, mime.clone(), arc.clone(), len);
+    let (bytes, mime) = crate::media_decrypt::decode_and_decrypt_segment_async(url, ctype, raw_bytes, scope.hls_unwrap, dec.as_ref()).await?;
+    let (len, arc) = (bytes.len(), Arc::new(bytes));
+    if dec.as_ref().map_or(0, |(p, _)| p.id) == crate::media_referer::scoped_decrypt_plan_id(url) {
+        store_segment_for_scope(scope, segment_scope(), url, mime.clone(), arc.clone(), len);
+    }
     Ok((Some(mime), arc))
 }
 
