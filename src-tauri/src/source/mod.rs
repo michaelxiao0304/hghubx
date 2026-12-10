@@ -2,7 +2,6 @@
 
 pub(crate) mod account;
 pub(crate) mod auth;
-pub(crate) mod browser;
 pub(crate) mod browser_fetch;
 #[cfg(all(desktop, not(target_env = "ohos")))]
 pub(crate) mod browser_fetch_desktop;
@@ -120,6 +119,7 @@ mod tests {
                         hls: true,
                         mp4: true,
                         subtitles: false,
+                        qualities: false,
                     },
                     posts: false,
                     account: false,

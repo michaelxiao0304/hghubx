@@ -375,7 +375,7 @@ fn apply_redirect_hop(
     hop_cookies_allowed: &mut bool,
     active_cookies: &mut BTreeMap<String, String>,
     active_method: &mut String,
-    active_body: &mut Option<String>,
+    active_body: &mut Option<Vec<u8>>,
     active_headers: &mut HashMap<String, String>,
 ) {
     if origin_string(next) != initial_origin {
@@ -407,7 +407,7 @@ async fn send_host_attempt(
     method_upper: &str,
     target: &url::Url,
     headers: &HashMap<String, String>,
-    body: Option<&str>,
+    body: Option<&[u8]>,
     cookie_header: Option<&str>,
     timeout: Duration,
     public_dns: bool,
@@ -435,7 +435,7 @@ async fn send_host_attempt(
     }
     if let Some(b) = body {
         if matches!(method_upper, "POST" | "PUT" | "DELETE") {
-            req = req.body(b.to_string());
+            req = req.body(b.to_vec());
         }
     }
     req.send().await.map_err(|e| {
@@ -531,7 +531,7 @@ async fn host_http_request_raw(
     method: &str,
     raw_url: &str,
     headers: &HashMap<String, String>,
-    body: Option<&str>,
+    body: Option<&[u8]>,
     allowed_origins: Option<&[String]>,
     cookie_origins: &[String],
     initial_cookies: BTreeMap<String, String>,
@@ -578,7 +578,7 @@ async fn host_http_request_raw(
     };
     let mut collected_cookies = BTreeMap::new();
     let mut active_method = method_upper;
-    let mut active_body = body.map(str::to_owned);
+    let mut active_body = body.map(|b| b.to_vec());
     let mut active_headers = headers.clone();
     let timeout = Duration::from_secs(timeout_secs.clamp(2, 60));
     for hop in 0..=MAX_REDIRECTS {
@@ -740,7 +740,7 @@ pub(crate) async fn host_http_request(
     method: &str,
     raw_url: &str,
     headers: &HashMap<String, String>,
-    body: Option<&str>,
+    body: Option<&[u8]>,
     allowed_origins: Option<&[String]>,
     max_response_bytes: usize,
     timeout_secs: u64,
@@ -765,7 +765,7 @@ pub(crate) async fn host_http_request_with_body_limit(
     method: &str,
     raw_url: &str,
     headers: &HashMap<String, String>,
-    body: Option<&str>,
+    body: Option<&[u8]>,
     allowed_origins: Option<&[String]>,
     max_request_body_bytes: usize,
     max_response_bytes: usize,
@@ -1408,7 +1408,8 @@ fn merge_manual_cookies_for_browser_req(
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return request_cookies;
     };
-    let mut merged = super::clearance::manual_cookies_for_origin(source_id, &parsed, cookie_origins);
+    let mut merged =
+        super::clearance::persisted_cookies_for_origin(source_id, &parsed, cookie_origins);
     if merged.is_empty() {
         return request_cookies;
     }
@@ -1438,11 +1439,13 @@ fn sync_browser_response_clearance(
         return;
     }
     let final_origin = origin_string(&final_url);
-    super::clearance::record_clearance(
+    let _ = super::clearance::record_browser_cookies(
         source_id,
         &final_origin,
         &resp.cookies,
         resp.user_agent.as_deref(),
+        "auto",
+        false,
     );
 }
 
@@ -1501,6 +1504,8 @@ async fn execute_http_with_clearance(
                     wait_ms: 0,
                     render: false,
                     allow_interactive: allow_interactive_browser,
+                    manual_capture: false,
+                    allow_any_https_nav: false,
                     cancel_flag,
                     cancel_notify,
                 };
@@ -1609,6 +1614,8 @@ async fn execute_http_with_clearance(
         wait_ms: 0,
         render: false,
         allow_interactive: allow_interactive_browser,
+        manual_capture: false,
+        allow_any_https_nav: false,
         cancel_flag,
         cancel_notify,
     };
@@ -1629,23 +1636,31 @@ async fn execute_http_with_clearance(
                 .ok()
                 .map(|u| origin_string(&u))
                 .unwrap_or_else(|| origin.clone());
-            let new_cf = bf_resp.cookies.get("cf_clearance").cloned();
+            let new_cf = bf_resp
+                .cookies
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cf_clearance"))
+                .map(|(_, v)| v.clone());
             let same_cf_rejected = prepared.sent_cf_clearance.is_some()
                 && prepared.sent_cf_clearance == new_cf;
             let no_cookie_pass = new_cf.is_none() && bf_resp.ok;
-            super::clearance::record_clearance(
+            let _ = super::clearance::record_browser_cookies(
                 &source_id,
                 &final_origin,
                 &bf_resp.cookies,
                 bf_resp.user_agent.as_deref(),
+                "auto",
+                false,
             );
             if final_origin != origin {
                 if let Some(ua) = bf_resp.user_agent.as_deref() {
-                    super::clearance::record_clearance(
+                    let _ = super::clearance::record_browser_cookies(
                         &source_id,
                         &origin,
                         &BTreeMap::new(),
                         Some(ua),
+                        "auto",
+                        false,
                     );
                 }
             }
@@ -1773,6 +1788,8 @@ fn run_browser_fetch_for_call<'js>(
         wait_ms,
         render,
         allow_interactive,
+        manual_capture: false,
+        allow_any_https_nav: false,
         cancel_flag,
         cancel_notify,
     };
@@ -1817,7 +1834,7 @@ fn parse_fetch_redirect_mode_js(val: &rquickjs::Value<'_>) -> Result<bool, Strin
 struct ParsedFetchRequest {
     url: String,
     method: String,
-    body: Option<String>,
+    body: Option<Vec<u8>>,
     timeout_ms: u64,
     as_base64: bool,
     follow_redirects: bool,
@@ -1830,7 +1847,7 @@ fn parse_fetch_request_js<'js>(
 ) -> rquickjs::Result<Result<ParsedFetchRequest, String>> {
     let mut url = String::new();
     let mut method = "GET".to_string();
-    let mut body: Option<String> = None;
+    let mut body: Option<Vec<u8>> = None;
     let mut timeout_ms: u64 = 10_000;
     let mut as_base64 = false;
     let mut follow_redirects = true;
@@ -1844,7 +1861,31 @@ fn parse_fetch_request_js<'js>(
         if let Some(m) = read_opt_js_string(obj, "method")? {
             method = m;
         }
-        body = read_opt_js_string(obj, "body")?;
+        // 请求体是字节：`body`（字符串）按 UTF-8 编码发送；`bodyB64`
+        //（标准 Base64）设置且非空时优先，按解码后的原始字节发送——
+        // 二进制请求体（如加密信封）不能走字符串通道，否则服务端收
+        // 到的字节会被 UTF-8 编码改写。非法 Base64 直接报错，不静默
+        // 丢弃（此前 `Uint8Array` body 会被读成 `None` 而无声丢掉）。
+        let body_b64 = read_opt_js_string(obj, "bodyB64")?;
+        body = match body_b64.as_deref() {
+            Some(b64) if !b64.is_empty() => {
+                if b64.len() > MAX_REQUEST_BODY_BYTES.div_ceil(3) * 4 {
+                    return Ok(Err(format!(
+                        "SRC_RUNTIME: fetch request body exceeds {} KiB",
+                        MAX_REQUEST_BODY_BYTES / 1024
+                    )));
+                }
+                match B64_STD.decode(b64.as_bytes()) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        return Ok(Err(
+                            "SRC_RUNTIME: fetch bodyB64 is not valid base64".into(),
+                        ))
+                    }
+                }
+            }
+            _ => read_opt_js_string(obj, "body")?.map(|s| s.into_bytes()),
+        };
         if let Some(ms) = read_opt_js_u64(obj, "timeoutMs")? {
             timeout_ms = ms;
         }
@@ -2337,6 +2378,8 @@ fn make_fetch_async_start_fn<'js>(
                         wait_ms: 0,
                         render: false,
                         allow_interactive: allow_interactive_browser,
+                        manual_capture: false,
+                        allow_any_https_nav: false,
                         cancel_flag: Arc::clone(&cancel_flag),
                         cancel_notify: Arc::clone(&cancel_notify),
                     };
@@ -4930,7 +4973,7 @@ mod fetch_base64_tests {
         let mut allow_ck = true;
         let mut active_ck = BTreeMap::from([("sid".into(), "s1".into())]);
         let mut method = "POST".to_string();
-        let mut body = Some("{\"a\":1}".to_string());
+        let mut body = Some(br#"{"a":1}"#.to_vec());
         let mut req_hdrs = HashMap::from([
             ("Authorization".into(), "Bearer sec".into()),
             ("Content-Type".into(), "application/json".into()),

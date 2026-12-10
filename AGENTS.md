@@ -1,8 +1,8 @@
 # HGhubX 工程入口
 
 这份文件给修改仓库的工程师和 coding agent 用。它不是产品说明，也不重复 README。
-用中文沟通，修改和打包前先核对代码及实际运行版本。当前同步基线：上游 main（标准版 3.7.1）、
-`fece7bc40b623dabb43b3edc8ac63f1fe63ad851`（2026-12-09）。当前目录与依赖边界见
+用中文沟通，修改和打包前先核对代码及实际运行版本。当前同步基线：上游 main（标准版 3.8.0）、
+`0519ab5382ccf6b42794cc944ebab3c790a0a08a`（2026-12-11）。当前目录与依赖边界见
 [`docs/architecture.md`](docs/architecture.md)；实际文件以工作区为准，不要凭旧路径猜文件。
 
 ## 合并源仓库的默认要求
@@ -37,6 +37,7 @@
 2. 对应子系统页：责任边界、事实来源、运行时路径、状态转换、失败行为、验证命令。
 3. [`docs/code-standards.md`](docs/code-standards.md)：本仓库的评审规则。
 4. [`docs/lessons.md`](docs/lessons.md)：已经造成过回归、以后必须检查的教训。
+5. [`docs/source-plugins/lessons.md`](docs/source-plugins/lessons.md)：制作、抓取、解析或验收视频源前必查的教训库（排查到新的通用抓取/解析坑须按脱敏格式持续追加）。
 
 只改一个面板、一个缓存或一条播放路径时，仍然先读它所在子系统的整页。不要从
 组件文件名推断契约；以页面列出的 Rust 命令、前端 key 和状态检查为准。
@@ -72,12 +73,12 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
 ### 前端
 
 - `src/editionEntry.ts`、`src/legacyRuntime.ts`、`src/main.tsx`：加载旧版 WebView 垫片，按构建变体挂载标准版或 `src/tv/`（Android TV 版）；标准版由 `main.tsx` 挂载启动门并按需加载 `src/app/AcceptedApp.tsx`，在协议确认后装配 `AppProvider`、视频源引导门（`SourceGate`）、深链/更新监听与自动选线。
-- `src/app/`：`AcceptedApp.tsx` 与 `App.tsx` 负责应用装配、页面栈、桌面/移动布局和全局交互；`DemoSourceBanner.tsx` 展示离线示例源提示条；`shell/` 放窗口控件，`startup/` 放启动门与视频源引导。
+- `src/app/`：`AcceptedApp.tsx` 与 `App.tsx` 负责应用装配、页面栈、桌面/移动布局和全局交互；`DemoSourceBanner.tsx` 展示离线示例源提示条，`SourceImportPrompt.tsx` 负责深链与本地文件导入预览；`shell/` 放窗口控件，`startup/` 放启动门与视频源引导。
 - `src/features/`：按 `account/authors/category/discover/feed/playback/posts/search/settings` 归组页面、
   专属组件与 hooks。Feed 的详情/评论/选集面板、设置页的线路/代理/视频源控件都随功能放置。
 - `src/tv/`：独立 Android TV 版页面、焦点导航、本地片库与播放界面。
 - `src/shared/`：`api`（IPC 与响应类型）、`model`（应用/账号/内容偏好状态）、`network`（自动选线）、
-  `storage`（存储键与协议版本）、`i18n`（界面多语言）、`diagnostics`、`lib`、`ui`（跨功能控件）。
+  `storage`（存储键与协议版本）、`i18n`（界面多语言）、`lan`（跨平台局域网互联状态与同步）、`diagnostics`、`lib`、`ui`（跨功能控件与 `VirtualMediaGrid`）。
 - `src/shared/model/store.tsx` 仍聚合导航、账号与播放偏好；这次目录迁移没有拆 Provider。
   `shared/ui` 可消费 `shared/model`，不是独立的无状态控件库。
 - 依赖以 `app → features/shared`、`features → shared` 为主；现有 `feed/posts → playback`、
@@ -89,12 +90,11 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
 
 - `src-tauri/src/api/`：Tauri 业务 command（全部委托给当前激活的视频源插件，不内置上游 HTTP endpoint），按 `account/feed/video/interact/update/platform/lines` 分文件；GitHub Release 更新检查、版本对比与应用内下载安装位于顶层 `src-tauri/src/updater.rs` 与 `src-tauri/src/updater/`。
 - `src-tauri/src/net/`：`line`（线路状态）、`proxy_env`、`client`（客户端缓存/DNS/GET）、
-  `redact`、`edge`（重试/媒体字节下载，无站点 API 信封）；共享 statics 和测试在 `mod.rs`/`tests.rs`；网络诊断与草稿代理探测位于顶层 `src-tauri/src/net_diag.rs`。
-- `src-tauri/src/media/`：图片、HLS、分片、Range、响应整形和本地媒体协议入口；配套 DNS、预取与统计位于顶层 `media_dns.rs`、`media_prefetch.rs`、`media_stats.rs`。
+  `redact`、`edge`（重试/媒体字节下载，无站点 API 信封）；共享 statics 和测试在 `mod.rs`/`tests.rs`；连接池、网络诊断与草稿代理探测位于顶层 `src-tauri/src/net_pool.rs` 与 `src-tauri/src/net_diag.rs`。
+- `src-tauri/src/media/`：图片、HLS、分片、Range、响应整形和本地媒体协议入口；配套 DNS、预取、Range 流式传输、引用/改写、解包、解密（含 CENC）与统计位于顶层 `media_dns.rs`、`media_prefetch.rs`、`media_range.rs`、`media_referer.rs`、`media_unwrap.rs`、`media_decrypt.rs`、`media_cenc.rs`、`media_stats.rs`。
 - `src-tauri/src/lines/`：`mirror`、`probe` 负责源声明固定线路/镜像发现委托/自定义线路、探测与自动选线；由源插件 `discoverMirrors` 提供镜像，Rust 不内置发布页解析。
-- `src-tauri/src/source/`：QuickJS 视频源插件沙箱、manifest/capabilities、Ed25519 验签、存储、MacCMS/TVBox 站点订阅解析（`subscription.rs`）、跨平台局域网互联与旧版 TV 双向同步（`lan/`、`peer_store.rs`）；顶层 `src-tauri/src/authors.rs` 承载作者目录命令。
-- `src-tauri/src/ios_layout.rs`、`ios_media_http.rs`、`ios_duo_fold.m`、`apple_proxy.rs`、`linux_http.rs`、`linux_webview.rs`、
-  `macos_titlebar.rs`：按 `cfg` 编译的平台壳；Windows/Android/HarmonyOS（`target_env = "ohos"`）的壳逻辑部分在 `lib.rs` 与前端。
+- `src-tauri/src/source/`：QuickJS 视频源插件沙箱、加密原语（`crypto.rs`）、浏览器取页与挑战凭证（`browser_fetch*.rs`、`clearance.rs`）、manifest/capabilities、Ed25519 验签、存储、MacCMS/TVBox 站点订阅解析（`subscription.rs`）、跨平台局域网互联与旧版 TV 双向同步（`lan/`、`peer_store.rs`）；顶层 `src-tauri/src/authors.rs` 与 `src-tauri/src/categories.rs` 分别承载作者目录与分类命令。
+- `src-tauri/src/ios_layout.rs`、`ios_media_http.rs`、`ios_duo_fold.m`、`ios_file_open.m`、`ios_media_session.*`、`ios_browser_fetch.*`、`apple_proxy.rs`、`macos_titlebar.rs`、`macos_browser_fetch.m`、`linux_http.rs`、`linux_webview.rs`、`linux_activation.rs`、`ohos_window.rs`、`ohos_media.rs`、`ohos_haptic.rs`：按 `cfg` 编译的平台壳；Windows/Android/HarmonyOS（`target_env = "ohos"`）的壳逻辑部分在 `lib.rs` 与前端。
 - `src-tauri/src/session.rs`、`cache.rs`、`env.rs`、`proxy.rs`、`logging.rs`、`playback_log.rs`、`network_policy.rs`、`i18n_err.rs`、`i18n_packs/`：
   当前的 state/安全/代理/多语言包与后端语义键基础设施；逻辑上归 `state`，物理上尚未收进目录。
 - `src-tauri/src/lib.rs`：负责插件、状态、窗口、协议、少量宿主命令（`media_http_origin`、`sync_ios_layout`、`set_back_intercept`）、深链分发和 `generate_handler!` wiring。
@@ -112,9 +112,7 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
 4. **播放恢复有上限。** 每个连续故障期最多 4 次 HLS 恢复；只处理 fatal network/media；
    `MANIFEST_LOAD_ERROR`/`MANIFEST_LOAD_TIMEOUT` 用 `loadSource`，其他用 `startLoad(time)`；
    页面被覆盖时不发恢复请求；保留播放时间、倍速和显式暂停意图。
-5. **媒体只走本地路由。** 前端只把 `/img`、`/hls`、`/seg` 交给本地协议；iOS AVFoundation
-   只使用 `media_http_origin()` 启动的 capability loopback；Linux GStreamer 只使用
-   `127.0.0.1:17650`。不得把这些路由扩成通用开放代理或任意路径转发。
+5. **媒体只走本地路由。** 前端只把 `/img`、`/hls`、`/seg` 交给本地协议；iOS AVFoundation 与 HarmonyOS 原生直连媒体只使用 `media_http_origin()` 启动的 capability loopback；Linux GStreamer 只使用 `127.0.0.1:17650`。不得把这些路由扩成通用开放代理或任意路径转发。
 6. **安全模式默认开启。** 外部 URL 要经过 scheme/主机/IP 检查、DNS 固定和逐跳重定向检查；
    禁止 HTTPS 降级和普通内网/回环目标（FakeIP 例外）；不得为新功能放宽 CSP、Origin 白名单或
    `trusted_auth_origin`。
@@ -161,14 +159,15 @@ CI 是验证记录。常规全量校验（`make check`、`pnpm test:smoke`、`ma
     - **词典维护与门禁**：增删改语义键时同步更新统一基准模板 `i18n/packs/zh-CN.json` 及内置官方包
       `i18n/packs/zh-TW.json`、`i18n/packs/en.json`（不留未引用孤儿键；非中文社区包缺词运行期自动回退内置英语 `en`，
       中文变体回退简体中文），并执行 `pnpm check:i18n` 与 `pnpm check:i18n-packs` 核验 1:1 键对齐、占位符与安全护栏。
+16. **除 i18n 外，纯文档修改不跑 CI。** 仅改动文档（`docs/**`、根目录 `*.md`、`.github/pull_request_template.md`）且不涉及 `i18n/**` 或代码/配置的变更，不触发 GitHub Actions CI（`.github/workflows/ci.yml` 与 `.github/workflows/i18n-packs-check.yml` 均经 `paths-ignore` 跳过）；提交前在本地运行轻量的 `node scripts/check-doc-links.mjs` 与 `node scripts/check-shell-purity.mjs` 即可，无需等待或手动触发 CI。涉及 `i18n/**` 的变更仍照常运行 CI 与语言包门禁。
 
 ## 变更协议
 
 1. 先定界并确认改动目标：在对应子系统页确认责任边界和事实来源（不确定的写成“待核实”，不要写进不变量）；若问题可由外部视频源插件或配置单独解决，不得未经询问直接顺带修改 HGhubX 客户端或 Rust 壳代码，须先向维护者说明「只改外部源」与「同时改软件本体」的范围和利弊并获得确认后再改动。
 2. 先决定这是纯移动还是行为变更。纯移动只改路径/import/注册，Tauri 名称和 JSON 不变。
 3. 行为变更先确保能在旧代码上复现验证（新增常驻测试须先经维护者同意，见不变量 11；未获批时记录实测方式并注明「常驻回归待核实」），再做最小修复；同时更新 owning subsystem 页。
-4. 回归补一行 `docs/lessons.md`，并指向实际测试或代码路径；不要编造 issue/PR 编号。
-5. 全量验证默认交由 PR 的 GitHub Actions CI 承担（不变量 13）；本地若执行了定向核验，记录字面输出和退出状态，不把“看过代码”或“已提 PR 待跑”写成“测试通过”。
+4. 客户端与宿主回归补一行 `docs/lessons.md`，并指向实际测试或代码路径；视频源制作、抓取、解析或验收发现的新通用坑，脱敏后补一行 `docs/source-plugins/lessons.md`（不写具体站点名/域名）；均不编造 issue/PR 编号。
+5. 全量验证默认交由 PR 的 GitHub Actions CI 承担（不变量 13；除 `i18n/**` 外纯文档修改免跑 CI，见不变量 16）；本地若执行了定向核验，记录字面输出和退出状态，不把“看过代码”或“已提 PR 待跑”写成“测试通过”。
 6. 一个 PR 只解决一个目标。维护者明确要求发布时，agent 可直接完成版本准备、提交并推送对应 tag（标准版 `v*` / TV 版 `tv-v*`）触发 CI 签名构建与发布；未获明确指令时不得自行打标或发布。
 7. 合并到 `main` 必须每次先获维护者明确授权（未授权只提 PR、跑 CI、汇报，停在待合并状态）；合并到非 `main` 分支前同样先确认目标分支。
 
@@ -283,6 +282,7 @@ Closes #N            <- 仅关联 issue 时保留
   例如，「使用系统字体」下方如需说明，写「开启后使用系统默认界面字体」，不写「停用内置字体回退链」。
 - 日期 `YYYY-MM-DD`；不编造 issue/PR/commit 编号；不确定写「待核实」。
 - `docs/lessons.md` 行格式：`| 日期 | 主题 | 症状 | 根因 | 规则 | 回归测试或来源 |`，
-  来源指向真实测试或代码路径。
+  来源指向真实测试或代码路径；`docs/source-plugins/lessons.md` 行格式：
+  `| 日期 | 主题 | 症状 | 根因 | 规则（抓取/解析必查） | 验证或对应工具 |`，须脱敏且遵守壳净度。
 - 英文只出现在：commit subject、代码标识符、命令与字面输出、CI job 名。
 - 风格规则一律内联模板自包含；历史提交/PR/Release 可能被改写或删除，不得作为格式定义的唯一来源。

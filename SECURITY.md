@@ -31,10 +31,10 @@ HGhubX 仅针对以下最新正式发布渠道提供安全修复：
 
 1. **QuickJS 视频源插件沙箱与导入链路**
    - 沙箱逃逸、越权访问宿主原语、绕过资源配额（内存/栈/超时/响应体积/KV 配额）或绕过 `manifest.network` 请求白名单；
-   - Ed25519 自签验签绕过、分享口令/订阅清单解析异常，以及 TV 局域网推源与配对同步的鉴权或 RFC1918 私网限制绕过。
+   - Ed25519 自签验签绕过、分享口令/订阅清单解析异常，以及跨平台局域网互联 v2 与旧版 TV 推源/配对同步的鉴权或局域网子网限制（`ACTIVE_LAN_SUBNETS`：RFC1918、`192.0.0.0/24` 及本机直连局域网物理子网）绕过。
    - 相关契约见 [源包与宿主接口 v1](docs/source-plugins/host.md) 与 [视频源插件](docs/subsystems/source-plugins.md)。
 2. **本地媒体桥接与 WebView 隔离**
-   - `hg://` 自定义协议、iOS AVFoundation capability loopback、Linux GStreamer `127.0.0.1:17650` loopback 的 `Origin`/`Host`/路由白名单（`/img`、`/hls`、`/seg`）绕过或开放代理风险；
+   - `hg://` 自定义协议、iOS AVFoundation 与 HarmonyOS 原生直连媒体共用的 `media_http_origin()` capability loopback、Linux GStreamer `127.0.0.1:17650` loopback 的 `Origin`/`Host`/路由白名单（`/img`、`/hls`、`/seg`）绕过或开放代理风险；
    - CSP、导航守卫或 Tauri capability 权限边界绕过。
    - 相关契约见 [平台壳](docs/subsystems/platform-shells.md) 与 [代码标准](docs/code-standards.md)。
 3. **网络策略、代理与 DNS 固定**

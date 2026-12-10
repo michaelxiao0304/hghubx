@@ -1,18 +1,29 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api, fmtTime } from "../shared/api/api";
-import { tr, trDynamic, useLocale } from "../shared/i18n";
+import { N_, tr, trDynamic, useLocale } from "../shared/i18n";
 import VideoSurface, { preloadHls, type VideoHandle } from "../features/playback/VideoSurface";
 import { createPlaybackClock, type PlaybackClock } from "../features/playback/playbackClock";
 import { formatNetSpeed, useMediaSpeed } from "../features/playback/BufferingIndicator";
 import { isCurrentPlaybackBufferedSmoothly, preheatHlsStart, rememberAttemptedKey, shouldPreheatNext } from "../features/playback/nextEpisodePreheat";
+import {
+  formatQualitySwitchedMessage,
+  LEGACY_HD_QUALITY_ID,
+  pickFallbackQuality,
+  resolvePreferredStreamUrl,
+  resolveQualityPlan,
+  sanitizePlayQualities,
+  type HlsQualityLevel,
+  type ResolvedQualityOption,
+} from "../features/playback/qualityPolicy";
 import { useContentPreferences } from "../shared/model/contentPreferences";
-import type { Detail } from "../shared/api/types";
+import type { Detail, PlayInfo, PlayQuality } from "../shared/api/types";
 import type { TvContent, TvProgress } from "./model";
 import { focusElement, registerModalElement, useRemoteScope } from "./remote";
-import { TvModal } from "./ui";
+import { TvModal, useTvLanCookieSync } from "./ui";
 import { usePlaybackPreferences } from "./preferences";
 import { detailContent, failureMessage, playStreams, postParts, videoParts, type TvPart, type TvStreams } from "./player/content";
 import { isDemoOfflineSource } from "../shared/lib/demoSource";
+import { formatTvDisplayError, useTvAutoRetryOnCookies, type TvDisplayError } from "./siteAccessError";
 import TvErrorBoundary from "./TvErrorBoundary";
 import TvHandoffModal from "./TvHandoffModal";
 import { useTvActions, useTvSource } from "./TvProvider";
@@ -39,9 +50,19 @@ type Props = {
   onPreferencesChange?: (preferences: { rate: number; quality: Quality }) => void | Promise<void>;
 };
 
-type Prepared = { request: string; content: TvContent; parts: TvPart[]; streams: TvStreams; serial: number; transportEpoch: number };
+type TvPreparedStreams = TvStreams & { qualities?: PlayQuality[] };
+type Prepared = { request: string; content: TvContent; parts: TvPart[]; streams: TvPreparedStreams; serial: number; transportEpoch: number };
 type CachedVideoDetail = { scope: string; attempt: number; transportEpoch: number; content: TvContent; parts: TvPart[] };
 type Clock = { key: string; content: TvContent; part: string; seconds: number; duration: number; ready: boolean };
+
+function extractTvStreams(info: PlayInfo, expectedId: number, expectedPart: string): TvPreparedStreams {
+  const qualities = sanitizePlayQualities(info.qualities);
+  const normalizedInfo: PlayInfo = !info.streams?.main && !info.video_url && !info.streams?.hevc && !info.video_url_hevc && qualities.length > 0
+    ? { ...info, video_url: qualities[0].url }
+    : info;
+  const base = playStreams(normalizedInfo, expectedId, expectedPart);
+  return qualities.length > 0 ? { ...base, qualities } : base;
+}
 
 const PLAYER_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3] as const;
 const SEEK_AUTO_COMMIT_MS = 750;
@@ -210,6 +231,7 @@ export default function PlayerPage({
 }: Props) {
   const { activeSource } = useTvSource();
   const { notifySyncNotice } = useTvActions();
+  const openLanCookieSync = useTvLanCookieSync();
   const preferences = useContentPreferences();
   const { pictureEnhancement } = usePlaybackPreferences();
   const key = `${content.kind}:${content.id}`;
@@ -217,7 +239,9 @@ export default function PlayerPage({
   const [prepared, setPrepared] = useState<Prepared | null>(null);
   const [denied, setDenied] = useState<{ request: string; content: TvContent } | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [error, setError] = useState("");
+  const [errorState, setErrorState] = useState<TvDisplayError | null>(null);
+  const error = errorState?.message ?? "";
+  const errorNeedsSiteAccess = Boolean(errorState?.needsSiteAccess);
   const [fallbackNotice, setFallbackNotice] = useState("");
   const [outroCountdown, setOutroCountdown] = useState<number | null>(null);
   const [saveError, setSaveError] = useState("");
@@ -232,6 +256,9 @@ export default function PlayerPage({
   const [modal, setModal] = useState<"parts" | "options" | "ended" | "handoff" | null>(null);
   const [rate, setRate] = useState(initialRate);
   const [quality, setQuality] = useState<Quality>(initialQuality);
+  const [selectedQualityId, setSelectedQualityId] = useState<string | null>(null);
+  const [hlsLevels, setHlsLevels] = useState<HlsQualityLevel[]>([]);
+  const [failedQualityIds, setFailedQualityIds] = useState<string[]>([]);
   const [foreground, setForeground] = useState(!document.hidden);
   const [favoritePending, setFavoritePending] = useState(false);
   const playerRootRef = useRef<HTMLElement>(null);
@@ -264,7 +291,7 @@ export default function PlayerPage({
   const lastSaved = useRef(0);
   const lastPersistedRef = useRef<{ key: string; part: string; seconds: number; duration: number; flushedPeer: boolean } | null>(null);
   const loadedDetailRef = useRef<CachedVideoDetail | null>(null);
-  const prefetched = useRef(new Map<string, { streams: TvStreams; at: number }>());
+  const prefetched = useRef(new Map<string, { streams: TvPreparedStreams; at: number }>());
   const preheated = useRef(new Set<string>());
   const preheatFlight = useRef<{ key: string; controller: AbortController } | null>(null);
   const cancelPreheat = () => { preheatFlight.current?.controller.abort(); preheatFlight.current = null; };
@@ -273,13 +300,30 @@ export default function PlayerPage({
   const loaded = sourceReady && prepared?.request === request ? prepared : null;
   const item = denied?.request === request ? denied.content : loaded?.content ?? { ...content, title: tr("tv.loadingFromCurrentSource"), cover: "", description: undefined };
   const blocked = preferences.blockReason(item.tags);
-  const mediaSrc = loaded ? (quality === "hevc" ? loaded.streams.hevc || loaded.streams.main : loaded.streams.main) : "";
+  const qualityPlan = useMemo(
+    () => resolveQualityPlan({
+      qualities: loaded?.streams.qualities,
+      mainUrl: loaded?.streams.main,
+      hevcUrl: loaded?.streams.hevc,
+      hlsLevels,
+      preferHevc: quality === "hevc",
+      selectedQualityId,
+      failedQualityIds,
+      legacyLabels: { hd: tr("tv.qualityHevc"), sd: tr("tv.qualityStandard") },
+    }),
+    [loaded?.streams.qualities, loaded?.streams.main, loaded?.streams.hevc, hlsLevels, quality, selectedQualityId, failedQualityIds],
+  );
+  const mediaSrc = loaded ? qualityPlan.url : "";
+  const activeHlsLevel = qualityPlan.hlsLevel;
   const surfaceKey = `${sourceKey}:${key}`;
   const mountedSurfaceKeyRef = useRef("");
   if (blocked || !sourceReady) mountedSurfaceKeyRef.current = "";
   else if (mediaSrc) mountedSurfaceKeyRef.current = surfaceKey;
   const keepSurfaceMounted = !blocked && sourceReady && (Boolean(mediaSrc) || mountedSurfaceKeyRef.current === surfaceKey);
-  const session = loaded ? `${request}:${loaded.serial}:${quality}` : "";
+  const streamSessionKey = loaded
+    ? (qualityPlan.active?.kind === "hls-level" ? "hls" : (qualityPlan.active?.id || quality))
+    : "";
+  const session = loaded ? `${request}:${loaded.serial}:${streamSessionKey}` : "";
   const latest = useRef({ request, session, blocked, onProgress, onMetadata, onBack, onPartChange, onPreferencesChange });
   latest.current = { request, session, blocked, onProgress, onMetadata, onBack, onPartChange, onPreferencesChange };
 
@@ -360,6 +404,7 @@ export default function PlayerPage({
     const pagehide = () => persistRef.current(true);
     const sourceChanged = () => {
       cancelPreheat(); clearSeekTimer(); seekRef.current = null; persistRef.current(true); lastPersistedRef.current = null; transportEpoch.current++; loadedDetailRef.current = null; prefetched.current.clear(); pendingNotice.current = ""; setPrepared(null); setDenied(null);
+      setHlsLevels([]); setFailedQualityIds([]);
       setFallbackNotice(""); setOutroCountdown(null); setPlaying(false); setWaiting(true); setModal(null); setSeek(null); setControls(true);
     };
     document.addEventListener("visibilitychange", visibility);
@@ -392,7 +437,8 @@ export default function PlayerPage({
     const transport = transportEpoch.current;
     const current = () => alive && mounted.current && latest.current.request === request && transport === transportEpoch.current;
     clearSeekTimer(); seekRef.current = null;
-    setError(""); setFallbackNotice(pendingNotice.current); pendingNotice.current = ""; setOutroCountdown(null); setWaiting(true); setPlaying(false); setSeek(null); setModal(null); setControls(true);
+    setErrorState(null); setFallbackNotice(pendingNotice.current); pendingNotice.current = ""; setOutroCountdown(null); setWaiting(true); setPlaying(false); setSeek(null); setModal(null); setControls(true);
+    setHlsLevels([]); setFailedQualityIds([]);
     persistRef.current(true);
     if (clock.current.key !== key || clock.current.part !== part) {
       clock.current = { key, content, part, seconds: 0, duration: 0, ready: false };
@@ -406,7 +452,7 @@ export default function PlayerPage({
     void (async () => {
       let resolved: TvContent;
       let parts: TvPart[];
-      let streams: TvStreams;
+      let streams: TvPreparedStreams;
       if (content.kind === "video") {
         const detailScope = `${sourceKey}:${key}:${preferences.revision}`;
         const cachedDetail = loadedDetailRef.current;
@@ -437,7 +483,7 @@ export default function PlayerPage({
         }
         const cacheKey = `${sourceKey}:${key}:${preferences.revision}:${part}`;
         const cached = prefetched.current.get(cacheKey);
-        streams = cached && Date.now() - cached.at < 120000 ? cached.streams : playStreams(await api.play(content.id, Number(part)), content.id, part);
+        streams = cached && Date.now() - cached.at < 120000 ? cached.streams : extractTvStreams(await api.play(content.id, Number(part)), content.id, part);
         prefetched.current.delete(cacheKey);
       } else {
         const value = await api.post(content.id);
@@ -459,7 +505,7 @@ export default function PlayerPage({
       clock.current.content = resolved;
       setPrepared({ request, content: resolved, parts, streams, serial: ++serial.current, transportEpoch: transport });
     })().catch(cause => {
-      if (current()) { setError(cleanFailure(cause, tr("tv.failedToLoadStreamUrlPlease"))); setWaiting(false); }
+      if (current()) { setErrorState(formatTvDisplayError(cause, N_("tv.failedToLoadStreamUrlPlease"))); setWaiting(false); }
     });
     return () => { alive = false; };
   }, [request]);
@@ -478,7 +524,7 @@ export default function PlayerPage({
       void api.play(content.id, Number(next.id)).then(info => {
         if (!alive || !currentSession(session) || document.hidden) return;
         prefetched.current.clear();
-        prefetched.current.set(cacheKey, { streams: playStreams(info, content.id, next.id), at: Date.now() });
+        prefetched.current.set(cacheKey, { streams: extractTvStreams(info, content.id, next.id), at: Date.now() });
       }).catch(() => { /* The current episode is unaffected; selecting next retries normally. */ });
     }, 3500);
     return () => { alive = false; window.clearTimeout(timer); };
@@ -505,11 +551,12 @@ export default function PlayerPage({
 
   useEffect(() => {
     if (!error || blocked) return;
+    const targetFocus = errorNeedsSiteAccess && openLanCookieSync ? "player:sync-cookies" : "player:retry";
     const frame = window.requestAnimationFrame(() => {
-      focusElement(document.querySelector<HTMLButtonElement>('[data-tv-focus="player:retry"]'));
+      focusElement(document.querySelector<HTMLButtonElement>(`[data-tv-focus="${targetFocus}"]`));
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [error, blocked]);
+  }, [error, errorNeedsSiteAccess, openLanCookieSync, blocked]);
 
   const outroActive = outroCountdown !== null && outroCountdown > 0 && !error;
   useEffect(() => {
@@ -567,7 +614,7 @@ export default function PlayerPage({
         else if (target < duration - skipOutroSecs - 1 && outroSkippedSession.current === session) outroSkippedSession.current = "";
       }
       clock.current.seconds = target; seekRef.current = null; playbackClock.publish(target); setSeek(null); persist(true); interact();
-    } catch { setError(tr("tv.seekFailedPleaseRetry")); }
+    } catch { setErrorState({ message: tr("tv.seekFailedPleaseRetry"), needsSiteAccess: false }); }
   };
   const commitSeekRef = useRef(commitSeek); commitSeekRef.current = commitSeek;
   const handleProgressFocus = useCallback(() => {
@@ -604,6 +651,11 @@ export default function PlayerPage({
     }, SEEK_AUTO_COMMIT_MS);
   };
   const retryPlayback = () => { prefetched.current.clear(); persist(true); setAttempt(value => value + 1); interact(); };
+  useTvAutoRetryOnCookies({
+    enabled: Boolean(error) && !blocked,
+    activeSourceId: activeSource?.id ?? null,
+    onRetry: retryPlayback,
+  });
   const replay = () => {
     clock.current.seconds = 0; pendingRestore.current = 0; wanted.current = true;
     outroSkippedSession.current = ""; setOutroCountdown(null);
@@ -661,6 +713,8 @@ export default function PlayerPage({
   };
   const changeQuality = (next: Quality) => {
     if (next === quality || next === "hevc" && !loaded?.streams.hevc) return;
+    setSelectedQualityId(null);
+    setFailedQualityIds([]);
     const nextSrc = loaded ? (next === "hevc" ? loaded.streams.hevc || loaded.streams.main : loaded.streams.main) : "";
     if (nextSrc && nextSrc === mediaSrc) {
       setQuality(next);
@@ -668,8 +722,32 @@ export default function PlayerPage({
       return;
     }
     persist(true); pendingRestore.current = clock.current.seconds; restoredSession.current = ""; pendingNotice.current = "";
-    setError(""); setFallbackNotice(""); setOutroCountdown(null); setPlaying(false); setWaiting(true); setQuality(next);
+    setErrorState(null); setFallbackNotice(""); setOutroCountdown(null); setPlaying(false); setWaiting(true); setQuality(next);
     persistPreferences({ rate, quality: next });
+  };
+  const selectQualityOption = (option: ResolvedQualityOption) => {
+    if (!loaded || option.id === qualityPlan.active?.id) return;
+    setFailedQualityIds(prev => (prev.includes(option.id) ? prev.filter(id => id !== option.id) : prev));
+    if (qualityPlan.mode === "legacy") {
+      changeQuality(option.id === LEGACY_HD_QUALITY_ID ? "hevc" : "main");
+      return;
+    }
+    const notice = formatQualitySwitchedMessage(option, qualityPlan.mode);
+    if (option.kind === "hls-level") {
+      setErrorState(null);
+      setSelectedQualityId(option.id);
+      setFallbackNotice(notice);
+      return;
+    }
+    const nextSrc = option.url || "";
+    if (nextSrc && nextSrc === mediaSrc) {
+      setSelectedQualityId(option.id);
+      setFallbackNotice(notice);
+      return;
+    }
+    persist(true); pendingRestore.current = clock.current.seconds; restoredSession.current = ""; pendingNotice.current = "";
+    setErrorState(null); setFallbackNotice(notice); setOutroCountdown(null); setPlaying(false); setWaiting(true);
+    setSelectedQualityId(option.id);
   };
   const changeRate = (next: number) => {
     setRate(next); video.current?.rate(next); persistPreferences({ rate: next, quality });
@@ -735,7 +813,9 @@ export default function PlayerPage({
 
   const partLabel = loaded?.parts.find(candidate => candidate.id === part)?.label || (content.kind === "post" ? tr("posts.videoParts") : tr("common.ep", part));
   const nextExists = loaded ? loaded.parts.findIndex(candidate => candidate.id === part) < loaded.parts.length - 1 : false;
-  const hevcActive = Boolean(loaded?.streams.hevc && quality === "hevc");
+  const hasDynamicQualities = qualityPlan.mode === "declared" || qualityPlan.mode === "hls";
+  const hevcActive = Boolean(!hasDynamicQualities && loaded?.streams.hevc && quality === "hevc");
+  const qualityBadgeLabel = hasDynamicQualities ? (qualityPlan.active?.label || "") : (hevcActive ? "HEVC" : "");
   const hasSkipBadge = content.kind === "video" && (skipIntroSecs > 0 || (autoNext && nextExists && skipOutroSecs > 0));
 
   const enhancementProp = useMemo(
@@ -767,6 +847,8 @@ export default function PlayerPage({
             initialStartTime={initialStartTime}
             initialStartKey={session}
             measurementKey={session}
+            hlsLevel={activeHlsLevel}
+            onHlsLevelsChange={setHlsLevels}
             pictureEnhancement={enhancementProp}
             diagnosticContext={diagnosticContextProp}
             className="tv-player-surface"
@@ -793,7 +875,15 @@ export default function PlayerPage({
               if (playing && !waiting && !error && !blocked && foreground && content.kind === "video" && loaded && isCurrentPlaybackBufferedSmoothly() && shouldPreheatNext(value, clock.current.duration)) {
                 const nextPart = loaded.parts[loaded.parts.findIndex(candidate => candidate.id === part) + 1];
                 const cached = nextPart ? prefetched.current.get(`${sourceKey}:${key}:${preferences.revision}:${nextPart.id}`) : undefined;
-                const nextUrl = cached ? (quality === "hevc" ? cached.streams.hevc || cached.streams.main : cached.streams.main) : "";
+                const nextUrl = cached
+                  ? resolvePreferredStreamUrl({
+                      qualities: cached.streams.qualities,
+                      mainUrl: cached.streams.main,
+                      hevcUrl: cached.streams.hevc,
+                      preferHevc: quality === "hevc",
+                      selectedQualityId,
+                    })
+                  : "";
                 const preheatKey = nextPart && nextUrl ? `${session}:${nextPart.id}:${nextUrl}` : "";
                 if (typeof AbortController === "function" && preheatKey && !preheated.current.has(preheatKey) && preheatFlight.current?.key !== preheatKey) {
                   cancelPreheat();
@@ -806,20 +896,34 @@ export default function PlayerPage({
                 }
               }
             }}
-            onPlaying={() => { if (currentSession(session)) { setPlaying(true); setWaiting(false); setError(""); } }}
+            onPlaying={() => { if (currentSession(session)) { setPlaying(true); setWaiting(false); setErrorState(null); } }}
             onPause={() => { if (currentSession(session)) { setOutroCountdown(null); setPlaying(false); playbackClock.publish(clock.current.seconds); setControls(true); persist(true); } }}
             onWaiting={() => { if (currentSession(session)) { setWaiting(true); playbackClock.publish(clock.current.seconds); setControls(true); } }}
             onEnded={() => onEnded(session)}
             onError={message => {
               if (!currentSession(session)) return;
-              if (quality === "hevc" && loaded?.streams.hevc && loaded.streams.main && loaded.streams.hevc !== loaded.streams.main) {
-                persist(true); pendingRestore.current = clock.current.seconds; restoredSession.current = "";
-                setError(""); setPlaying(false); setWaiting(true); setQuality("main");
-                setFallbackNotice(tr("tv.hevcHdUnavailableSwitchedBackTo"));
-                persistPreferences({ rate, quality: "main" });
+              const fallback = pickFallbackQuality(qualityPlan, failedQualityIds, { useTvLegacyMessage: true });
+              if (fallback) {
+                setFailedQualityIds(prev => (prev.includes(fallback.failed.id) ? prev : [...prev, fallback.failed.id]));
+                if (qualityPlan.mode === "legacy") {
+                  persist(true); pendingRestore.current = clock.current.seconds; restoredSession.current = "";
+                  setErrorState(null); setPlaying(false); setWaiting(true); setQuality("main"); setSelectedQualityId(null);
+                  setFallbackNotice(fallback.message);
+                  persistPreferences({ rate, quality: "main" });
+                } else if (fallback.fallback.kind === "hls-level") {
+                  setErrorState(null);
+                  setSelectedQualityId(fallback.fallback.id);
+                  setFallbackNotice(fallback.message);
+                  video.current?.retry();
+                } else {
+                  persist(true); pendingRestore.current = clock.current.seconds; restoredSession.current = "";
+                  setErrorState(null); setPlaying(false); setWaiting(true);
+                  setSelectedQualityId(fallback.fallback.id);
+                  setFallbackNotice(fallback.message);
+                }
                 return;
               }
-              setFallbackNotice(""); setError(trDynamic(message)); setWaiting(false); setPlaying(false); setControls(false);
+              setFallbackNotice(""); setErrorState(formatTvDisplayError(message, N_("tv.failedToLoadStreamUrlPlease"))); setWaiting(false); setPlaying(false); setControls(false);
             }}
             onClick={showControls}
           />
@@ -859,11 +963,21 @@ export default function PlayerPage({
             <div className="tv-player-message" role="alert">
               <h2>{tr("tv.playbackInterrupted")}</h2>
               <p>{error}</p>
-              <div data-tv-region="player-error">
-                <button data-tv-focus="player:retry" onClick={retryPlayback}>
+              <div className="tv-player-error-actions" data-tv-region="player-error">
+                {errorNeedsSiteAccess && openLanCookieSync && (
+                  <button
+                    type="button"
+                    className="tv-primary"
+                    data-tv-focus="player:sync-cookies"
+                    onClick={openLanCookieSync}
+                  >
+                    {tr("tv.syncCookiesFromPhoneOrPc")}
+                  </button>
+                )}
+                <button type="button" data-tv-focus="player:retry" onClick={retryPlayback}>
                   {content.kind === "post" ? tr("tv.retrySegment") : tr("tv.retryEpisode")}
                 </button>
-                <button data-tv-focus="player:error-back" onClick={exit}>
+                <button type="button" data-tv-focus="player:error-back" onClick={exit}>
                   {tr("tv.backToDetails")}
                 </button>
               </div>
@@ -873,10 +987,10 @@ export default function PlayerPage({
             <div className="tv-player-heading">
               <h1>{item.title}</h1>
               <span>{partLabel}</span>
-              {(rate !== 1 || hevcActive || hasSkipBadge) && (
+              {(rate !== 1 || qualityBadgeLabel || hasSkipBadge) && (
                 <div className="tv-player-status-badges">
                   {rate !== 1 && <span className="tv-player-badge">{rate}×</span>}
-                  {hevcActive && <span className="tv-player-badge">HEVC</span>}
+                  {qualityBadgeLabel && <span className="tv-player-badge">{qualityBadgeLabel}</span>}
                   {hasSkipBadge && (
                     <span className="tv-player-skip-pill">
                       {skipIntroSecs > 0 && autoNext && nextExists && skipOutroSecs > 0
@@ -969,12 +1083,27 @@ export default function PlayerPage({
           </div>
           <h3 id="player-quality-heading">{tr("tv.quality")}</h3>
           <div data-tv-region="player-quality" role="group" aria-labelledby="player-quality-heading" className="tv-player-options-row">
-            <button data-tv-focus="player:quality:main" aria-pressed={quality === "main"} onClick={() => changeQuality("main")}>
-              {tr("tv.qualityStandard")}
-            </button>
-            <button data-tv-focus="player:quality:hevc" disabled={!loaded?.streams.hevc} aria-pressed={quality === "hevc"} onClick={() => changeQuality("hevc")}>
-              {tr("tv.qualityHevc")}
-            </button>
+            {hasDynamicQualities ? (
+              qualityPlan.options.map(option => (
+                <button
+                  key={option.id}
+                  data-tv-focus={`player:quality:${option.id}`}
+                  aria-pressed={qualityPlan.active?.id === option.id}
+                  onClick={() => selectQualityOption(option)}
+                >
+                  {option.badge ? `${option.label} · ${option.badge}` : option.label}
+                </button>
+              ))
+            ) : (
+              <>
+                <button data-tv-focus="player:quality:main" aria-pressed={quality === "main"} onClick={() => changeQuality("main")}>
+                  {tr("tv.qualityStandard")}
+                </button>
+                <button data-tv-focus="player:quality:hevc" disabled={!loaded?.streams.hevc} aria-pressed={quality === "hevc"} onClick={() => changeQuality("hevc")}>
+                  {tr("tv.qualityHevc")}
+                </button>
+              </>
+            )}
           </div>
           <div data-tv-region="player-options-actions" className="tv-player-options-row">
             <button data-tv-focus="player:favorite" aria-pressed={favorite} disabled={!loaded || favoritePending} onClick={() => void toggleFavorite()}>

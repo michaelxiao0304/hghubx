@@ -833,18 +833,45 @@ function buildCryptoHost() {
   });
 }
 
+const MAX_REQUEST_BODY_BYTES = 256 * 1024;
+
+function resolveFetchRequestBody(req, method) {
+  let rawBytes = null;
+  if (typeof req?.bodyB64 === "string" && req.bodyB64.length > 0) {
+    const b64 = req.bodyB64;
+    const maxB64 = Math.ceil(MAX_REQUEST_BODY_BYTES / 3) * 4;
+    if (b64.length > maxB64) {
+      throw new Error(`SRC_RUNTIME: fetch request body exceeds ${MAX_REQUEST_BODY_BYTES / 1024} KiB`);
+    }
+    if (b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) {
+      throw new Error("SRC_RUNTIME: fetch bodyB64 is not valid base64");
+    }
+    rawBytes = Buffer.from(b64, "base64");
+  } else if (typeof req?.body === "string") {
+    rawBytes = Buffer.from(req.body, "utf8");
+  } else if (req?.body != null && typeof req.body !== "object") {
+    rawBytes = Buffer.from(String(req.body), "utf8");
+  }
+  if (rawBytes && rawBytes.length > MAX_REQUEST_BODY_BYTES) {
+    throw new Error(`SRC_RUNTIME: fetch request body exceeds ${MAX_REQUEST_BODY_BYTES / 1024} KiB`);
+  }
+  return ["POST", "PUT", "DELETE"].includes(method) && rawBytes ? rawBytes : undefined;
+}
+
 function syncFetchWorker(req, allowedOrigins) {
   const url = String(req?.url || "");
   if (!originAllowed(url, allowedOrigins)) {
     throw new Error(`ORIGIN_NOT_ALLOWED: ${url}（必须在 manifest.network.origins 中声明，mediaOrigins 不计入）`);
   }
+  const method = String(req.method || "GET").toUpperCase();
+  const bodyBuf = resolveFetchRequestBody(req, method);
   const timeoutMs = Math.min(20000, Math.max(2000, Number(req.timeoutMs) || 10000));
   const payload = JSON.stringify({
     url,
-    method: String(req.method || "GET").toUpperCase(),
+    method,
     headers: req.headers || {},
     cookies: req.cookies ?? null,
-    body: req.body ?? null,
+    bodyB64: bodyBuf ? bodyBuf.toString("base64") : null,
     redirect: req.redirect === "manual" ? "manual" : "follow",
     responseType: req.responseType === "base64" ? "base64" : "text",
     timeoutMs,
@@ -863,7 +890,7 @@ function syncFetchWorker(req, allowedOrigins) {
       const r = await fetch(req.url, {
         method: req.method,
         headers,
-        body: ["POST","PUT","DELETE"].includes(req.method) && req.body != null ? String(req.body) : undefined,
+        body: req.bodyB64 != null ? Buffer.from(req.bodyB64, "base64") : undefined,
         redirect: req.redirect,
         signal: ctrl.signal,
       });
@@ -970,10 +997,11 @@ function createStrictSandbox(pkg, entryLabel, storageMap, stats) {
         headers.Cookie = Object.entries(req.cookies).filter(([, v]) => v != null && v !== "").map(([k, v]) => `${k}=${v}`).join("; ");
       }
       const method = String(req.method || "GET").toUpperCase();
+      const body = resolveFetchRequestBody(req, method);
       const res = await fetch(url, {
         method,
         headers,
-        body: ["POST", "PUT", "DELETE"].includes(method) && req.body != null ? String(req.body) : undefined,
+        body,
         redirect: req.redirect === "manual" ? "manual" : "follow",
         signal: ctrl.signal,
       });
@@ -1142,10 +1170,272 @@ async function fetchMediaWithRefererFallback(url, headers, customReferer, defaul
   return res;
 }
 
+function isInlineM3u8(value) {
+  return typeof value === "string" && value.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
+}
+
+function resolveMediaUri(uri, baseUrl) {
+  const raw = String(uri || "").trim();
+  if (!raw) return "";
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (!baseUrl) return "";
+  try {
+    return new URL(raw, baseUrl).toString();
+  } catch {
+    return "";
+  }
+}
+
+function validateInlinePlaylists(raw, label = "playback()") {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new VerifyError(
+      `${label} 的 inlinePlaylists 必须是键值对象`,
+      "inlinePlaylists 应为 Record<string, string>，键为安全子清单名，值为以 #EXTM3U 开头的文本",
+    );
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > 16) {
+    throw new VerifyError(
+      `${label} 的 inlinePlaylists 超过 16 项上限（实际 ${entries.length} 项）`,
+      "将 inlinePlaylists 控制在 16 项以内",
+    );
+  }
+  let totalBytes = 0;
+  const out = {};
+  for (const [key, val] of entries) {
+    if (!key || key.length > 64 || key === "." || key === ".." || !/^[A-Za-z0-9._-]+$/.test(key)) {
+      throw new VerifyError(
+        `${label} 的 inlinePlaylists 键名非法：${JSON.stringify(key)}`,
+        "inlinePlaylists 键名仅允许 1~64 位 [A-Za-z0-9._-]（且不能为 . 或 ..）",
+      );
+    }
+    if (!isInlineM3u8(val)) {
+      throw new VerifyError(
+        `${label} 的 inlinePlaylists[${JSON.stringify(key)}] 必须是以 #EXTM3U 开头的字符串`,
+        "确保每个内联子清单均以 #EXTM3U 开头",
+      );
+    }
+    const bytes = Buffer.byteLength(val, "utf8");
+    if (bytes > 512 * 1024) {
+      throw new VerifyError(
+        `${label} 的 inlinePlaylists[${JSON.stringify(key)}] 超过 512 KiB 上限（${bytes} B）`,
+        "控制单份内联子清单体积不超过 512 KiB",
+      );
+    }
+    totalBytes += bytes;
+    if (totalBytes > 2 * 1024 * 1024) {
+      throw new VerifyError(
+        `${label} 的 inlinePlaylists 总计体积超过 2 MiB 上限`,
+        "控制所有内联子清单总大小不超过 2 MiB",
+      );
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function validatePlaybackQualities(raw, label = "playback()") {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new VerifyError(
+      `${label} 的 qualities 必须是数组`,
+      "qualities 应为画质对象数组（最多 16 项）",
+    );
+  }
+  if (raw.length > 16) {
+    throw new VerifyError(
+      `${label} 的 qualities 超过 16 项上限（实际 ${raw.length} 项）`,
+      "将 qualities 控制在 16 项以内",
+    );
+  }
+  const seenIds = new Set();
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    const path = `${label}.qualities[${i}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new VerifyError(`${path} 必须是对象`, "检查 qualities 每项结构");
+    }
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || id.length > 48 || !/^[A-Za-z0-9._-]+$/.test(id)) {
+      throw new VerifyError(
+        `${path}.id 非法：${JSON.stringify(item.id)}`,
+        "qualities[].id 须为 1~48 位 [A-Za-z0-9._-] 且在列表内唯一",
+      );
+    }
+    if (seenIds.has(id)) {
+      throw new VerifyError(
+        `${path}.id 重复：${JSON.stringify(id)}`,
+        "确保 qualities 中每项 id 唯一",
+      );
+    }
+    seenIds.add(id);
+    const qLabel = typeof item.label === "string" ? item.label.trim() : "";
+    if (!qLabel || [...qLabel].length > 32 || /[<>]/.test(qLabel) || /\p{Cc}/u.test(qLabel)) {
+      throw new VerifyError(
+        `${path}.label 非法：${JSON.stringify(item.label)}`,
+        "qualities[].label 须为 1~32 字符且不含 <> 或控制字符",
+      );
+    }
+    if (item.badge !== undefined && item.badge !== null) {
+      const badge = typeof item.badge === "string" ? item.badge.trim() : "";
+      if (!badge || [...badge].length > 16 || /[<>]/.test(badge) || /\p{Cc}/u.test(badge)) {
+        throw new VerifyError(
+          `${path}.badge 非法：${JSON.stringify(item.badge)}`,
+          "qualities[].badge 若提供须为 1~16 字符且不含 <> 或控制字符",
+        );
+      }
+    }
+    for (const boolKey of ["isAuto", "default"]) {
+      if (item[boolKey] !== undefined && typeof item[boolKey] !== "boolean") {
+        throw new VerifyError(`${path}.${boolKey} 必须是布尔值`, `修正 ${path}.${boolKey} 类型`);
+      }
+    }
+    for (const numKey of ["width", "height", "bandwidth"]) {
+      if (item[numKey] !== undefined && (typeof item[numKey] !== "number" || !Number.isFinite(item[numKey]) || item[numKey] <= 0)) {
+        throw new VerifyError(`${path}.${numKey} 必须是正数`, `修正 ${path}.${numKey} 数值`);
+      }
+    }
+    const url = typeof item.url === "string" ? item.url.trim() : "";
+    if (url) {
+      if (/^\/(hls|seg|img)\b/i.test(url) || /^hg-inline:\/\//i.test(url)) {
+        throw new VerifyError(
+          `${path}.url 不得包含本地代理或 hg-inline:// 前缀`,
+          "直接返回上游原始 https:// 地址或使用 playlist 字段",
+        );
+      }
+      if (!/^https:\/\//i.test(url)) {
+        throw new VerifyError(
+          `${path}.url 必须是有效的 https:// 地址：${JSON.stringify(url)}`,
+          "确保 qualities[].url 使用上游 https:// 地址",
+        );
+      }
+    }
+    const hasPl = item.playlist !== undefined && item.playlist !== null;
+    if (hasPl) {
+      if (!isInlineM3u8(item.playlist) || Buffer.byteLength(item.playlist, "utf8") > 1024 * 1024) {
+        throw new VerifyError(
+          `${path}.playlist 必须是以 #EXTM3U 开头且不超过 1 MiB 的字符串`,
+          "检查 qualities[].playlist 格式与体积",
+        );
+      }
+      if (item.playlistBaseUrl !== undefined && item.playlistBaseUrl !== null) {
+        const base = typeof item.playlistBaseUrl === "string" ? item.playlistBaseUrl.trim() : "";
+        if (!/^https:\/\//i.test(base)) {
+          throw new VerifyError(
+            `${path}.playlistBaseUrl 必须是有效的 https:// 地址`,
+            "确保 playlistBaseUrl 为上游 https:// 基址",
+          );
+        }
+      }
+    }
+    if (!url && !hasPl) {
+      throw new VerifyError(
+        `${path} 缺少有效的 url 或内联 playlist`,
+        "每个画质条目必须至少提供 url 或 playlist",
+      );
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function validatePlaybackPayload(manifest, pb, label = "playback()") {
+  if (
+    manifest.capabilities?.playback?.qualities !== undefined &&
+    typeof manifest.capabilities.playback.qualities !== "boolean"
+  ) {
+    throw new VerifyError(
+      "manifest.capabilities.playback.qualities 必须是布尔值",
+      "将 manifest.capabilities.playback.qualities 设为 true 或 false",
+    );
+  }
+  validateInlinePlaylists(pb?.inlinePlaylists, label);
+  if (pb?.playlistHevc !== undefined && pb?.playlistHevc !== null) {
+    if (!isInlineM3u8(pb.playlistHevc) || Buffer.byteLength(pb.playlistHevc, "utf8") > 1024 * 1024) {
+      throw new VerifyError(
+        `${label} 的 playlistHevc 必须是以 #EXTM3U 开头且不超过 1 MiB 的字符串`,
+        "检查 playlistHevc 格式与体积",
+      );
+    }
+  }
+  const qualities = validatePlaybackQualities(pb?.qualities, label);
+  const directUrls = [
+    pb?.video_url,
+    pb?.streams?.main,
+    pb?.video_url_hevc,
+    pb?.streams?.hevc,
+    pb?.streams?.preview,
+  ].filter((u) => typeof u === "string" && u.trim());
+  for (const u of directUrls) {
+    if (/^\/(hls|seg|img)\b/i.test(u.trim()) || /^hg-inline:\/\//i.test(u.trim())) {
+      throw new VerifyError(
+        `${label} 不得返回客户端本地媒体代理前缀（/hls、/seg、/img 或 hg-inline://）`,
+        "直接返回上游原始 https:// 播放地址",
+      );
+    }
+  }
+  const playUrl = pb?.video_url || pb?.streams?.main || pb?.video_url_hevc || pb?.streams?.hevc || "";
+  const hasInline = isInlineM3u8(pb?.playlist) || isInlineM3u8(pb?.playlistHevc);
+  const hasPlayableQuality = qualities.length > 0;
+  if (!hasInline && !hasPlayableQuality && !/^https:\/\//i.test(playUrl)) {
+    throw new VerifyError(
+      `${label} 未返回有效的 https:// 地址、qualities 或内联 playlist：${JSON.stringify(playUrl)}`,
+      "核对 playback() 请求路径与返回字段（video_url、streams.main、qualities 或 playlist）",
+    );
+  }
+  assertPlaybackFormatMatchesCapabilities(manifest, pb, label);
+}
+
+function collectHttpUrlsFromPlaylistText(text, baseUrl, onUrl) {
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith("#")) {
+      const m = line.match(/URI="([^"]+)"/i);
+      if (m && !/^hg-inline:\/\//i.test(m[1])) {
+        const resolved = resolveMediaUri(m[1], baseUrl);
+        if (/^https?:\/\//i.test(resolved)) onUrl(resolved);
+      }
+      continue;
+    }
+    const resolved = resolveMediaUri(line, baseUrl);
+    if (/^https?:\/\//i.test(resolved)) onUrl(resolved);
+  }
+}
+
 async function probeMedia(manifest, playInfo) {
-  const playUrl = playInfo?.video_url || playInfo?.streams?.main || playInfo?.video_url_hevc || playInfo?.streams?.hevc || "";
-  const inlinePlaylist = typeof playInfo?.playlist === "string" ? playInfo.playlist.trim() : "";
-  const isMp4 = !inlinePlaylist && !/\.m3u8(\?|$)/i.test(playUrl) && Boolean(manifest.capabilities?.playback?.mp4);
+  const inlineMap = validateInlinePlaylists(playInfo?.inlinePlaylists, "playback()");
+  const qualities = Array.isArray(playInfo?.qualities) ? playInfo.qualities : [];
+  const pickedQuality = qualities.find((q) => q?.default === true)
+    || qualities.find((q) => q?.isAuto === true)
+    || qualities[0]
+    || null;
+
+  let playUrl = playInfo?.video_url || playInfo?.streams?.main || "";
+  let inlinePlaylist = isInlineM3u8(playInfo?.playlist) ? playInfo.playlist.trim() : "";
+  let mediaUrl = playInfo?.playlistBaseUrl || playUrl;
+  if (!inlinePlaylist && !playUrl && pickedQuality) {
+    if (isInlineM3u8(pickedQuality.playlist)) {
+      inlinePlaylist = pickedQuality.playlist.trim();
+      mediaUrl = pickedQuality.playlistBaseUrl || pickedQuality.url || playInfo?.playlistBaseUrl || "";
+    } else if (pickedQuality.url) {
+      playUrl = pickedQuality.url;
+      mediaUrl = playUrl;
+    }
+  }
+  if (!inlinePlaylist && !playUrl) {
+    if (isInlineM3u8(playInfo?.playlistHevc)) {
+      inlinePlaylist = playInfo.playlistHevc.trim();
+      mediaUrl = playInfo?.playlistBaseUrl || "";
+    } else {
+      playUrl = playInfo?.video_url_hevc || playInfo?.streams?.hevc || "";
+      mediaUrl = playUrl;
+    }
+  }
+
+  let isMp4 = !inlinePlaylist && !/\.m3u8(\?|$)/i.test(playUrl) && Boolean(manifest.capabilities?.playback?.mp4);
   const defaultOrigin = (manifest.network?.origins || []).find((o) => !o.includes("*")) || "";
   const headers = playInfo?.headers || {};
   const customReferer = Boolean(headers.Referer);
@@ -1160,21 +1450,37 @@ async function probeMedia(manifest, playInfo) {
   const doFetch = (u, extra = {}) =>
     fetchMediaWithRefererFallback(u, { ...reqHeaders, ...extra }, customReferer, defaultOrigin);
 
+  // Track origins across all declared qualities and inline child playlists so mediaOrigins coverage is complete.
+  for (const q of qualities) {
+    if (q?.url) track(q.url);
+    if (isInlineM3u8(q?.playlist)) {
+      collectHttpUrlsFromPlaylistText(q.playlist, q.playlistBaseUrl || playInfo?.playlistBaseUrl || "", track);
+    }
+  }
+  for (const childText of Object.values(inlineMap)) {
+    collectHttpUrlsFromPlaylistText(childText, playInfo?.playlistBaseUrl || "", track);
+  }
+
   if (isMp4) {
     track(playUrl);
     const r = await doFetch(playUrl, { Range: "bytes=0-1023" });
     track(r.url);
     const buf = Buffer.from(await r.arrayBuffer());
-    return {
-      ok: (r.status === 200 || r.status === 206) && buf.length > 0,
-      stage: "mp4",
-      status: r.status,
-      bytes: buf.length,
-      unlisted: unlisted(),
-    };
+    const headText = buf.toString("utf8");
+    if ((r.status === 200 || r.status === 206) && headText.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+      isMp4 = false;
+    } else {
+      return {
+        ok: (r.status === 200 || r.status === 206) && buf.length > 0,
+        stage: "mp4",
+        status: r.status,
+        bytes: buf.length,
+        qualitiesCount: qualities.length,
+        unlisted: unlisted(),
+      };
+    }
   }
 
-  let mediaUrl = playInfo?.playlistBaseUrl || playUrl;
   let mediaText = inlinePlaylist;
   const decryptList = Array.isArray(playInfo?.decrypt) ? playInfo.decrypt : (playInfo?.decrypt ? [playInfo.decrypt] : []);
   const encryptedPlaylist = manifest.media?.hlsUnwrap?.kind === "png-chunk"
@@ -1191,6 +1497,7 @@ async function probeMedia(manifest, playInfo) {
         stage: "wrapped_playlist",
         status: r1.status,
         bytes: buf1.length,
+        qualitiesCount: qualities.length,
         unlisted: unlisted(),
       };
     }
@@ -1198,40 +1505,95 @@ async function probeMedia(manifest, playInfo) {
     if (!r1.ok || !mediaText.includes("#EXTM3U")) {
       return { ok: false, stage: "master", status: r1.status, unlisted: unlisted() };
     }
-  } else if (!mediaText.startsWith("#EXTM3U")) {
+  } else if (!mediaText.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
     return { ok: false, stage: "inline_playlist", status: 0, unlisted: unlisted() };
   }
 
   const firstLines = mediaText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  const sub = firstLines.find((l) => !l.startsWith("#") && /\.m3u8(\?|$)/i.test(l));
-  if (sub && mediaUrl) {
-    const subUrl = new URL(sub, mediaUrl).toString();
-    track(subUrl);
-    const r2 = await doFetch(subUrl);
-    track(r2.url);
-    const t2 = await r2.text();
-    if (!r2.ok || !t2.includes("#EXTM3U")) {
-      return { ok: false, stage: "variant", status: r2.status, unlisted: unlisted() };
+  const isMaster = firstLines.some((l) => l.startsWith("#EXT-X-STREAM-INF:") || l.startsWith("#EXT-X-MEDIA:"));
+
+  // If master references an inline audio track via #EXT-X-MEDIA:...,URI="<key>", verify that child track too.
+  if (isMaster) {
+    for (const l of firstLines) {
+      if (!l.startsWith("#EXT-X-MEDIA:")) continue;
+      const am = l.match(/URI="([^"]+)"/i);
+      if (!am) continue;
+      const audioRef = am[1].trim();
+      if (Object.prototype.hasOwnProperty.call(inlineMap, audioRef)) {
+        const audioLines = inlineMap[audioRef].split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const audioMapLine = audioLines.find((al) => al.startsWith("#EXT-X-MAP:") && /URI="([^"]+)"/i.test(al));
+        const audioSeg = audioLines.find((al) => !al.startsWith("#"));
+        const audioProbeRef = (audioMapLine?.match(/URI="([^"]+)"/i)?.[1]) || audioSeg || "";
+        const audioProbeUrl = resolveMediaUri(audioProbeRef, mediaUrl);
+        if (!audioProbeUrl) {
+          return { ok: false, stage: "inline_audio_playlist", status: 0, unlisted: unlisted() };
+        }
+        track(audioProbeUrl);
+        const ra = await doFetch(audioProbeUrl, { Range: "bytes=0-4095" });
+        track(ra.url);
+        const ab = Buffer.from(await ra.arrayBuffer());
+        if (!((ra.status === 200 || ra.status === 206) && ab.length > 0)) {
+          return { ok: false, stage: "inline_audio_segment", status: ra.status, unlisted: unlisted() };
+        }
+        break;
+      }
     }
-    mediaUrl = r2.url;
-    mediaText = t2;
+  }
+
+  const sub = isMaster
+    ? firstLines.find((l) => !l.startsWith("#"))
+    : firstLines.find((l) => !l.startsWith("#") && /\.m3u8(\?|$)/i.test(l));
+  if (sub && Object.prototype.hasOwnProperty.call(inlineMap, sub)) {
+    mediaText = inlineMap[sub].trim();
+    if (!mediaText.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+      return { ok: false, stage: "inline_variant", status: 0, unlisted: unlisted() };
+    }
+  } else if (sub) {
+    const subUrl = resolveMediaUri(sub, mediaUrl);
+    if (subUrl) {
+      track(subUrl);
+      const r2 = await doFetch(subUrl);
+      track(r2.url);
+      const t2 = await r2.text();
+      if (!r2.ok || !t2.includes("#EXTM3U")) {
+        return { ok: false, stage: "variant", status: r2.status, unlisted: unlisted() };
+      }
+      mediaUrl = r2.url;
+      mediaText = t2;
+    }
   }
 
   const lines = mediaText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   const keyLine = lines.find((l) => l.startsWith("#EXT-X-KEY:") && l.includes("URI="));
-  if (keyLine && mediaUrl) {
+  if (keyLine) {
     const km = keyLine.match(/URI="([^"]+)"/);
-    if (km) {
-      const keyUrl = new URL(km[1], mediaUrl).toString();
-      track(keyUrl);
-      const rk = await doFetch(keyUrl);
-      track(rk.url);
-      if (!rk.ok) return { ok: false, stage: "key", status: rk.status, unlisted: unlisted() };
+    if (km && km[1].trim() !== "hg-inline://key") {
+      const keyUrl = resolveMediaUri(km[1], mediaUrl);
+      if (keyUrl) {
+        track(keyUrl);
+        const rk = await doFetch(keyUrl);
+        track(rk.url);
+        if (!rk.ok) return { ok: false, stage: "key", status: rk.status, unlisted: unlisted() };
+      }
+    }
+  }
+  const mapLine = lines.find((l) => l.startsWith("#EXT-X-MAP:") && /URI="([^"]+)"/i.test(l));
+  if (mapLine) {
+    const mm = mapLine.match(/URI="([^"]+)"/i);
+    const mapUrl = mm ? resolveMediaUri(mm[1], mediaUrl) : "";
+    if (mapUrl) {
+      track(mapUrl);
+      const rm = await doFetch(mapUrl, { Range: "bytes=0-4095" });
+      track(rm.url);
+      const mb = Buffer.from(await rm.arrayBuffer());
+      if (!((rm.status === 200 || rm.status === 206) && mb.length > 0)) {
+        return { ok: false, stage: "init_map", status: rm.status, unlisted: unlisted() };
+      }
     }
   }
   const seg = lines.find((l) => !l.startsWith("#"));
-  if (!seg || !mediaUrl) return { ok: false, stage: "empty_playlist", status: 200, unlisted: unlisted() };
-  const segUrl = new URL(seg, mediaUrl).toString();
+  const segUrl = seg ? resolveMediaUri(seg, mediaUrl) : "";
+  if (!segUrl) return { ok: false, stage: "empty_playlist", status: 200, unlisted: unlisted() };
   track(segUrl);
   const rs = await doFetch(segUrl, { Range: "bytes=0-4095" });
   track(rs.url);
@@ -1241,6 +1603,8 @@ async function probeMedia(manifest, playInfo) {
     stage: "segment",
     status: rs.status,
     bytes: sb.length,
+    qualitiesCount: qualities.length,
+    inlinePlaylistsCount: Object.keys(inlineMap).length,
     unlisted: unlisted(),
   };
 }
@@ -1259,6 +1623,41 @@ class VerifyError extends Error {
     super(message);
     this.fixHint = fixHint;
   }
+}
+
+function assertPlaybackFormatMatchesCapabilities(manifest, pb, label = "playback()") {
+  const qualities = Array.isArray(pb?.qualities) ? pb.qualities : [];
+  const allUrls = [
+    pb?.video_url,
+    pb?.streams?.main,
+    pb?.video_url_hevc,
+    pb?.streams?.hevc,
+    ...qualities.map((q) => q?.url),
+  ].filter((u) => typeof u === "string" && u.trim());
+  const hasInline = isInlineM3u8(pb?.playlist)
+    || isInlineM3u8(pb?.playlistHevc)
+    || qualities.some((q) => isInlineM3u8(q?.playlist))
+    || (pb?.inlinePlaylists && typeof pb.inlinePlaylists === "object" && Object.keys(pb.inlinePlaylists).length > 0);
+  const capPb = manifest.capabilities?.playback || {};
+  if ((pb?.streams?.mp4 || allUrls.some((u) => /\.mp4(?:[?#]|$)/i.test(u))) && !capPb.mp4) {
+    throw new VerifyError(
+      `${label} 返回了 MP4 播放地址，但 manifest.capabilities.playback.mp4 为 false`,
+      "将 manifest.capabilities.playback.mp4 设为 true，使能力声明与实际返回流格式一致",
+    );
+  }
+  if ((hasInline || allUrls.some((u) => /\.m3u8(?:[?#]|$)/i.test(u))) && !capPb.hls) {
+    throw new VerifyError(
+      `${label} 返回了 HLS (.m3u8) 播放地址，但 manifest.capabilities.playback.hls 为 false`,
+      "将 manifest.capabilities.playback.hls 设为 true，使能力声明与实际返回流格式一致",
+    );
+  }
+}
+
+function classifyPlaybackGateError(message) {
+  const msg = String(message || "");
+  const isHardPaywall = /(?:vip|会员|會員|金币|金幣|积分|積分|付费|付費|购买|購買|开通|開通|余额|餘額|收费|收費|charge|coin|paywall|HTTP\s*402|\b402\b)/i.test(msg);
+  const isLoginGate = /(?:need[_\s-]?login|请先?登[录錄入陸]|需要登[录錄入陸]|登[录錄入陸]后|未登[录錄入陸]|login\s*required|sign\s*in|HTTP\s*401|\b401\b|unauthorized)/i.test(msg);
+  return { isLoginGate, isHardPaywall };
 }
 
 /** 1:1 parity with src-tauri/src/media_unwrap.rs::image_kind */
@@ -1549,6 +1948,12 @@ async function main() {
     throw err;
   }
   checkSourceScriptSyntax(pkg.code, entryLabel);
+  if (manifest.capabilities?.catalog?.categories && (!Array.isArray(manifest.catalog?.channels) || manifest.catalog.channels.length === 0)) {
+    throw new VerifyError(
+      "manifest.capabilities.catalog.categories 为 true，但未声明 manifest.catalog.channels（客户端「分类」页将不会显示任何频道）",
+      "在 manifest.json 顶层补充 catalog.channels（至少 1 项 { id, label }），或将 capabilities.catalog.categories 设为 false",
+    );
+  }
   report.checks.preflight = "ok";
   report.checks.forbiddenScan = "ok";
   emitRow("PASS", "静态契约与净度", Date.now() - t0, "Schema 合法，QuickJS 与宿主 API 零违规");
@@ -1561,6 +1966,51 @@ async function main() {
   const storage = new Map();
   const stats = { syncFetchCalls: 0 };
   const sandbox = createStrictSandbox(pkg, entryLabel, storage, stats);
+
+  // 2. Account feature / export 1:1 contract check (offline, catches SRC_UNSUPPORTED before runtime)
+  if (manifest.capabilities?.account) {
+    const exp = sandbox.exports || {};
+    const hasFn = (name) => typeof exp[name] === "function";
+    const missing = [];
+    for (const baseMethod of ["login", "me", "logout"]) {
+      if (!hasFn(baseMethod)) missing.push(`capabilities.account=true 缺少 ${baseMethod}()`);
+    }
+    const accCfg = manifest.account && typeof manifest.account === "object" ? manifest.account : {};
+    if (accCfg.register?.enabled && !hasFn("register")) {
+      missing.push("account.register.enabled=true 缺少 register()");
+    }
+    const allFields = [
+      ...(Array.isArray(accCfg.login?.fields) ? accCfg.login.fields : []),
+      ...(Array.isArray(accCfg.register?.fields) ? accCfg.register.fields : []),
+    ];
+    if (allFields.some((f) => f && f.type === "code") && !hasFn("authSendCode")) {
+      missing.push("account 表单含 type=\"code\" 字段但缺少 authSendCode()");
+    }
+    if (allFields.some((f) => f && f.type === "captcha") && !hasFn("authCaptcha")) {
+      missing.push("account 表单含 type=\"captcha\" 字段但缺少 authCaptcha()");
+    }
+    // Same defaults as src/shared/api/api.ts::resolveAccountFeatures (all default to true unless explicitly false)
+    const feat = accCfg.features && typeof accCfg.features === "object" ? accCfg.features : {};
+    const featureGroups = [
+      { key: "favorites", enabled: feat.favorites !== false, methods: ["collect", "like"] },
+      { key: "history", enabled: feat.history !== false, methods: ["accountHistory", "accountHistoryRecord", "accountHistoryDelete"] },
+      { key: "following", enabled: feat.following !== false, methods: ["following", "follow"] },
+      { key: "profile", enabled: feat.profile !== false, methods: ["user", "userStats", "userVideos"] },
+    ];
+    for (const group of featureGroups) {
+      if (!group.enabled) continue;
+      const absent = group.methods.filter((m) => !hasFn(m));
+      if (absent.length > 0) {
+        missing.push(`account.features.${group.key} 为开启状态（未声明时默认 true），但未导出 ${absent.join(" / ")}`);
+      }
+    }
+    if (missing.length > 0) {
+      throw new VerifyError(
+        `账号能力声明与导出方法不一致（将导致客户端触发 SRC_UNSUPPORTED）：\n  - ${missing.join("\n  - ")}`,
+        "补齐缺失的导出方法，或在 manifest.account.features 中将站点不支持的项显式设为 false（如 profile: false、following: false）",
+      );
+    }
+  }
 
   // 3. init
   if (typeof sandbox.exports?.init === "function") {
@@ -1626,11 +2076,28 @@ async function main() {
     sampleId = sr.items[0].id;
     sampleCover = String(sr.items[0].cover || "");
   }
+  let searchDupWithPage1 = 0;
+  if ((sr.pagination?.pages || 0) >= 2 && sr.items.length >= 3) {
+    const sr2 = await sandbox.call("search", { q: searchKw, page: 2, size: 10, kind: "video" });
+    const sIds1 = new Set(sr.items.map((x) => x.id));
+    const sr2Items = Array.isArray(sr2?.items) ? sr2.items : [];
+    searchDupWithPage1 = sr2Items.filter((x) => sIds1.has(x.id)).length;
+    if (sr2Items.length >= 3 && searchDupWithPage1 === sr2Items.length) {
+      throw new VerifyError(
+        `search("${searchKw}") 第 2 页全部 ${sr2Items.length} 条 ID 与第 1 页完全重复（搜索假分页或漏传 page 参数）`,
+        "核对上游搜索分页参数或路径（如 ?page=2 或 /search/page/2/）；若上游搜索不支持分页，应返回 pages: items.length ? 1 : 0 并在 page > 1 返回 items: []",
+      );
+    }
+    if (searchDupWithPage1 > 0) warnings.push(`search 第 2 页与第 1 页存在 ${searchDupWithPage1} 条重复 ID`);
+  }
   const miss = await sandbox.call("search", { q: "__hghubx_no_match_998877__", page: 1, size: 10, kind: "video" });
   const missCount = Array.isArray(miss?.items) ? miss.items.length : -1;
   if (missCount > 0) warnings.push(`冷门乱码词搜索返回了 ${missCount} 条结果，请检查是否泄露了上游兜底热榜`);
-  report.checks.search = { query: searchKw, hits: sr.items.length, missCount };
-  emitRow("PASS", "搜索命中与防兜底", Date.now() - t0, `命中("${searchKw}")=${sr.items.length} 条，乱码词=${missCount} 条`);
+  if (missCount === 0 && ((miss?.pagination?.pages || 0) > 0 || (miss?.pagination?.total || 0) > 0)) {
+    warnings.push(`空搜索结果仍返回非零分页（pages=${miss?.pagination?.pages}, total=${miss?.pagination?.total}），无结果时应严格归零为 pages: 0, total: 0`);
+  }
+  report.checks.search = { query: searchKw, hits: sr.items.length, dupWithPage1: searchDupWithPage1, missCount };
+  emitRow("PASS", "搜索命中与防兜底", Date.now() - t0, `命中("${searchKw}")=${sr.items.length} 条，第 2 页重复=${searchDupWithPage1}，乱码词=${missCount} 条`);
 
   // 6. Extended capabilities
   if (!args.skipExtended) {
@@ -1712,6 +2179,9 @@ async function main() {
     );
   }
   assertPositiveSafeInt(det.episodes[0].ep_num, "detail.episodes[0].ep_num");
+  if (det.episodes.some((e) => /暂无视频|暫無視頻|无视频|無視頻|no\s*video/i.test(String(e?.title || "")))) {
+    warnings.push("detail() 分集标题包含「暂无视频」类占位文案，请过滤无视频纯图文条目或通过 posts: true 分轨建模");
+  }
   let unknownThrew = false;
   let unknownResult = null;
   try {
@@ -1798,6 +2268,9 @@ async function main() {
         throw new VerifyError(decCheck.reason, decCheck.fix);
       }
       if (decCheck.warn) warnings.push(decCheck.warn);
+      if (decCheck.outBytes > 512 * 1024) {
+        warnings.push(`封面单图体积较大（${Math.round(decCheck.outBytes / 1024)} KiB），建议优先解析 srcset / 缩略图变体作 cover，将原图放入 cover_fallbacks`);
+      }
       if (!inMedia) {
         const covOrig = new URL(inMediaInitial ? finalCoverUrl : cleanCover).origin;
         throw new VerifyError(
@@ -1812,19 +2285,7 @@ async function main() {
       t0 = Date.now();
       const pb = await coldSandbox.call("playback", { id: sampleId, ep: det.episodes[0].ep_num });
       const playUrl = pb?.video_url || pb?.streams?.main || pb?.video_url_hevc || pb?.streams?.hevc || "";
-      const hasInline = typeof pb?.playlist === "string" && pb.playlist.trim().startsWith("#EXTM3U");
-      if (!hasInline && !/^https:\/\//i.test(playUrl)) {
-        throw new VerifyError(
-          `playback() 未返回有效的 https:// 地址或内联 playlist：${JSON.stringify(playUrl)}`,
-          "核对 playback() 请求路径与返回字段（video_url 与 streams.main）",
-        );
-      }
-      if (/^\/(hls|seg|img)\b/i.test(playUrl)) {
-        throw new VerifyError(
-          "playback() 不得返回客户端本地媒体代理前缀（/hls、/seg、/img）",
-          "直接返回上游原始 https:// 播放地址",
-        );
-      }
+      validatePlaybackPayload(manifest, pb, "playback()");
       const probe = await probeMedia(manifest, pb);
       report.checks.playbackProbe = probe;
       if (!probe.ok) {
@@ -1839,7 +2300,92 @@ async function main() {
           `将上述域名（或 https://*.主域）补入 manifest.network.mediaOrigins`,
         );
       }
-      emitRow("PASS", "冷沙箱播放真链", Date.now() - t0, `${probe.stage} HTTP ${probe.status} (${probe.bytes} B)，mediaOrigins 全覆盖`);
+      const qNote = probe.qualitiesCount ? `，${probe.qualitiesCount} 档画质` : "";
+      emitRow("PASS", "冷沙箱播放真链", Date.now() - t0, `${probe.stage} HTTP ${probe.status} (${probe.bytes} B)${qNote}，mediaOrigins 全覆盖`);
+
+      if (det.episodes.length >= 2) {
+        const secondEp = det.episodes[1].ep_num;
+        t0 = Date.now();
+        let pb2 = null;
+        let pb2Err = null;
+        try {
+          pb2 = await coldSandbox.call("playback", { id: sampleId, ep: secondEp });
+        } catch (err) {
+          pb2Err = err;
+        }
+        if (pb2Err) {
+          const msg = String(pb2Err?.message || pb2Err);
+          const { isLoginGate, isHardPaywall } = classifyPlaybackGateError(msg);
+          if (isLoginGate && !isHardPaywall && !manifest.capabilities?.account) {
+            throw new VerifyError(
+              `多集源第 ${secondEp} 集触发登录门槛（"${msg.slice(0, 120)}"），但 manifest.capabilities.account 为 false（客户端无登录入口，用户无法观看第 ${secondEp} 集及后续分集）`,
+              "按 docs/source-plugins/checklist.md 配方 6 启用 capabilities.account: true、声明 manifest.account 并在 playback() 透传 host.auth.token（若免费登录后仍不可看属纯付费墙，请在错误提示中写明「会员/付费」原因）",
+            );
+          }
+          if (isLoginGate && manifest.capabilities?.account) {
+            report.checks.playbackEp2 = { ep: secondEp, status: "login_gated_account_enabled", message: msg.slice(0, 120) };
+            emitRow("PASS", "多集第 2 集校验", Date.now() - t0, `ep=${secondEp} 未登录已拦截（已开 account: true，请另按配方 6 实测登录后播放）`);
+          } else if (isHardPaywall) {
+            if (isLoginGate && !manifest.capabilities?.account) {
+              warnings.push(`第 ${secondEp} 集提示同时包含登录与会员/付费（"${msg.slice(0, 80)}"），请确认免费登录后是否可解锁；若可解锁须启用 account: true`);
+            }
+            report.checks.playbackEp2 = { ep: secondEp, status: "paywall_handled", message: msg.slice(0, 120) };
+            emitRow("PASS", "多集第 2 集校验", Date.now() - t0, `ep=${secondEp} 付费集已显式抛错提示`);
+          } else {
+            throw new VerifyError(
+              `多集源第 ${secondEp} 集 playback() 失败：${msg}`,
+              "检查 playback({ id, ep }) 是否按真实集号 ep 定位分集并处理非首集接口返回",
+            );
+          }
+        } else {
+          const playUrl2 = pb2?.video_url || pb2?.streams?.main || pb2?.video_url_hevc || pb2?.streams?.hevc || "";
+          const hasInline2 = isInlineM3u8(pb2?.playlist) || isInlineM3u8(pb2?.playlistHevc);
+          validatePlaybackPayload(manifest, pb2, `playback(ep=${secondEp})`);
+          if (playUrl && playUrl2 && playUrl2 === playUrl && (!hasInline2 || pb2.playlist === pb.playlist)) {
+            warnings.push(`第 ${secondEp} 集与第 ${det.episodes[0].ep_num} 集返回了完全相同的播放地址，请核对 playback() 是否忽略了 ep 参数`);
+          }
+          const probe2 = await probeMedia(manifest, pb2);
+          report.checks.playbackEp2 = { ep: secondEp, ...probe2 };
+          if (!probe2.ok) {
+            if (probe2.status === 401 && !manifest.capabilities?.account) {
+              throw new VerifyError(
+                `第 ${secondEp} 集直链探活返回 HTTP 401（登录门槛且未在 playback() 预检），且 manifest.capabilities.account 为 false`,
+                "禁止盲拼直链跳过鉴权；若登录可解锁请按配方 6 启用 capabilities.account: true 并透传凭据，同时在 playback() 预检状态码并显式抛错",
+              );
+            }
+            if (probe2.status === 401 || probe2.status === 402 || probe2.status === 403) {
+              throw new VerifyError(
+                `第 ${secondEp} 集直链探活返回 HTTP ${probe2.status}（playback() 疑似盲拼直链跳过了上游 401/402/403 状态判定）`,
+                "在 playback() 中先预检播放地址或调用上游鉴权接口，遇 401 登录墙或 402/403 付费集时显式 throw makeUserError(...)，不要盲返不可播 URL",
+              );
+            }
+            throw new VerifyError(
+              `第 ${secondEp} 集播放真链探活失败（阶段=${probe2.stage}，HTTP ${probe2.status}）`,
+              "核对第 2 集播放地址、防盗链头或非首集鉴权逻辑",
+            );
+          }
+          if (probe2.unlisted?.length) {
+            throw new VerifyError(
+              `第 ${secondEp} 集播放媒体域名未声明在 manifest.network.mediaOrigins：${probe2.unlisted.join(", ")}`,
+              "将上述域名（或 https://*.主域）补入 manifest.network.mediaOrigins",
+            );
+          }
+          emitRow("PASS", "多集第 2 集校验", Date.now() - t0, `ep=${secondEp} ${probe2.stage} HTTP ${probe2.status} (${probe2.bytes} B)`);
+        }
+      }
+
+      const maxEp = det.episodes.reduce((m, e) => Math.max(m, Number(e?.ep_num) || 0), 0);
+      const outOfRangeEp = maxEp + 9999;
+      let outOfRangeThrew = false;
+      try {
+        await coldSandbox.call("playback", { id: sampleId, ep: outOfRangeEp });
+      } catch {
+        outOfRangeThrew = true;
+      }
+      report.checks.outOfRangeEpThrew = outOfRangeThrew;
+      if (!outOfRangeThrew) {
+        warnings.push(`playback() 传入越界集号 ep=${outOfRangeEp} 时未抛错（请确认未用 Math.min(ep, len) 静默夹紧到末集，不存在的分集应 throw makeUserError(...)）`);
+      }
     }
   }
 

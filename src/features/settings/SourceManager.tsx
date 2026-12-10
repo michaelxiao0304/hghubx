@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
-  api, isMobile,
-  type InstalledSourceSummary, type SourceStateSnapshot, type SubscriptionPreview, type SubscriptionSiteInput,
+  api, hasBrowsableSourceOrigin, hostOf, isMobile,
+  type InstalledSourceSummary, type SourceCookieOverviewItem, type SourceStateSnapshot, type SubscriptionPreview, type SubscriptionSiteInput,
 } from "../../shared/api/api";
 import { formatApiErrorReason, formatSourceImportError, formatUserError } from "../../shared/api/errorFormat";
 import { clearCredential } from "../../shared/model/accountData";
@@ -9,13 +9,12 @@ import { useToast } from "../../shared/model/store";
 import { Button, Surface, TextArea } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { LocalSearchInput } from "../../shared/ui/LocalSearchInput";
-import { ConfirmDialog, DialogHeader, Modal, Sheet } from "../../shared/ui/ui";
-import { IBack, ICheck, IClose, IHistory, ILink, IMore, IPin, IPinF, IRefresh, IScan } from "../../shared/ui/icons";
+import { ConfirmDialog, DialogHeader, Modal, Sheet, Toggle } from "../../shared/ui/ui";
+import { IBack, IBoltF, ICheck, IChevR, IClose, IHistory, ILink, IMore, IPin, IPinF, IRefresh, IScan } from "../../shared/ui/icons";
 import { formatI18nList, formatNamedError, N_, tr, useLocale } from "../../shared/i18n";
 import { copyText, pasteText } from "../../shared/lib/clipboard";
 import { registerOverlayBack } from "../../shared/lib/back";
 import { buildDemoOfflinePackageJson, isDemoOfflineSource } from "../../shared/lib/demoSource";
-import { hasBrowsableSourceOrigin, openSourceBrowser } from "../../shared/lib/sourceBrowser";
 import { extractSourceChangedSnapshot, notifySourceChanged } from "../../shared/lib/sourceEvents";
 import { LiveSourceTransferProgress, SourceTransferSpinner } from "../../shared/ui/SourceTransferProgressCard";
 import { clearHomePagesForSource, STORAGE_KEYS } from "../../shared/storage/storage";
@@ -25,13 +24,14 @@ import { SourceSiteAccessPanel } from "./SourceSiteAccessPanel";
 import { SourceSelect } from "./SourceSelect";
 import {
   assignSourcesToGroup, EMPTY_ORGANIZATION, filterOrganizedSources, isSourceCheckFailed, organizationEntry,
-  readSourceOrganization, SourceOrganizationInputError, updateOrganizationEntry, updateSourceOrganization,
+  readSourceOrganization, sourceDisplayName, SourceOrganizationInputError, updateOrganizationEntry, updateSourceOrganization,
   type SourceOrganizationUpdate,
 } from "./sourceOrganization";
 import { useSourceChecks } from "./useSourceChecks";
 import "./source-manager.css";
 
 const LanInterconnect = lazy(() => import("./LanInterconnect"));
+const SiteCookieManagerModal = lazy(() => import("./SiteCookieManagerModal"));
 const SubscriptionPicker = lazy(() => import("./SubscriptionPicker"));
 const TvQrSyncModal = lazy(() => import("./TvQrSyncModal"));
 const DIRECT_PASTE_IMPORT_BYTES = 64 * 1024;
@@ -39,6 +39,7 @@ const RENDER_BATCH_SIZE = 60;
 
 const SourceBatchRow = memo(function SourceBatchRow({
   src,
+  displayName,
   checked,
   pinned,
   disabled,
@@ -46,6 +47,7 @@ const SourceBatchRow = memo(function SourceBatchRow({
   onToggle,
 }: {
   src: InstalledSourceSummary;
+  displayName: string;
   checked: boolean;
   pinned: boolean;
   disabled: boolean;
@@ -62,7 +64,7 @@ const SourceBatchRow = memo(function SourceBatchRow({
       />
       <div className="flex-1 min-w-0">
         <div className="src-card-title-row">
-          <span className="src-card-name">{src.name}</span>
+          <span className="src-card-name" title={displayName !== src.name ? src.name : undefined}>{displayName}</span>
           <span className="src-badge src-badge-ver">v{src.version}</span>
           {src.active && (
             <span className="src-badge src-badge-active">
@@ -110,17 +112,6 @@ function ITrash({ size = 15 }: { size?: number }) {
   );
 }
 
-function IGlobe({ size = 15 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3.5 12h17" />
-      <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18Z" />
-    </svg>
-  );
-}
-
 function IShield({ size = 15 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -151,10 +142,26 @@ type OrganizationView =
   | { kind: "share"; name: string; url: string };
 const SOURCE_ACTION = isMobile ? "min-h-11 text-[13px] font-medium" : "min-h-[38px] text-[13px] font-medium";
 
-export default function SourceManager({ open, onClose, embedded = false }: {
+export default function SourceManager({
+  open,
+  onClose,
+  embedded = false,
+  onOpenLines,
+  lineBase = "",
+  lineLoaded = false,
+  lineError = "",
+  autoLineOn = false,
+  onToggleAutoLine,
+}: {
   open: boolean;
   onClose: () => void;
   embedded?: boolean;
+  onOpenLines?: () => void;
+  lineBase?: string;
+  lineLoaded?: boolean;
+  lineError?: string;
+  autoLineOn?: boolean;
+  onToggleAutoLine?: (on: boolean) => void;
 }) {
   const locale = useLocale();
   const checkedAtFormatter = useMemo(
@@ -186,6 +193,8 @@ export default function SourceManager({ open, onClose, embedded = false }: {
   }, [scanOpen, scanRendered]);
   const [lanOpen, setLanOpen] = useState(false);
   const [lanTarget, setLanTarget] = useState<string | null>(null);
+  const [cookieManagerOpen, setCookieManagerOpen] = useState(false);
+  const [cookieBySource, setCookieBySource] = useState<ReadonlyMap<string, SourceCookieOverviewItem>>(() => new Map());
   const [subscription, setSubscription] = useState<SubscriptionPreview | null>(null);
   const [sourceQuery, setSourceQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState("all");
@@ -240,12 +249,25 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     }
   };
 
+  const loadCookieOverview = useCallback(async () => {
+    try {
+      const list = await api.sourceCookieListAll();
+      if (!openRef.current) return;
+      setCookieBySource(new Map(list.map((item) => [item.sourceId, item])));
+    } catch {
+      /* keep previous cookie overview badges */
+    }
+  }, []);
+
   useEffect(() => {
-    if (open) void load();
-    else {
+    if (open) {
+      void load();
+      void loadCookieOverview();
+    } else {
       setScanOpen(false);
       setLanOpen(false);
       setLanTarget(null);
+      setCookieManagerOpen(false);
       setSubscription(null);
       setSourceQuery("");
       setSourceFilter("all");
@@ -259,7 +281,16 @@ export default function SourceManager({ open, onClose, embedded = false }: {
       setOpenMenu(null);
       setMenuPos(null);
     }
-  }, [open]);
+  }, [open, loadCookieOverview]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onCookiesUpdated = () => {
+      void loadCookieOverview();
+    };
+    window.addEventListener("hg:source-cookies-updated", onCookiesUpdated);
+    return () => window.removeEventListener("hg:source-cookies-updated", onCookiesUpdated);
+  }, [open, loadCookieOverview]);
 
   useEffect(() => {
     if (!open) return;
@@ -892,8 +923,9 @@ export default function SourceManager({ open, onClose, embedded = false }: {
         onClick={() => {
           const trigger = openMenu.trigger;
           const src = activeMenuSource;
+          const displayName = sourceDisplayName(src, organization);
           closeMenu(true);
-          void shareSources([src.id], src.name, `share:${src.id}`, trigger);
+          void shareSources([src.id], displayName, `share:${src.id}`, trigger);
         }}
       >
         <span className="src-menu-icon" aria-hidden="true"><ILink size={15} /></span>
@@ -901,23 +933,6 @@ export default function SourceManager({ open, onClose, embedded = false }: {
           {actionId === `share:${activeMenuSource.id}` ? tr("source.sharingLink") : tr("source.shareLink")}
         </span>
       </Button>
-      {hasBrowsableSourceOrigin(activeMenuSource.origins) && (
-        <Button
-          role="menuitem"
-          disabled={sourceActionsBusy}
-          className="src-menu-item"
-          onClick={() => {
-            const id = activeMenuSource.id;
-            closeMenu(true);
-            void openSourceBrowser(id).catch((err) => {
-              toast(formatUserError(err), "info");
-            });
-          }}
-        >
-          <span className="src-menu-icon" aria-hidden="true"><IGlobe size={15} /></span>
-          <span className="src-menu-label">{tr("source.openBrowser")}</span>
-        </Button>
-      )}
       {!isDemoOfflineSource(activeMenuSource) && (hasBrowsableSourceOrigin(activeMenuSource.origins) || activeMenuSource.active) && (
         <Button
           role="menuitem"
@@ -1030,7 +1045,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
           {organizationView.kind === "groups"
             ? <SourceGroupsPanel organization={organization} commit={commitOrganization} />
             : organizationView.kind === "siteAccess"
-              ? <SourceSiteAccessPanel key={organizationView.id} sourceId={organizationView.id} />
+              ? <SourceSiteAccessPanel key={organizationView.id} sourceId={organizationView.id} onStatusChange={() => { void loadCookieOverview(); }} />
             : organizationView.kind === "share"
               ? <div className="space-y-3">
                   <p className="text-[13px] text-mut">{tr("source.shareLinkExpiresHint")}</p>
@@ -1053,6 +1068,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                   </div>
                 </div>
               : <SourceOrganizationFields key={organizationView.id} sourceId={organizationView.id}
+                sourceName={organizationView.name}
                 organization={organization} commit={commitOrganization} onDone={leaveOrganization} />}
         </div>
       )}
@@ -1124,6 +1140,20 @@ export default function SourceManager({ open, onClose, embedded = false }: {
               {tr("i18n.installed")}{installed.length > 0 ? ` (${installed.length})` : ""}
             </div>
             <div className="flex gap-2 flex-wrap">
+              {installed.length > 0 && !managing && (
+                <Button
+                  variant="secondary"
+                  disabled={sourceActionsBusy}
+                  className={`${SOURCE_ACTION} inline-flex items-center gap-1.5`}
+                  onClick={() => setCookieManagerOpen(true)}
+                >
+                  <IShield size={14} />
+                  <span>{tr("source.cookieManagerButton")}</span>
+                  {cookieBySource.size > 0 && (
+                    <span className="tabular-nums opacity-75">({cookieBySource.size})</span>
+                  )}
+                </Button>
+              )}
               {!managing && !showFilterSelect && (
                 <Button variant="secondary" className={SOURCE_ACTION} onClick={event => showOrganizationView({ kind: "groups" }, event.currentTarget)}>
                   {tr("source.manageGroups")}
@@ -1293,6 +1323,41 @@ export default function SourceManager({ open, onClose, embedded = false }: {
           )}
           <LiveSourceTransferProgress kind="export" active={actionId === "share:batch"} />
 
+          {(() => {
+            const lineHostText = lineError || (lineBase ? hostOf(lineBase) : lineLoaded ? tr("common.notSet") : tr("network.loading"));
+            const activeCardHasLines = Boolean(
+              onOpenLines
+              && !managing
+              && renderedSources.some((s) => s.active && s.capabilities?.lines),
+            );
+            if (!onOpenLines || activeCardHasLines) return null;
+            return (
+              <Surface className="src-active-lines-card">
+                <Button
+                  type="button"
+                  onClick={onOpenLines}
+                  className="src-card-line-btn pressable"
+                >
+                  <span className="src-card-line-icon" aria-hidden="true"><IBoltF size={14} /></span>
+                  <span className="src-card-line-main">
+                    <span className="src-card-line-label">{tr("settings.playbackLine")}</span>
+                    <span className="src-card-line-host">{lineHostText}</span>
+                  </span>
+                  <IChevR size={14} className="text-mut shrink-0" />
+                </Button>
+                {onToggleAutoLine && (
+                  <div className="src-card-auto-line">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-on">{tr("settings.autoLineSelection")}</div>
+                      <div className="text-[11.5px] text-mut">{tr("settings.probeAlternativeLinesWhenDefaultIs")}</div>
+                    </div>
+                    <Toggle desktop label={tr("settings.autoLineSelection")} on={autoLineOn} onChange={onToggleAutoLine} />
+                  </div>
+                )}
+              </Surface>
+            );
+          })()}
+
           {!state?.sources.length ? (
             <Surface className="rounded-(--r-md) bg-s2 p-4 text-center space-y-2.5">
               <div className="text-[12px] text-mut">{tr("common.noSourcesYet")}</div>
@@ -1308,6 +1373,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
             const result = checks.resultFor(src);
             const checked = selectedIds.has(src.id);
             const entry = organizationEntry(organization, src.id);
+            const displayName = sourceDisplayName(src, organization);
             const groupName = organization.groups.find(group => group.id === entry.groupId)?.name;
             const menuOpen = activeMenuSource?.id === src.id;
             const cardBusy = actionId === `upd:${src.id}` || actionId === `rb:${src.id}` || actionId === `share:${src.id}` || actionId === `rm:${src.id}`;
@@ -1316,6 +1382,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                 <SourceBatchRow
                   key={src.id}
                   src={src}
+                  displayName={displayName}
                   checked={checked}
                   pinned={entry.pinned}
                   disabled={sourceActionsBusy}
@@ -1332,7 +1399,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                 <div className="src-card-head">
                   <div className="src-card-id">
                     <div className="src-card-title-row">
-                      <span className="src-card-name">{src.name}</span>
+                      <span className="src-card-name" title={entry.alias ? src.name : undefined}>{displayName}</span>
                       <span className="src-badge src-badge-ver">v{src.version}</span>
                       {src.active && (
                         <span className="src-badge src-badge-active">
@@ -1347,8 +1414,26 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                       {isDemoOfflineSource(src) && (
                         <span className="src-badge src-badge-demo">{tr("common.demo")}</span>
                       )}
+                      {(() => {
+                        const cookieInfo = cookieBySource.get(src.id);
+                        const count = cookieInfo?.status.cookieCount ?? 0;
+                        if (count <= 0) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={(event) => showOrganizationView({ kind: "siteAccess", id: src.id, name: displayName }, event.currentTarget)}
+                            aria-label={`${tr("source.siteAccess")} · ${tr("source.cookieCountCompact", count)}`}
+                            className="src-badge bg-primary/12 text-primary hover:bg-primary/20 cursor-pointer border-0 pressable"
+                          >
+                            <IShield size={10} /> {tr("source.cookieCountCompact", count)}
+                          </button>
+                        );
+                      })()}
                       {groupName && <span className="src-badge src-badge-group">{groupName}</span>}
                     </div>
+                    {entry.alias && entry.alias !== src.name && (
+                      <div className="text-[11.5px] text-mut truncate mt-0.5">{src.name}</div>
+                    )}
                   </div>
 
                   <div className="src-card-actions">
@@ -1365,7 +1450,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                       <Button
                         variant="primary"
                         disabled={sourceActionsBusy}
-                        onClick={() => void activate(src.id, src.name)}
+                        onClick={() => void activate(src.id, displayName)}
                         className="src-card-btn"
                       >
                         {tr("common.enable")}
@@ -1431,6 +1516,32 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                     })()}
                   </div>
                 )}
+
+                {src.active && src.capabilities?.lines && onOpenLines && (
+                  <div className="src-card-lines">
+                    <Button
+                      type="button"
+                      onClick={onOpenLines}
+                      className="src-card-line-btn pressable"
+                    >
+                      <span className="src-card-line-icon" aria-hidden="true"><IBoltF size={14} /></span>
+                      <span className="src-card-line-main">
+                        <span className="src-card-line-label">{tr("settings.playbackLine")}</span>
+                        <span className="src-card-line-host">{lineError || (lineBase ? hostOf(lineBase) : lineLoaded ? tr("common.notSet") : tr("network.loading"))}</span>
+                      </span>
+                      <IChevR size={14} className="text-mut shrink-0" />
+                    </Button>
+                    {onToggleAutoLine && (
+                      <div className="src-card-auto-line">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13px] font-medium text-on">{tr("settings.autoLineSelection")}</div>
+                          <div className="text-[11.5px] text-mut">{tr("settings.probeAlternativeLinesWhenDefaultIs")}</div>
+                        </div>
+                        <Toggle desktop label={tr("settings.autoLineSelection")} on={autoLineOn} onChange={onToggleAutoLine} />
+                      </div>
+                    )}
+                  </div>
+                )}
               </Surface>
             );
           })}
@@ -1474,7 +1585,9 @@ export default function SourceManager({ open, onClose, embedded = false }: {
       body={
         confirmRemoveSource ? (
           <>
-            <p className="break-words">{tr("source.removeSourceConfirm", confirmRemoveSource.name)}</p>
+            <p className="break-words">
+              {tr("source.removeSourceConfirm", sourceDisplayName(confirmRemoveSource, organization))}
+            </p>
             {confirmRemoveSource.active && (
               <p className="mt-3 rounded-(--r-sm) bg-danger/10 ring-1 ring-danger/35 px-3 py-2 text-[13px] text-danger leading-relaxed">
                 {tr("source.removeActiveSourceWarning")}
@@ -1509,18 +1622,36 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     </Suspense>
   ) : null;
 
+  const cookieManagerDialog = open && cookieManagerOpen ? (
+    <Suspense fallback={null}>
+      <SiteCookieManagerModal
+        open={open && cookieManagerOpen}
+        onClose={() => { setCookieManagerOpen(false); void loadCookieOverview(); }}
+        onManageSource={(id, name) => {
+          setCookieManagerOpen(false);
+          showOrganizationView({ kind: "siteAccess", id, name }, null);
+        }}
+        onChanged={() => { void loadCookieOverview(); }}
+      />
+    </Suspense>
+  ) : null;
+
   const mobileActionSheet = isMobile ? (
     <Sheet
-      open={open && !scanOpen && !lanOpen && !!(openMenu && activeMenuSource && activeMenuEntry)}
+      open={open && !scanOpen && !lanOpen && !cookieManagerOpen && !!(openMenu && activeMenuSource && activeMenuEntry)}
       onClose={() => closeMenu(true)}
-      label={activeMenuSource ? `${activeMenuSource.name} · ${tr("source.moreActions")}` : tr("source.moreActions")}
+      label={activeMenuSource ? `${sourceDisplayName(activeMenuSource, organization)} · ${tr("source.moreActions")}` : tr("source.moreActions")}
     >
       {activeMenuSource && activeMenuEntry && (
         <div data-sheet-body="" className="src-action-sheet flex flex-col min-h-0 max-h-full">
           <div className="src-action-sheet-head shrink-0 flex items-center justify-between gap-3 px-4 pt-2 pb-3 border-b border-s3">
             <div className="min-w-0 flex-1">
-              <div className="text-[15px] font-bold text-on truncate">{activeMenuSource.name}</div>
-              <div className="text-[12px] text-mut font-mono truncate">v{activeMenuSource.version}</div>
+              <div className="text-[15px] font-bold text-on truncate">{sourceDisplayName(activeMenuSource, organization)}</div>
+              <div className="text-[12px] text-mut font-mono truncate">
+                {activeMenuEntry.alias && activeMenuEntry.alias !== activeMenuSource.name
+                  ? `${activeMenuSource.name} · v${activeMenuSource.version}`
+                  : `v${activeMenuSource.version}`}
+              </div>
             </div>
             <Button onClick={() => closeMenu(true)} aria-label={tr("common.close")} className="ios-icon-button">
               <IClose size={18} />
@@ -1568,6 +1699,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
         {mobileActionSheet}
         {removeConfirmDialog}
         {lanDialog}
+        {cookieManagerDialog}
         {mobileScanModal}
       </>
     );
@@ -1576,11 +1708,12 @@ export default function SourceManager({ open, onClose, embedded = false }: {
   return (
     <>
       {isMobile
-        ? <Sheet open={open && !scanOpen && !lanOpen} onClose={closePanel} label={panelTitle} avoidNativeKeyboard>{body}</Sheet>
-        : <Modal open={open && !scanOpen && !lanOpen} onClose={closePanel} label={panelTitle} width={720}>{body}</Modal>}
+        ? <Sheet open={open && !scanOpen && !lanOpen && !cookieManagerOpen} onClose={closePanel} label={panelTitle} avoidNativeKeyboard>{body}</Sheet>
+        : <Modal open={open && !scanOpen && !lanOpen && !cookieManagerOpen} onClose={closePanel} label={panelTitle} width={720}>{body}</Modal>}
       {mobileActionSheet}
       {removeConfirmDialog}
       {lanDialog}
+      {cookieManagerDialog}
       {mobileScanModal}
     </>
   );

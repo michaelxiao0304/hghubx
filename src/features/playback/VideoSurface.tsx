@@ -4,6 +4,7 @@ import type Hls from "hls.js";
 import type { ErrorData, Events as HlsEvents, FragBufferedData, ManifestParsedData, MediaAttachingData } from "hls.js";
 import { isIos, isLinuxWebKit, isMobile, isPictureEnhanceSupported, LOCAL, platform } from "../../shared/api/api";
 import { PageCoveredContext } from "../../shared/model/pageVisibility";
+import { clearDesktopVideoDimensions, reportDesktopVideoDimensions } from "../../shared/model/portraitDock";
 import { connectNativeMedia, playbackSource, releaseMediaElement } from "./mediaTransport";
 import { getBufferedAheadSeconds, registerActivePlaybackVideo } from "./nextEpisodePreheat";
 import { hlsErrorMessage, mediaErrorMessage } from "./mediaErrors";
@@ -28,12 +29,16 @@ import type {
   Toast,
 } from "../../shared/model/store";
 import { disposeBalanceVolume, setBalanceVolume } from "./balanceVolume";
+import type { HlsQualityLevel } from "./qualityPolicy";
 import { tr } from "../../shared/i18n";
+
+export type { HlsQualityLevel } from "./qualityPolicy";
 
 declare const __HGHUBX_HLS_WORKER_PATH__: string | undefined;
 
 const OUTRO_COUNTDOWN_SECS = 5;
 const VOLUME_EPSILON = 0.001;
+const RATE_EPSILON = 0.001;
 const IOS_AUDIO_TRANSITION_GUARD_MS = 800;
 const PAUSE_STOP_LOAD_GRACE_MS = 6000;
 const PAUSE_STOP_LOAD_MAX_MS = 12000;
@@ -261,6 +266,13 @@ function setVideoVolume(v: HTMLVideoElement, target: number): void {
   const next = clampVolume(target);
   if (Math.abs(v.volume - next) > VOLUME_EPSILON) {
     v.volume = next;
+  }
+}
+
+function setVideoPlaybackRate(v: HTMLVideoElement, target: number): void {
+  if (!Number.isFinite(target) || target <= 0) return;
+  if (Math.abs(v.playbackRate - target) > RATE_EPSILON) {
+    v.playbackRate = target;
   }
 }
 
@@ -533,10 +545,23 @@ export function preloadHls(): void {
 type SuperResolutionComponent = typeof import("./SuperResolutionCanvas")["default"];
 type PictureEnhancementComponent = typeof import("./PictureEnhancementCanvas")["default"];
 
+function mapHlsLevels(hls: Hls): HlsQualityLevel[] {
+  return hls.levels.map((level, index) => ({
+    index,
+    width: Number.isFinite(level.width) ? level.width : 0,
+    height: Number.isFinite(level.height) ? level.height : 0,
+    bitrate: Number.isFinite(level.bitrate) ? level.bitrate : 0,
+    ...(level.name ? { name: level.name } : undefined),
+    ...(level.videoCodec ? { videoCodec: level.videoCodec } : undefined),
+    ...(level.audioCodec ? { audioCodec: level.audioCodec } : undefined),
+  }));
+}
+
 export type VideoHandle = {
   el: () => HTMLVideoElement | null;
   play: (source?: string, automatic?: boolean) => void;
   retry: () => void;
+  stash: (source?: string, playWanted?: boolean, taint?: boolean) => void;
   pause: (source?: string) => void;
   toggle: () => void;
   seek: (t: number, source?: string) => void;
@@ -557,8 +582,12 @@ type Props = {
   backgroundPlay?: boolean;
   fadeIn?: boolean;
   videoElementRef?: MutableRefObject<HTMLVideoElement | null>;
+  /** Report active desktop video natural dimensions to the portrait-dock controller. */
+  reportPortraitDock?: boolean;
   measurementKey?: string;
   enhancementKey?: string;
+  /** Stable logical stream key (e.g. Feed playKey) so refreshed signed URLs keep stashed position/intent. */
+  streamKey?: string;
   diagnosticContext?: Record<string, unknown>;
   muted?: boolean;
   loop?: boolean;
@@ -579,6 +608,10 @@ type Props = {
   initialStartTime?: number;
   initialStartKey?: string;
   initialStartDuration?: number;
+  /** Optional HLS variant lock: `-1`/omitted = Auto ABR with viewport capping; `>= 0` = lock level & disable viewport capping. */
+  hlsLevel?: number;
+  /** Emitted on HLS `MANIFEST_PARSED` / `LEVELS_UPDATED`, and cleared with `[]` on source change/reset/suspend/native fallback. */
+  onHlsLevelsChange?: (levels: HlsQualityLevel[]) => void;
   srTestOptions?: {
     scale?: SuperResolutionTestScale;
     detailGain?: SuperResolutionTestDetailGain;
@@ -608,15 +641,17 @@ type Props = {
 const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   {
     src, preferDirect = false, poster, autoPlay = true, active = true, backgroundPlay = false, fadeIn = true, videoElementRef,
-    measurementKey = src, enhancementKey, diagnosticContext = {}, muted = false, loop = false, fit = "contain",
+    reportPortraitDock = false, measurementKey = src, enhancementKey, streamKey, diagnosticContext = {}, muted = false, loop = false, fit = "contain",
     volume = 1, rate = 1, ambientGlow = false, pictureEnhancement, balanceVolume = false,
     skipTiming, skipIntroSecs = 0, skipOutroSecs = 0, initialStartTime, initialStartKey, initialStartDuration,
+    hlsLevel, onHlsLevelsChange,
     srTestOptions, onToast,
     onTime, onDuration, onSize, onPlay, onPlaying, onPause, onWaiting, onLoadingStatus, onSeeked, onEnded, onError, onClearError, onClick, className = "",
   },
   ref,
 ) {
-  const effectiveVolume = isMobile ? 1 : volume;
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
   const videoRef = useRef<HTMLVideoElement>(null);
   const videoElementRefRef = useRef(videoElementRef);
   videoElementRefRef.current = videoElementRef;
@@ -637,10 +672,26 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const consumedStartKeyRef = useRef("");
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+  const hlsLevelRef = useRef(hlsLevel);
+  hlsLevelRef.current = hlsLevel;
+  const onHlsLevelsChangeRef = useRef(onHlsLevelsChange);
+  onHlsLevelsChangeRef.current = onHlsLevelsChange;
+  const lastLevelsSigRef = useRef("");
+  const emitHlsLevels = useCallback((levels: HlsQualityLevel[]) => {
+    const sig = levels.length
+      ? levels.map((l) => `${l.index}:${l.width}x${l.height}:${l.bitrate}:${l.name ?? ""}`).join("|")
+      : "";
+    if (sig === lastLevelsSigRef.current) return;
+    lastLevelsSigRef.current = sig;
+    onHlsLevelsChangeRef.current?.(levels);
+  }, []);
   const reportedSizeRef = useRef({ key: "", w: 0, h: 0 });
   const reportedDurationRef = useRef(0);
   const measurementRef = useRef({ key: measurementKey, onSize });
   measurementRef.current = { key: measurementKey, onSize };
+  const portraitOwnerRef = useRef<symbol | null>(null);
+  if (!portraitOwnerRef.current) portraitOwnerRef.current = Symbol("video-surface");
+  const reportPortraitDockRef = useRef(false);
   const [ready, setReady] = useState(false);
   const [outroCountdown, setOutroCountdown] = useState<number | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -775,6 +826,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const suspended = suspendReason !== null && !inPip;
   const suspendedRef = useRef(suspended);
   suspendedRef.current = suspended;
+  reportPortraitDockRef.current = Boolean(reportPortraitDock && active && !suspended);
   const suspendReasonRef = useRef(suspendReason);
   suspendReasonRef.current = suspendReason;
   const pauseStopTimerRef = useRef<number | undefined>(undefined);
@@ -834,6 +886,40 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       setHlsTaskLoopInterval(sc, targetMs, streamIntervalMsMap, STREAM_CONTROLLER_TICK_MS);
     } catch { /* Guard defensively against internal hls.js version changes. */ }
   }, []);
+  const applyHlsLevel = useCallback((hls: Hls | null, level: number | undefined, beforeStartLoad = false) => {
+    if (!hls || !hls.levels.length) return;
+    const locked = typeof level === "number" && Number.isInteger(level) && level >= 0 && level < hls.levels.length;
+    const target = locked ? level : -1;
+    try {
+      if (locked) {
+        if (hls.capLevelToPlayerSize) hls.capLevelToPlayerSize = false;
+        if (hls.autoLevelCapping !== -1) hls.autoLevelCapping = -1;
+        if (hls.manualLevel !== target) {
+          if (beforeStartLoad) hls.loadLevel = target;
+          else if (!hls.hasEnoughToStart) hls.currentLevel = target;
+          else hls.nextLevel = target;
+          syncStreamController(hls, "normal");
+          traceRef.current("hls.level_change", { level: target, cap_to_size: false });
+        }
+      } else {
+        let changed = false;
+        if (hls.manualLevel !== -1) {
+          if (beforeStartLoad) hls.loadLevel = -1;
+          else if (!hls.hasEnoughToStart) hls.currentLevel = -1;
+          else hls.nextLevel = -1;
+          changed = true;
+        }
+        if (!hls.capLevelToPlayerSize) {
+          hls.capLevelToPlayerSize = true;
+          changed = true;
+        }
+        if (changed) {
+          syncStreamController(hls, "normal");
+          traceRef.current("hls.level_change", { level: -1, cap_to_size: true });
+        }
+      }
+    } catch { /* Guard defensively against internal hls.js state transitions. */ }
+  }, [syncStreamController]);
   const ratePropRef = useRef(rate);
   const rateRef = useRef(rate);
   const restoredRateRef = useRef<number | null>(null);
@@ -1034,7 +1120,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     finish?.(true);
     muteGuardUntilRef.current = 0;
   }, []);
-  const proxyRecovery = useProxyPlaybackRecovery(videoRef, src, activity, trace);
+  const proxyRecovery = useProxyPlaybackRecovery(videoRef, src, activity, trace, streamKey);
   const watchdog = usePlaybackWatchdog(videoRef, hlsRef, src, activity, proxyRecovery,
     message => { recoveryRef.current?.dispose(); onError?.(message); }, trace);
   useEffect(() => { onLoadingStatus?.(watchdog.status); }, [watchdog.status, onLoadingStatus]);
@@ -1066,9 +1152,26 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       // for the next metadata/resize event instead of losing the size forever.
       if (current.onSize?.(w, h, current.key) !== false) {
         reportedSizeRef.current = { key: current.key, w, h };
+        if (reportPortraitDockRef.current && portraitOwnerRef.current) {
+          reportDesktopVideoDimensions(w, h, portraitOwnerRef.current);
+        }
       }
     }
   };
+
+  useEffect(() => {
+    const owner = portraitOwnerRef.current;
+    if (!owner) return undefined;
+    if (!reportPortraitDock || !active || suspended || !src) {
+      clearDesktopVideoDimensions(owner);
+      return undefined;
+    }
+    const v = videoRef.current;
+    if (v && attachedSource.current === latestSource.current && v.readyState >= 1 && v.videoWidth > 0 && v.videoHeight > 0) {
+      reportDesktopVideoDimensions(v.videoWidth, v.videoHeight, owner);
+    }
+    return () => clearDesktopVideoDimensions(owner);
+  }, [reportPortraitDock, active, suspended, src]);
 
   useLayoutEffect(() => {
     // Re-emit existing metadata when the same source becomes current again.
@@ -1081,6 +1184,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     el: () => videoRef.current,
     play: (source = "handle", automatic = false) => activity.play(source, automatic),
     retry: watchdog.retry,
+    stash: (source = "stream_refresh", playWanted?: boolean, taint = false) => {
+      if (taint && hlsPoolRef.current) hlsPoolRef.current.tainted = true;
+      proxyRecovery.stash(source, playWanted);
+    },
     pause: (source?: string) => activity.pause(source),
     toggle: () => {
       const v = videoRef.current;
@@ -1140,13 +1247,17 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       rateRef.current = r;
       restoredRateRef.current = null;
       const v = videoRef.current;
-      if (v) v.playbackRate = r;
+      if (v) setVideoPlaybackRate(v, r);
     },
     mute: (m: boolean) => applyMutedRef.current(m),
-    volume: (vol: number) => { const v = videoRef.current; if (v) setVideoVolume(v, isMobile ? 1 : vol); },
+    volume: (vol: number) => {
+      volumeRef.current = vol;
+      const v = videoRef.current;
+      if (v) setVideoVolume(v, vol);
+    },
     isActive: () => activity.isActive(),
     isPlayWanted: () => activity.isPlayWanted(),
-  }), [clearPauseStopTimers, syncGapController, syncStreamController]);
+  }), [clearPauseStopTimers, syncGapController, syncStreamController, proxyRecovery.stash, watchdog.retry]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1161,9 +1272,9 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   }, []);
 
   const reapply = (v: HTMLVideoElement) => {
-    setVideoVolume(v, effectiveVolume);
+    setVideoVolume(v, volumeRef.current);
     if (pendingMutedRef.current === null && v.muted !== mutedRef.current) v.muted = mutedRef.current;
-    v.playbackRate = restoredRateRef.current ?? rateRef.current;
+    setVideoPlaybackRate(v, restoredRateRef.current ?? rateRef.current);
   };
 
   const destroyPooledHls = useCallback(() => {
@@ -1181,15 +1292,20 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   useEffect(() => {
     const video = videoRef.current;
     if (!video || suspended) {
-      if (suspended) destroyPooledHls();
+      if (suspended) {
+        emitHlsLevels([]);
+        destroyPooledHls();
+      }
       return;
     }
     if (!src) {
+      emitHlsLevels([]);
       video.pause();
       setReady(false);
       setOutroCountdown(null);
       return;
     }
+    emitHlsLevels([]);
     const revision = proxyRecovery.revision;
     onClearError?.();
     attachedSource.current = null;
@@ -1224,6 +1340,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       startKind = "proxy";
       startPos = resume.time > 0 ? resume.time : -1;
       restoredRateRef.current = Number.isFinite(resume.rate) && resume.rate > 0 ? resume.rate : null;
+      // Preserve explicit pause/play intent when the same logical stream swaps to a refreshed URL.
+      activity.setPlayWanted(resume.playing);
     } else if (hasInitialHistory && init.time) {
       startKind = "history";
       startPos = init.duration && init.duration > 0 ? Math.min(init.duration - 0.15, init.time) : init.time;
@@ -1259,15 +1377,16 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       pendingMutedFinishRef.current = null;
       finish?.(true);
       muteGuardUntilRef.current = 0;
-      setVideoVolume(v, effectiveVolume);
+      setVideoVolume(v, volumeRef.current);
       if (v.muted !== mutedRef.current) v.muted = mutedRef.current;
-      v.playbackRate = restoredRateRef.current ?? rateRef.current;
+      setVideoPlaybackRate(v, restoredRateRef.current ?? rateRef.current);
     };
     applySettings();
     attachedSource.current = src;
 
     const attachNative = () => {
       if (disposed || latestSource.current !== src || videoRef.current !== video) return;
+      emitHlsLevels([]);
       destroyPooledHls();
       if (playbackLogEnabled()) trace("source.load", { engine: "native", auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
       disconnectNative = connectNativeMedia(video, { ...source, engine: "native" }, {
@@ -1298,6 +1417,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       if (canReuse && pooled) {
         hls = pooled.hls;
         hls.config.startPosition = startPos;
+        hls.startLevel = -1;
+        hls.loadLevel = -1;
+        hls.autoLevelCapping = -1;
+        if (!hls.capLevelToPlayerSize) hls.capLevelToPlayerSize = true;
         if (playbackLogEnabled()) trace("source.load", { engine: "hls.js", reused: true, auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
       } else {
         destroyPooledHls();
@@ -1340,12 +1463,19 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       };
       const onManifestParsed = () => {
         if (disposed || latestSource.current !== src || hlsRef.current !== hls) return;
+        emitHlsLevels(mapHlsLevels(hls));
+        applyHlsLevel(hls, hlsLevelRef.current, true);
         // Resolve startPosition before startLoad without waiting for LEVEL_LOADED
         // (multi-variant master playlists never emit LEVEL_LOADED until startLoad runs).
         if (activity.isActive()) hls.startLoad(startPos);
         if (autoPlay && !resume) activity.play("manifest_autoplay", true);
         syncStreamController(hls, "normal");
         syncGapController(hls, video);
+      };
+      const onLevelsUpdated = () => {
+        if (disposed || latestSource.current !== src || hlsRef.current !== hls) return;
+        emitHlsLevels(mapHlsLevels(hls));
+        applyHlsLevel(hls, hlsLevelRef.current, false);
       };
       const onLevelLoaded = (_e: unknown, data: { details?: { totalduration?: number; live?: boolean } }) => {
         if (disposed || latestSource.current !== src || hlsRef.current !== hls) return;
@@ -1423,6 +1553,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       };
       hls.on(Hls.Events.MEDIA_ATTACHED, onMediaAttached);
       hls.on(Hls.Events.MANIFEST_PARSED, onManifestParsed);
+      hls.on(Hls.Events.LEVELS_UPDATED, onLevelsUpdated);
       hls.on(Hls.Events.LEVEL_LOADED, onLevelLoaded);
       hls.on(Hls.Events.FRAG_BUFFERED, onFragBuffered);
       hls.on(Hls.Events.BUFFER_EOS, onBufferEos);
@@ -1432,6 +1563,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       detachHlsListeners = () => {
         hls.off(Hls.Events.MEDIA_ATTACHED, onMediaAttached);
         hls.off(Hls.Events.MANIFEST_PARSED, onManifestParsed);
+        hls.off(Hls.Events.LEVELS_UPDATED, onLevelsUpdated);
         hls.off(Hls.Events.LEVEL_LOADED, onLevelLoaded);
         hls.off(Hls.Events.FRAG_BUFFERED, onFragBuffered);
         hls.off(Hls.Events.BUFFER_EOS, onBufferEos);
@@ -1459,6 +1591,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
 
     return () => {
       disposed = true;
+      emitHlsLevels([]);
       clearPauseStopTimers();
       stoppedByPauseRef.current = false;
       recoveryPendingRef.current = false;
@@ -1509,6 +1642,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src, preferDirect, proxyRecovery.revision, suspended]);
 
+  useEffect(() => {
+    applyHlsLevel(hlsRef.current, hlsLevel, false);
+  }, [hlsLevel, applyHlsLevel]);
+
   useEffect(() => () => { destroyPooledHls(); }, [destroyPooledHls]);
 
   useLayoutEffect(() => {
@@ -1533,8 +1670,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   }, []);
 
   useEffect(() => { applyMutedRef.current(muted); }, [muted]);
-  useEffect(() => { if (videoRef.current) setVideoVolume(videoRef.current, effectiveVolume); }, [effectiveVolume]);
-  useEffect(() => { if (videoRef.current) videoRef.current.playbackRate = rate; }, [rate]);
+  useEffect(() => { if (videoRef.current) setVideoVolume(videoRef.current, volume); }, [volume]);
+  useEffect(() => { if (videoRef.current) setVideoPlaybackRate(videoRef.current, rate); }, [rate]);
 
   const handleVideoError = () => {
     if (hlsRef.current || suspendedRef.current) return;

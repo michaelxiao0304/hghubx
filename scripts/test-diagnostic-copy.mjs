@@ -71,7 +71,7 @@ try {
           return { freedBytes, remainingBytes: 0, status: logStatus() };
         }
         if (command === "playback_log_write" || command === "debug_log" || command === "lan_session_stop" || command === "lan_update_local_snapshot") return;
-        if (command === "lan_list_peers" || command === "tv_peer_list" || command === "lan_discover_refresh") return [];
+        if (command === "lan_list_peers" || command === "tv_peer_list" || command === "lan_discover_refresh" || command === "source_cookie_list_all") return [];
         if (command === "lan_get_config") return { deviceId: "diag-fixture", deviceName: "Fixture Device", allowBackground: false };
         if (command === "net_diag") {
           fixture.diagCalls++;
@@ -111,7 +111,7 @@ try {
   const load = async () => {
     await page.goto(`${origin}tests/diagnostic-copy.html`);
     await page.waitForFunction(() => document.querySelector('[aria-label="播放诊断日志"]')?.disabled === false);
-    const trigger = page.locator("#settings-title-diagnostics");
+    const trigger = page.locator("#settings-title-storage");
     assert.equal(await trigger.getAttribute("aria-expanded"), "false");
     await trigger.click();
     assert.equal(await trigger.getAttribute("aria-expanded"), "true");

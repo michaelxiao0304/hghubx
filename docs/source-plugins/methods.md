@@ -1,6 +1,6 @@
 # 视频源插件方法参考
 
-[插件开发入口](README.md) · [开发流程与自检清单](checklist.md) · [宿主 API 与限额](host.md) · [插件类型声明](../../sdk/source-plugin/v1/index.d.ts)
+[插件开发入口](README.md) · [开发流程与自检清单](checklist.md) · [制源教训库](lessons.md) · [宿主 API 与限额](host.md) · [插件类型声明](../../sdk/source-plugin/v1/index.d.ts)
 
 本页描述 `apiVersion: "1"` 已有的插件方法。它们是 `source.js` 的 JavaScript 导出方法，不是
 客户端的 `api_*` IPC 命令名，也不是插件上游服务的 HTTP 接口。方法的输入以 Rust 委托为准，
@@ -16,7 +16,10 @@
   「当前视频源未实现该方法」；不要为不支持的操作伪造成功。
 - 只有成功查询且确实没有条目时才返回空数组。网络超时、鉴权失效、限流、服务器故障、数据格式错误、
   依赖的映射写入失败应报告错误；不要在通用 `catch` 中一律返回空列表。使用不带敏感信息的错误文字；
-  宿主识别 `HTTP 401`/状态 `401` 和以 `HTTP 三位状态码` 开头的错误；若需把上游业务错误（如密码错误、验证码失效、冷却提示）
+  宿主识别 `HTTP 401`/状态 `401` 和以 `HTTP 三位状态码` 开头的错误；若站点需要用户通过应用内浏览器获取/导入站点 Cookie 或完成人机过检，
+  请直接抛出 `new Error("SRC_COOKIE_REQUIRED: <简短原因>")` 或 `new Error("SRC_SITE_VERIFY: <简短原因>")`（**切勿在报错文案里硬编码「设置 → …」等客户端菜单路径**）：
+  客户端会剥离前缀并展示简短原因，高亮原地「站点验证与 Cookie」（TV 端高亮局域网同步 Cookie），在用户完成应用内浏览器获取、手动导入（含 Netscape `cookies.txt`）或局域网推送后自动持久化并注入后续授权 `host.fetch` 请求，同时原地自动重试；
+  若需把其他上游业务错误（如密码错误、验证码失效、冷却提示）
   原样展示给用户而不包裹为 `SRC_RUNTIME`，可抛出带 `err.code = "APP_ERROR"`（或 `err.userFacing = true`）的异常，
   宿主会做单行、去控制字符与 160 字符截断清洗后直接返回。不要使用以 `__` 开头的宿主内部错误标记。
 - 影片、帖子、作者和记录的 ID 用正的 JavaScript 安全整数。不同影片不能共用同一 ID，
@@ -65,14 +68,14 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
   `episodes` 的条目是 `{ ep_num, title, duration, status }`。集号用唯一的正整数并按实际选集
   顺序返回；不要为了填齐缺号伪造不存在的集。时长数值用秒。
 - `PlayInfo` 提供 `id`、`ep`、`title`、`duration`（秒，未知可填 `0`）和 `video_url`，可附
-  `video_url_hevc`、可选内联清单 `playlist`（及 `playlistBaseUrl`）、可选流级声明式解密 `decrypt`（兼容旧单流简写 `hlsKey`）与可选 `headers?: { Referer?: string; "User-Agent"?: string; Origin?: string }`。返回 `streams.main` / `streams.hevc` 也可由客户端归一化为相应地址；
-  只返回 HEVC 时宿主会用它补主地址。旧包的 `ep_num` 仍可读取，新包优先用 `ep`。
+  `video_url_hevc`、可选动态画质列表 `qualities`、可选内联清单 `playlist` / `playlistHevc` / `inlinePlaylists`（及 `playlistBaseUrl`）、可选流级声明式解密 `decrypt`（兼容旧单流简写 `hlsKey`）与可选 `headers?: { Referer?: string; "User-Agent"?: string; Origin?: string }`。返回 `streams.main` / `streams.hevc` 也可由客户端归一化为相应地址；
+  提供 `qualities`（最多 16 项；每项含 `id` 1～48 位 `[A-Za-z0-9._-]`、`label` 1～32 字符不含 `<>`、可选 `badge` 1～16 字符、`isAuto`/`default`/`width`/`height`/`bandwidth`，以及上游 `url` 或内联 `#EXTM3U` `playlist` + 可选 `playlistBaseUrl`）时，若 `video_url` 为空，宿主按 `default` → `isAuto` → 首项自动回填 `video_url`/`streams.main`；若 `video_url_hevc` 为空，按最高非自动档（`height`/`bandwidth` 优先且不同于主地址）自动回填 `video_url_hevc`/`streams.hevc`；只返回 HEVC 时宿主会用它补主地址。旧包的 `ep_num` 仍可读取，新包优先用 `ep`。
   播放地址应直接返回上游 HTTPS 媒体地址（切勿拼接本地协议前缀），并符合 [宿主媒体规则](host.md)；
-  当插件需在脚本内自行解密或组装 HLS 清单，或对直链/HLS 清单与分片声明运行时解密规则时，可返回 `playlist`（以 `#EXTM3U` 开头、上限 1 MiB，可选 `playlistBaseUrl` 用于解析相对 URI）与/或统一 `decrypt`（单条对象或最多 8 条有序数组，兼容旧简写 `hlsKey`）：
+  当插件需在脚本内自行解密或组装 HLS 清单（含音画分离多轨 fMP4/HLS 清单），或对直链/HLS 清单与分片声明运行时解密规则时，可返回 `playlist` / `playlistHevc`（各上限 1 MiB）、多轨内联子清单映射 `inlinePlaylists`（最多 16 项；键为 1～64 位 `[A-Za-z0-9._-]`，值须以 `#EXTM3U` 开头，单份上限 512 KiB、总计上限 2 MiB；主清单、`playlistHevc` 与 `qualities[].playlist` 中独立行或 `#EXT-X-MEDIA:...,URI="..."` 精确引用这些键时会自动改写为同作用域内联子清单并经 `/seg?u=` 改写分发，同时向下游传播 `headers`/`decrypt`/`hlsKey` 与同组预读上下文）、可选 `playlistBaseUrl` 与/或统一 `decrypt`（单条对象或最多 8 条有序数组，兼容旧简写 `hlsKey`）：
   - `kind: "hls-key"`：单条 `{ key, encoding?, iv?, uri? }` 或多条 `{ entries: [...] }`（最多 8 项），在内存按 128 位随机令牌绑定流作用域的 `#EXT-X-KEY` 注入或按 URI 精准覆写，经 `/hls` 与 `/seg` 全端一致改写分发；
   - `kind: "mp4-cenc"`：支持全部 4 种 ISO/IEC 23001-7 方案（`cenc`/`cens`/`cbc1`/`cbcs`，`scheme` 默认 `"auto"` 自动识别），支持单密钥（`key` + 可选 `kid` 过滤）与多轨道多 KID 映射（`keys`，最多 32 项）；原位解密并改写 `encv`/`enca` 及加密元数据 box（保持字节偏移与 `Content-Length` 不变），覆盖快启/片尾 `moov` 任意 `Range` 拖动（`cbc1`/`cbcs` 自动按样本边界对齐扩展读取）、分片 `moof` 整包解密及 HLS-fMP4（`#EXT-X-MAP` + `.m4s`）跨段轨道共享；
   - `kind: "bytes"`：指定 `target`（默认 `"segment"`，可选 `"playlist"`/`"all"`）与 1～8 步有序 `steps`（`strip-prefix`、`magic-scan`、`png-chunk`、`decompress`（`gzip`/`zlib`/`deflate-raw`）、`xor`、`rc4`、`aes`（`cbc`/`ctr`/`ecb`，AES-128/192/256，`pkcs7`/`none`，可选 `offset`/`limit`））；全流为 `xor` 或 `aes` CTR 时直接支持原生 HTTP `Range` 随机访问窗口解密，且可与 `mp4-cenc` 串联组合（先执行字节变换再解 CENC）。
-  宿主在返回前端前一律剥离原始 `playlist`/`playlistBaseUrl`/`hlsKey`/`decrypt` 字段，仅在内存中绑定当前源与请求作用域（LRU 有界且随清缓存/切线/切源/代理变更清空，绝不落盘或写入日志）；
+  宿主在返回前端前一律剥离原始 `inlinePlaylists`/`playlist`/`playlistHevc`/`playlistBaseUrl`、各画质项的 `playlist`/`playlistBaseUrl` 及 `hlsKey`/`decrypt` 字段，仅在内存中绑定当前源与请求作用域（LRU 有界且随清缓存/切线/切源/代理变更清空，绝不落盘或写入日志）；
   `headers` 仅白名单放行合法 `https://` `Referer`（不含控制字符、认证信息或本机/私网主机）、单行可打印 ASCII `User-Agent`（最多 256 字节）与合法 RFC 6454 `http(s)` `Origin`（不含路径、查询串、认证信息或本机/私网主机），`Cookie`、`Authorization` 与其他任意请求头都会被宿主剥离丢弃；有效头仅缓存在短生命周期有界表中供本流 `/hls`、`/seg` 代理附带，并在切换线路、代理或视频源时清空。
   声明 `capabilities.playback.mp4` 提供 MP4 等直链时，上游建议支持标准 HTTP `Range` 请求以便拖动与分段加载；
   `capabilities.playback.subtitles` 为保留字段，当前客户端暂未消费外挂字幕。
@@ -239,6 +242,7 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 | 导出方法 | 输入 | 成功响应及使用条件 |
 | --- | --- | --- |
 | `category` | `{ cate, page, size, sort, order?, jsonOnly }` | `Page<VideoCard>`；`cate` 为频道或分类键，`sort` 是 `channel.sorts` 声明的频道内分类/排序键或 `null`，`jsonOnly` 为布尔值；源声明顶层 `catalog.sorts` 时，标准版频道页另通过可选 `order` 字段传入当前选中的列表排序 key（未声明该字段或由预览/TV 入口调用时省略 `order`）。 |
+| `categories` | `{}` | `{ items: { id, name }[] }`；`id` 会作为 `category` 的 `cate` 传入，点选后进入已有频道页。未实现时宿主会标为 `supported: false`，标准版分类总览保持 manifest 频道不变；实现时分类总览在频道区块前另列「全部分类」。 |
 | `originalVideos` | `{ cate, page, size, sort, jsonOnly }` | `Page<VideoCard>`；由使用独立原创视频入口的目录触发，不需要站点提供该入口时可省略。 |
 | `topics` | `{}` | `{ items: TopicCard[] }`。 |
 | `topic` | `{ slug, page, size }` | `{ topic: TopicCard, videos: Page<VideoCard>, related?: TopicCard[] }`；`slug` 来自专题列表。 |
@@ -280,12 +284,14 @@ JSON 包校验要求 `capabilities.search`、`capabilities.detail.episodes` 为 
 
 ## 账号与互动
 
-只在上游已有账号体系时声明 `account`。宿主管理凭据绑定的线路和会话代次；普通输入对象不附
+只在上游已有账号体系时声明 `account`（制作或升级源时须同步排查第 2 集及以上分集、评论或互动是否存在登录门槛，切勿因第 1 集免费而误判无需登录）。宿主管理凭据绑定的线路和会话代次；普通输入对象不附
 `expectedUserId`、`expectedOrigin`，这些是客户端与宿主间的参数，不是插件方法入参。
+HGhubX 客户端内置默认注册表单仅要求输入一次密码；若上游注册需要**确认密码（输入两次）**、邮箱/短信验证码、图形验证码或特定密码长度限制，须在源清单 [`manifest.account`](host.md#包与清单) 的 `register.fields` 中如实声明（确认密码使用 `confirmOf` 指向主密码字段），若无需确认密码则保持单次密码字段即可，不开放注册时显式设 `register.enabled: false`。
 需登录的插件调用从 [`host.auth`](host.md) 获取宿主允许的凭据；不要另存一份、不写入日志，
-也不要通过任意扩展线路或外部域名转发凭据。若上游站点采用 Cookie 会话（例如 `HttpOnly` `Set-Cookie`），
+也不要通过任意扩展线路或外部域名转发凭据。若上游站点采用普通表单 Cookie 会话（例如 `HttpOnly` `Set-Cookie`），
 可在 `login`/`register` 中从 `res.cookies` 或 `res.cookieHeader` 读取会话值并作为 `token` 返回给宿主 `SessionStore`，
 后续受鉴权请求从 `host.auth.token` 取回并通过 `host.fetch({ ..., cookies })` 显式附带（切勿写入 `host.storage`）。
+若站点依赖第三方 OAuth、浏览器登录或站点级访问 Cookie 而无法经表单直登，插件无需在报错里指引用户翻找设置菜单，直接抛出 `new Error("SRC_COOKIE_REQUIRED: <简短原因>")` 即可；用户经应用内浏览器获取、手动导入或局域网同步的站点 Cookie 会自动按源持久化，并由宿主自动注入授权 `origins` 的 `host.fetch` / `host.fetchAsync` 请求。
 
 | 导出方法 | 输入 | 成功响应 |
 | --- | --- | --- |

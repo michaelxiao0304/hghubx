@@ -4,7 +4,7 @@
 
 ## 样式与组件
 
-- `src/styles/ios.css`：浅色珍珠底、深色炭灰底及语义色；玻璃材质用于导航、工具栏和弹层，内容保持实色。
+- `src/styles/ios.css`：浅色珍珠底、深色炭灰底及语义色；玻璃材质用于非视频覆盖区的导航、工具栏和弹层，内容与视频上方浮层保持实色（Android 标准版另按需独立加载 `src/styles/md3.css` / `md3-*.css` 提供原生 Material Design 3 界面风格与动态配色）。
 - `src/shared/ui/ios/controls.tsx`：原生按钮、输入框、表单、分段选择和表面容器。保留标准 HTML 属性、ref 和事件行为。
 - `src/shared/ui/ios/overlays.tsx`：统一 Sheet、Modal、GuideFrame，处理嵌套顺序、焦点循环/恢复、背景 inert 和返回键。
 - `src/shared/ui/cards.tsx`：统一封面比例、标题、副标题、状态和观看进度。
@@ -25,7 +25,7 @@
 
 移动播放器的首击现在立即切换净屏；230ms 只保留为第二击识别窗口，第二击恢复首击前的界面并切换播放。页面失活、锁定和切集时清理手势计时器。
 
-隐藏标签页与被覆盖栈页通过 `.ios-tab-pane-hidden` / `.ios-layer-hidden`（`visibility: hidden; content-visibility: hidden; contain: strict`）保留组件状态并跳过绘制与布局；去除封面徽章的逐项 backdrop-filter 及弹层背景的重复模糊。底栏选中层通过 transform 移动，避免逐帧更新 left；首页片单 ID 在内容未变化时复用，重复点击当前标签不再创建空导航栈。
+隐藏标签页与被覆盖栈页通过 `.ios-tab-pane-hidden` / `.ios-layer-hidden`（现代轨 `visibility: hidden; content-visibility: hidden; contain: strict`，旧引擎 CSS 轨 `< Chrome 111 / Safari 16.2` 自动剥离 `content-visibility: hidden/auto` 规避旧版 Blink `DisplayLock` 崩溃，详见 [build-release.md](../subsystems/build-release.md)）保留组件状态并跳过绘制与布局；全平台停用视频上方浮层与封面徽章的 `backdrop-filter` 回读。底栏选中层通过 transform 移动，避免逐帧更新 left；首页片单 ID 在内容未变化时复用，重复点击当前标签不再创建空导航栈。
 
 按钮按下反馈 55ms；分段选择滑块（260ms）、标签页切换（160ms）和页面进入（180ms）统一采用无过冲的 `--motion-glide` 缓动，弹层保留约 150–180ms 的快速退出，减少动态效果设置关闭过渡。开关遵循墨水主题强调色 `--p-primary`（深色 `#f4f1eb`/浅色 `#191919`），保留 `role="switch"` 与 44px 触摸区域。
 

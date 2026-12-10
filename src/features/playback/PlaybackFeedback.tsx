@@ -25,7 +25,7 @@ export function PlaybackFeedback({ error, waiting, status, onRetry, onLogin, onN
         <Button className="min-h-11 px-3" onClick={onRetry}>{tr("common.retry")}</Button>
         {onNetwork && <Button className="min-h-11 px-3" onClick={onNetwork}>{tr("network.settings")}</Button>}
       </div>
-      {!collapsed && <ErrorRecoveryActions variant="overlay" compact />}
+      {!collapsed && <ErrorRecoveryActions variant="overlay" compact error={error} onRetry={onRetry} />}
     </div>
   </div>;
   if (!waiting) return null;

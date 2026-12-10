@@ -1145,9 +1145,7 @@ pub async fn source_activate(
     let snap = tokio::task::spawn_blocking(move || store.activate(id))
         .await
         .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
-    super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
     super::browser_fetch::clear_all(Some(&app));
-    super::clearance::clear_transient_except(snap.active_source_id.as_deref());
     sync_active_source_side_effects().await;
     Ok(snap)
 }
@@ -1184,9 +1182,9 @@ pub async fn source_remove(app: tauri::AppHandle, id: String) -> Result<SourceSt
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     if removed {
-        super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
         super::browser_fetch::clear_for_source(Some(&app), &removed_id);
         let _ = super::clearance::clear_all_for_source(&removed_id);
+        emit_source_cookies_updated(&app, Some(&removed_id), false, 0, 0);
     }
     sync_active_source_side_effects().await;
     Ok(snap)
@@ -1223,10 +1221,12 @@ pub async fn source_remove_many(
     })
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
-    super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
     for removed_id in &removed_ids {
         super::browser_fetch::clear_for_source(Some(&app), removed_id);
         let _ = super::clearance::clear_all_for_source(removed_id);
+    }
+    if !removed_ids.is_empty() {
+        emit_source_cookies_updated(&app, None, false, 0, 0);
     }
     sync_active_source_side_effects().await;
     Ok(snap)
@@ -1443,7 +1443,7 @@ pub struct SourceSiteVerifyResult {
     pub status: super::clearance::SourceCookieStatus,
 }
 
-fn resolve_site_access_fixed_origins(source_id: &str, pkg: &SourcePackage) -> Vec<String> {
+pub(crate) fn resolve_site_access_fixed_origins(source_id: &str, pkg: &SourcePackage) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push_if_valid = |raw: &str| {
@@ -1499,6 +1499,25 @@ fn resolve_site_access_fixed_origins(source_id: &str, pkg: &SourcePackage) -> Ve
     out
 }
 
+fn emit_source_cookies_updated(
+    app: &tauri::AppHandle,
+    source_id: Option<&str>,
+    from_lan: bool,
+    cookie_count: usize,
+    origin_count: usize,
+) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        "hg:source-cookies-updated",
+        json!({
+            "sourceId": source_id,
+            "fromLan": from_lan,
+            "cookieCount": cookie_count,
+            "originCount": origin_count,
+        }),
+    );
+}
+
 #[tauri::command]
 pub async fn source_cookie_status(
     id: String,
@@ -1513,6 +1532,23 @@ pub async fn source_cookie_status(
             return Err(crate::i18n_err::key("error.sourceNotFound"));
         }
         Ok(super::clearance::status_for_source(&trimmed))
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?
+}
+
+#[tauri::command]
+pub async fn source_cookie_list_all(
+) -> Result<Vec<super::clearance::SourceCookieOverviewItem>, String> {
+    let store = store_arc();
+    tokio::task::spawn_blocking(move || {
+        let sources: Vec<(String, String)> = store
+            .snapshot()
+            .sources
+            .into_iter()
+            .map(|s| (s.id, s.name))
+            .collect();
+        Ok(super::clearance::list_all_source_cookie_statuses(&sources))
     })
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?
@@ -1540,6 +1576,13 @@ pub async fn source_import_cookies(
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     super::browser_fetch::clear_for_source(Some(&app), &clear_id);
+    emit_source_cookies_updated(
+        &app,
+        Some(&clear_id),
+        false,
+        status.cookie_count,
+        status.origins.len(),
+    );
     Ok(status)
 }
 
@@ -1547,24 +1590,70 @@ pub async fn source_import_cookies(
 pub async fn source_clear_cookies(
     app: tauri::AppHandle,
     id: String,
+    origin: Option<String>,
 ) -> Result<super::clearance::SourceCookieStatus, String> {
     let trimmed = id.trim().to_string();
     if trimmed.is_empty() {
         return Err(crate::i18n_err::key("error.sourceNotFound"));
     }
+    let trimmed_origin = origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let store = store_arc();
     let clear_id = trimmed.clone();
     let status = tokio::task::spawn_blocking(move || {
         if store.get_package(&trimmed).is_none() {
             return Err(crate::i18n_err::key("error.sourceNotFound"));
         }
-        super::clearance::clear_all_for_source(&trimmed)?;
-        Ok(super::clearance::status_for_source(&trimmed))
+        if let Some(orig) = trimmed_origin {
+            super::clearance::clear_origin_for_source(&trimmed, &orig)
+        } else {
+            super::clearance::clear_all_for_source(&trimmed)?;
+            Ok(super::clearance::status_for_source(&trimmed))
+        }
     })
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     super::browser_fetch::clear_for_source(Some(&app), &clear_id);
+    emit_source_cookies_updated(
+        &app,
+        Some(&clear_id),
+        false,
+        status.cookie_count,
+        status.origins.len(),
+    );
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn source_clear_all_cookies(app: tauri::AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(super::clearance::clear_all_sources)
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    super::browser_fetch::clear_all(Some(&app));
+    emit_source_cookies_updated(&app, None, false, 0, 0);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn browser_verify_confirm() -> Result<bool, String> {
+    Ok(super::browser_fetch::confirm_active_capture())
+}
+
+#[tauri::command]
+pub fn browser_verify_reload() -> Result<bool, String> {
+    Ok(super::browser_fetch::reload_active_capture())
+}
+
+#[tauri::command]
+pub fn browser_verify_bounds(x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Ok(());
+    }
+    super::browser_fetch::set_embedded_bounds(x, y, width.max(0.0), height.max(0.0));
+    Ok(())
 }
 
 #[tauri::command]
@@ -1608,51 +1697,126 @@ pub async fn source_verify_site(
         }
     }
 
-    // Clear stale WebView and transient clearance state for this source so verification starts clean.
-    super::clearance::clear_transient_for_source(&trimmed);
+    // Clear stale WebView and transient routing state for this source so manual capture starts clean.
+    super::clearance::clear_transient_routing_for_source(&trimmed);
     super::browser_fetch::clear_for_source(Some(&app), &trimmed);
-    let manual_cookies =
-        super::clearance::manual_cookies_for_origin(&trimmed, &entry_url, &cookie_origins);
+    let existing_cookies = {
+        let sid = trimmed.clone();
+        let entry_for_cookies = entry_url.clone();
+        let origins_for_cookies = cookie_origins.clone();
+        tokio::task::spawn_blocking(move || {
+            super::clearance::persisted_cookies_for_origin(
+                &sid,
+                &entry_for_cookies,
+                &origins_for_cookies,
+            )
+        })
+        .await
+        .unwrap_or_default()
+    };
     let bf_req = super::browser_fetch::BrowserFetchRequest {
         source_id: trimmed.clone(),
         source_name: pkg.manifest.name.clone(),
         url: entry_url.as_str().to_string(),
         headers: HashMap::new(),
-        request_cookies: manual_cookies,
+        request_cookies: existing_cookies,
         allowed_origins: allowed_origins.clone(),
         navigation_origins,
         cookie_origins: cookie_origins.clone(),
-        timeout_ms: 25_000,
+        timeout_ms: 300_000,
         wait_for_selector: None,
         wait_ms: 0,
         render: true,
         allow_interactive: true,
+        manual_capture: true,
+        allow_any_https_nav: true,
         cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cancel_notify: Arc::new(tokio::sync::Notify::new()),
     };
 
     let bf_resp = super::browser_fetch::execute(bf_req).await?;
-    if super::browser_fetch::looks_like_challenge_page(bf_resp.status, "", &bf_resp.text) {
+
+    let final_url_authorized = url::Url::parse(&bf_resp.url)
+        .ok()
+        .filter(|u| u.scheme() == "https" && super::browser_fetch::origin_allowed(u, &cookie_origins));
+    let final_url = final_url_authorized
+        .clone()
+        .unwrap_or_else(|| entry_url.clone());
+
+    let mut captured_by_origin: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    > = std::collections::BTreeMap::new();
+    for (raw_origin, map) in &bf_resp.cookies_by_origin {
+        if map.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(raw_origin) else {
+            continue;
+        };
+        if parsed.scheme() != "https" || !super::browser_fetch::origin_allowed(&parsed, &cookie_origins)
+        {
+            continue;
+        }
+        let norm_origin = parsed.origin().ascii_serialization();
+        let bucket = captured_by_origin.entry(norm_origin).or_default();
+        for (k, v) in map {
+            bucket.insert(k.clone(), v.clone());
+        }
+    }
+    if captured_by_origin.is_empty() && !bf_resp.cookies.is_empty() {
+        if let Some(ref auth_url) = final_url_authorized {
+            captured_by_origin.insert(
+                auth_url.origin().ascii_serialization(),
+                bf_resp.cookies.clone(),
+            );
+        }
+    }
+
+    let captured_total: usize = captured_by_origin
+        .values()
+        .map(std::collections::BTreeMap::len)
+        .sum();
+    if captured_total == 0 {
         return Err(crate::i18n_err::key("error.sourceSiteVerifyIncomplete"));
     }
 
-    let final_url = url::Url::parse(&bf_resp.url).unwrap_or(entry_url);
-    let final_origin = final_url.origin().ascii_serialization();
-    super::clearance::record_clearance(
-        &trimmed,
-        &final_origin,
-        &bf_resp.cookies,
-        bf_resp.user_agent.as_deref(),
-    );
+    let persist_id = trimmed.clone();
+    let persist_ua = bf_resp.user_agent.clone();
+    let post_persist_status = tokio::task::spawn_blocking(move || -> Result<super::clearance::SourceCookieStatus, String> {
+        for (origin, cookies) in &captured_by_origin {
+            super::clearance::record_browser_cookies(
+                &persist_id,
+                origin,
+                cookies,
+                persist_ua.as_deref(),
+                "browser",
+                true,
+            )?;
+        }
+        Ok(super::clearance::status_for_source(&persist_id))
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
 
+    if post_persist_status.cookie_count == 0 {
+        return Err(crate::i18n_err::key("error.sourceSiteVerifyIncomplete"));
+    }
+
+    let probe_url = if super::browser_fetch::origin_allowed(&final_url, &allowed_origins) {
+        final_url.clone()
+    } else {
+        entry_url.clone()
+    };
+    let probe_origin = probe_url.origin().ascii_serialization();
     let prepared = super::clearance::prepare_http_request(
         &trimmed,
-        &final_url,
+        &probe_url,
         &cookie_origins,
         &std::collections::BTreeMap::new(),
     );
     let native_verified = super::runtime::probe_http_clearance_recheck(
-        final_url.as_str(),
+        probe_url.as_str(),
         &allowed_origins,
         &cookie_origins,
         prepared.cookies,
@@ -1664,15 +1828,22 @@ pub async fn source_verify_site(
     if !native_verified {
         super::clearance::mark_prefer_browser(
             &trimmed,
-            &final_origin,
-            bf_resp.cookies.get("cf_clearance").cloned(),
+            &probe_origin,
+            prepared.sent_cf_clearance,
         );
     } else if active_source_id_opt().as_deref() != Some(trimmed.as_str()) {
-        // Native HTTP already works with synced clearance; release idle WebView for inactive source.
+        // Native HTTP already works with synced cookies; release idle WebView for inactive source.
         super::browser_fetch::clear_if_touched(Some(&app), &trimmed);
     }
 
     let status = super::clearance::status_for_source(&trimmed);
+    emit_source_cookies_updated(
+        &app,
+        Some(&trimmed),
+        false,
+        status.cookie_count,
+        status.origins.len(),
+    );
     Ok(SourceSiteVerifyResult {
         verified: true,
         native_verified,
@@ -1773,9 +1944,11 @@ pub(crate) fn persisted_line_matches_source(ctx: &PersistedLineMatch<'_>) -> boo
     }
     let is_active_fixed = ctx.active_origins.iter().any(|o| o.eq_ignore_ascii_case(ctx.base));
     if !ctx.boot {
-        return is_active_fixed || ctx.trusted_mirror;
+        return is_active_fixed
+            || ctx.trusted_mirror
+            || (ctx.active_supports_lines && ctx.saved_source_id.is_some());
     }
-    if ctx.saved_source_id.is_some() || is_active_fixed || ctx.trusted_mirror {
+    if is_active_fixed || ctx.trusted_mirror || (ctx.active_supports_lines && ctx.saved_source_id.is_some()) {
         return true;
     }
     if ctx.inactive_origins.iter().any(|o| o.eq_ignore_ascii_case(ctx.base)) {
@@ -1893,8 +2066,253 @@ pub(crate) async fn invoke_active_with_fallback(
     .await
 }
 
+const MAX_PLAY_QUALITIES: usize = 16;
+const MAX_QUALITY_ID_LEN: usize = 48;
+const MAX_QUALITY_LABEL_CHARS: usize = 32;
+const MAX_QUALITY_BADGE_CHARS: usize = 16;
+
 fn non_empty_str(v: Option<&Value>) -> Option<&Value> {
     v.filter(|x| !x.is_null() && x.as_str().is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn is_valid_quality_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_QUALITY_ID_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn sanitize_quality_text(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_control() || ch == '<' || ch == '>' {
+            return None;
+        }
+        count += 1;
+        if count > max_chars {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn positive_u64(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then_some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 1.0 && f <= (u64::MAX as f64) {
+            return Some(f.round() as u64);
+        }
+    }
+    None
+}
+
+fn is_inline_m3u8_text(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(|s| {
+        s.trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with("#EXTM3U")
+    })
+}
+
+fn normalize_play_qualities(raw: &Value) -> Vec<Value> {
+    let Some(items) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(MAX_PLAY_QUALITIES));
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for item in items {
+        if out.len() >= MAX_PLAY_QUALITIES {
+            break;
+        }
+        let Some(map) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = map
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_quality_id(s))
+        else {
+            continue;
+        };
+        let Some(label) = map
+            .get("label")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_quality_text(s, MAX_QUALITY_LABEL_CHARS))
+        else {
+            continue;
+        };
+        let clean_url = map
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| {
+                !u.is_empty()
+                    && !u.chars().any(char::is_control)
+                    && !crate::media_referer::is_inline_media_url(u)
+                    && (u.starts_with("http://") || u.starts_with("https://"))
+            })
+            .map(str::to_owned);
+        let raw_playlist = map
+            .get("playlist")
+            .filter(|v| is_inline_m3u8_text(Some(v)))
+            .cloned();
+        if clean_url.is_none() && raw_playlist.is_none() {
+            continue;
+        }
+        if !seen_ids.insert(id.to_string()) {
+            continue;
+        }
+        let mut clean = serde_json::Map::new();
+        clean.insert("id".into(), Value::String(id.to_string()));
+        clean.insert("label".into(), Value::String(label));
+        if let Some(url) = clean_url {
+            clean.insert("url".into(), Value::String(url));
+        }
+        if let Some(playlist) = raw_playlist {
+            clean.insert("playlist".into(), playlist);
+            if let Some(base) = map
+                .get("playlistBaseUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            {
+                clean.insert("playlistBaseUrl".into(), Value::String(base.to_string()));
+            }
+        }
+        if let Some(is_auto) = map.get("isAuto").and_then(Value::as_bool) {
+            clean.insert("isAuto".into(), Value::Bool(is_auto));
+        }
+        if let Some(is_default) = map.get("default").and_then(Value::as_bool) {
+            clean.insert("default".into(), Value::Bool(is_default));
+        }
+        if let Some(width) = positive_u64(map.get("width")) {
+            clean.insert("width".into(), Value::from(width));
+        }
+        if let Some(height) = positive_u64(map.get("height")) {
+            clean.insert("height".into(), Value::from(height));
+        }
+        if let Some(bandwidth) = positive_u64(map.get("bandwidth")) {
+            clean.insert("bandwidth".into(), Value::from(bandwidth));
+        }
+        if let Some(badge) = map
+            .get("badge")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_quality_text(s, MAX_QUALITY_BADGE_CHARS))
+        {
+            clean.insert("badge".into(), Value::String(badge));
+        }
+        out.push(Value::Object(clean));
+    }
+    out
+}
+
+/// Populate missing `video_url`/`streams.main` and `video_url_hevc`/`streams.hevc`
+/// from finalized `qualities[]` for full backward compatibility with legacy consumers.
+pub(crate) fn backfill_streams_from_qualities(obj: &mut serde_json::Map<String, Value>) {
+    let existing_main = non_empty_str(obj.get("video_url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let need_hevc = non_empty_str(obj.get("video_url_hevc")).is_none();
+
+    let (picked_main, picked_hevc) = {
+        let Some(items) = obj.get("qualities").and_then(Value::as_array) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let playable: Vec<&serde_json::Map<String, Value>> = items
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|q| non_empty_str(q.get("url")).is_some())
+            .collect();
+        if playable.is_empty() {
+            return;
+        }
+
+        let picked_main = if existing_main.is_none() {
+            playable
+                .iter()
+                .copied()
+                .find(|q| q.get("default").and_then(Value::as_bool) == Some(true))
+                .or_else(|| {
+                    playable
+                        .iter()
+                        .copied()
+                        .find(|q| q.get("isAuto").and_then(Value::as_bool) == Some(true))
+                })
+                .or_else(|| playable.first().copied())
+                .and_then(|q| q.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+
+        let effective_main = existing_main.as_deref().or(picked_main.as_deref());
+        let picked_hevc = if need_hevc {
+            let mut best: Option<(u64, u64, &str)> = None;
+            for q in &playable {
+                if q.get("isAuto").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let Some(url) = q.get("url").and_then(Value::as_str) else {
+                    continue;
+                };
+                if effective_main == Some(url) {
+                    continue;
+                }
+                let height = positive_u64(q.get("height")).unwrap_or(0);
+                let bw = positive_u64(q.get("bandwidth")).unwrap_or(0);
+                let better = match best {
+                    None => true,
+                    Some((bh, bbw, _)) => (height, bw) > (bh, bbw),
+                };
+                if better {
+                    best = Some((height, bw, url));
+                }
+            }
+            best.map(|(_, _, u)| u.to_owned())
+        } else {
+            None
+        };
+        (picked_main, picked_hevc)
+    };
+
+    if let Some(url) = picked_main {
+        obj.insert("video_url".into(), Value::String(url.clone()));
+        if let Some(streams) = obj.get_mut("streams").and_then(Value::as_object_mut) {
+            if non_empty_str(streams.get("main")).is_none() {
+                streams.insert("main".into(), Value::String(url));
+            }
+        } else {
+            let mut streams = serde_json::Map::new();
+            streams.insert("main".into(), Value::String(url));
+            obj.insert("streams".into(), Value::Object(streams));
+        }
+    }
+
+    if let Some(url) = picked_hevc {
+        obj.insert("video_url_hevc".into(), Value::String(url.clone()));
+        if let Some(streams) = obj.get_mut("streams").and_then(Value::as_object_mut) {
+            if non_empty_str(streams.get("hevc")).is_none() {
+                streams.insert("hevc".into(), Value::String(url));
+            }
+        } else {
+            let mut streams = serde_json::Map::new();
+            streams.insert("hevc".into(), Value::String(url));
+            obj.insert("streams".into(), Value::Object(streams));
+        }
+    }
 }
 
 /// Shared play-info normalizer used by plugin `playback`.
@@ -1913,7 +2331,26 @@ pub(crate) fn normalize_play_info(info: &mut Value) {
             }
         }
     }
-    if non_empty_str(obj.get("video_url")).is_none() {
+    let mut has_pending_inline_quality = false;
+    if let Some(raw_qualities) = obj.remove("qualities") {
+        let normalized = normalize_play_qualities(&raw_qualities);
+        has_pending_inline_quality = normalized.iter().any(|q| {
+            q.as_object()
+                .is_some_and(|m| m.contains_key("playlist"))
+        });
+        if !normalized.is_empty() {
+            obj.insert("qualities".into(), Value::Array(normalized));
+        }
+    }
+    let has_pending_inline_top =
+        is_inline_m3u8_text(obj.get("playlist")) || is_inline_m3u8_text(obj.get("playlistHevc"));
+    if !has_pending_inline_quality && !has_pending_inline_top {
+        backfill_streams_from_qualities(obj);
+    }
+    if !has_pending_inline_quality
+        && !is_inline_m3u8_text(obj.get("playlist"))
+        && non_empty_str(obj.get("video_url")).is_none()
+    {
         if let Some(hevc) = non_empty_str(obj.get("video_url_hevc")).cloned() {
             obj.insert("video_url".into(), hevc);
         }
@@ -1928,5 +2365,19 @@ pub(crate) fn normalize_play_info(info: &mut Value) {
 
 #[cfg(test)]
 pub(crate) fn has_play_url(info: &Value) -> bool {
-    non_empty_str(info.get("video_url")).is_some() || non_empty_str(info.get("video_url_hevc")).is_some()
+    non_empty_str(info.get("video_url")).is_some()
+        || non_empty_str(info.get("video_url_hevc")).is_some()
+        || is_inline_m3u8_text(info.get("playlist"))
+        || is_inline_m3u8_text(info.get("playlistHevc"))
+        || info
+            .get("qualities")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|q| {
+                    q.as_object().is_some_and(|m| {
+                        non_empty_str(m.get("url")).is_some()
+                            || is_inline_m3u8_text(m.get("playlist"))
+                    })
+                })
+            })
 }

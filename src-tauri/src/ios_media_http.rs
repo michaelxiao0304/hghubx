@@ -1,8 +1,12 @@
-//! iOS AVFoundation cannot fetch WKWebView custom schemes. Give native video a
-//! process-local, capability-protected HTTP endpoint without exposing images or
-//! the business API. The listener exists only after the first player asks for it.
+//! Process-local, capability-protected loopback HTTP media bridge for native
+//! `<video>` playback on platforms where `hg://` custom scheme cannot serve
+//! direct media cleanly: iOS AVFoundation cannot fetch WKWebView's `hg://`,
+//! and HarmonyOS ArkWeb/Chromium ignores HTTP `206`/`Content-Range` on
+//! non-HTTP schemes (`hg://`). Exposes only `/hls` and `/seg` (never `/img`
+//! or business APIs), and starts only when the first player asks for it.
 
 use crate::media_range::MediaBody;
+use ring::rand::{SecureRandom, SystemRandom};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,7 +41,8 @@ struct Endpoint {
 impl Endpoint {
     fn new(port: u16) -> Result<Self, String> {
         let mut random = [0_u8; 32];
-        getrandom::fill(&mut random)
+        SystemRandom::new()
+            .fill(&mut random)
             .map_err(|_| crate::i18n_err::key("error.mediaChannelTokenFailed"))?;
         let capability: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let host = format!("127.0.0.1:{port}");

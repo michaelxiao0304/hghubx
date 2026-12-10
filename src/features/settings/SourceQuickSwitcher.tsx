@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { api, isMobile, type SourceStateSnapshot } from "../../shared/api/api";
+import { api, hasBrowsableSourceOrigin, isMobile, type SourceStateSnapshot } from "../../shared/api/api";
+import { openSiteAccess } from "../../shared/model/quickOverlays";
 import { useSourceState, useToast } from "../../shared/model/store";
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
@@ -11,9 +12,19 @@ import { isDemoOfflineSource } from "../../shared/lib/demoSource";
 import { extractSourceChangedSnapshot, notifySourceChanged } from "../../shared/lib/sourceEvents";
 import { STORAGE_KEYS } from "../../shared/storage/storage";
 import {
-  EMPTY_ORGANIZATION, filterOrganizedSources, organizationEntry, readSourceOrganization,
+  EMPTY_ORGANIZATION, filterOrganizedSources, organizationEntry, readSourceOrganization, sourceDisplayName,
 } from "./sourceOrganization";
 import { readSourceChecks, sourceCheckFor, type SourceCheckSnapshot } from "./useSourceChecks";
+
+function IShield({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" />
+      <path d="m9.5 12.2 1.8 1.8 3.5-3.8" />
+    </svg>
+  );
+}
 
 export default function SourceQuickSwitcher({ open, onClose, onManage }: {
   open: boolean;
@@ -271,6 +282,8 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
             >
               {orderedSources.map((src) => {
                 const entry = organizationEntry(organization, src.id);
+                const displayName = sourceDisplayName(src, organization);
+                const origName = entry.alias && entry.alias !== src.name ? src.name : "";
                 const groupName = entry.groupId ? groupNames.get(entry.groupId) : undefined;
                 const checkResult = sourceCheckFor(checks, src);
                 const healthLabel = checkResult
@@ -281,9 +294,11 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                       : tr("settings.checkDidNotPass")
                   : "";
                 const switching = busyId === src.id;
-                return (
+                const showSiteAccessShortcut =
+                  src.active && !isDemoOfflineSource(src) && hasBrowsableSourceOrigin(src.origins);
+                const rowButton = (
                   <Button
-                    key={src.id}
+                    key={showSiteAccessShortcut ? undefined : src.id}
                     type="button"
                     role="radio"
                     aria-checked={src.active}
@@ -292,8 +307,8 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                     data-autofocus={src.active ? "" : undefined}
                     disabled={!!busyId}
                     onFocus={() => setFocusedId(src.id)}
-                    onClick={() => void selectSource(src.id, src.name, src.active)}
-                    className={`w-full min-h-12 px-3 py-2.5 rounded-(--r-md) text-left flex items-center justify-between gap-3 transition-colors pressable ${
+                    onClick={() => void selectSource(src.id, displayName, src.active)}
+                    className={`${showSiteAccessShortcut ? "flex-1 min-w-0" : "w-full"} min-h-12 px-3 py-2.5 rounded-(--r-md) text-left flex items-center justify-between gap-3 transition-colors pressable ${
                       src.active
                         ? "bg-primary/14 ring-1 ring-primary/45 text-on"
                         : "bg-s2 text-on"
@@ -319,15 +334,16 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                             <span className="sr-only">{healthLabel}</span>
                           </>
                         )}
-                        <span className="text-[14px] font-semibold truncate">{src.name}</span>
+                        <span className="text-[14px] font-semibold truncate">{displayName}</span>
                         <span className="shrink-0 text-[11px] font-mono text-dim">v{src.version}</span>
                         {isDemoOfflineSource(src) && (
                           <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-s3 text-[10px] font-medium text-mut">{tr("common.demo")}</span>
                         )}
                       </div>
-                      {(groupName || entry.note) && (
+                      {(groupName || origName || entry.note) && (
                         <div className="flex items-center gap-1.5 min-w-0 text-[12px] text-mut">
                           {groupName && <span className="shrink-0 px-1.5 py-px rounded-md bg-s3 text-[11px]">{groupName}</span>}
+                          {origName && <span className="shrink-0 truncate max-w-[45%]">{origName}</span>}
                           {entry.note && <span className="truncate">{entry.note}</span>}
                         </div>
                       )}
@@ -343,6 +359,24 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                       ) : null}
                     </div>
                   </Button>
+                );
+                if (!showSiteAccessShortcut) return rowButton;
+                return (
+                  <div key={src.id} className="flex items-stretch gap-1.5">
+                    {rowButton}
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={!!busyId}
+                      aria-label={tr("source.siteAccess")}
+                      title={tr("source.siteAccess")}
+                      onClick={() => openSiteAccess(src.id)}
+                      className="shrink-0 min-h-12 px-3 rounded-(--r-md) bg-s2 text-mut hover:text-on inline-flex items-center justify-center gap-1.5 text-[12px] font-medium pressable"
+                    >
+                      <IShield size={15} />
+                      {!isMobile && <span>{tr("source.cookieManagerButton")}</span>}
+                    </Button>
+                  </div>
                 );
               })}
             </div>
