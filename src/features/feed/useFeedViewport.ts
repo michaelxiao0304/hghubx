@@ -34,6 +34,80 @@ export type FeedPanel = "episodes" | "comments" | "article" | "detail" | "more" 
 
 type DesktopStep = { kind: "episode"; ep: number } | { kind: "video" } | { kind: "blocked"; message: string };
 
+/**
+ * Measure the exact CSS layout height of the feed scroll container.
+ * `clientHeight` rounds fractional CSS heights (e.g. 891.43px on 2.625x / 2.75x
+ * Android or 125%/150% desktop DPI) to an integer, accumulating drift against
+ * `%`-sized virtual spacers and `h-full` sections at deep indices.
+ */
+function measureFeedStepHeight(el: HTMLDivElement): number {
+  const clientH = el.clientHeight;
+  const rectH = el.getBoundingClientRect().height;
+  if (Number.isFinite(rectH) && rectH > 0 && (clientH <= 0 || Math.abs(rectH - clientH) <= 1.5)) {
+    return rectH;
+  }
+  return clientH > 0 ? clientH : 0;
+}
+
+function findFeedSection(el: HTMLDivElement, idx: number): HTMLElement | null {
+  const target = String(idx);
+  const children = el.children;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (child instanceof HTMLElement && child.dataset.feedIndex === target) return child;
+  }
+  return null;
+}
+
+/**
+ * Resolve the exact scrollTop that aligns `idx`'s rendered `<section>` flush with
+ * the top of `el`, avoiding cumulative subpixel rounding across deep lists.
+ */
+function measureFeedItemTop(el: HTMLDivElement, idx: number, stepHeight?: number): number {
+  if (idx <= 0) return 0;
+  const h = stepHeight && stepHeight > 0 ? stepHeight : measureFeedStepHeight(el);
+  const section = findFeedSection(el, idx);
+  if (section && !section.classList.contains("hidden")) {
+    const boxRect = el.getBoundingClientRect();
+    const secRect = section.getBoundingClientRect();
+    if (
+      Number.isFinite(boxRect.height) && boxRect.height > 0
+      && Number.isFinite(secRect.height) && secRect.height > 0
+      && (el.clientHeight <= 0 || Math.abs(boxRect.height - el.clientHeight) <= 1.5)
+    ) {
+      const exact = el.scrollTop + (secRect.top - boxRect.top);
+      if (Number.isFinite(exact) && exact >= 0) return exact;
+    }
+  }
+  return h > 0 ? idx * h : 0;
+}
+
+function resolveFeedScrollIndex(el: HTMLDivElement, stepHeight: number, count: number): number {
+  if (count <= 1 || stepHeight <= 0) return 0;
+  const boxRect = el.getBoundingClientRect();
+  if (
+    Number.isFinite(boxRect.height) && boxRect.height > 0
+    && (el.clientHeight <= 0 || Math.abs(boxRect.height - el.clientHeight) <= 1.5)
+  ) {
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    const children = el.children;
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (!(child instanceof HTMLElement) || child.dataset.feedIndex === undefined || child.classList.contains("hidden")) continue;
+      const idx = Number(child.dataset.feedIndex);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= count) continue;
+      const dist = Math.abs(child.getBoundingClientRect().top - boxRect.top);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx >= 0 && bestDist <= stepHeight * 0.6) return bestIdx;
+  }
+  return Math.max(0, Math.min(count - 1, Math.round(el.scrollTop / stepHeight)));
+}
+
 type Args = {
   playerRootRef: RefObject<HTMLDivElement | null>;
   boxRef: RefObject<HTMLDivElement | null>;
@@ -173,11 +247,12 @@ export function useFeedViewport({
   fullscreenRef.current = fullscreen;
   const swipeTimer = useRef(0);
   const goSettleTimer = useRef(0);
-  const pendingGoRef = useRef<{ target: number; id: number; el: HTMLDivElement; height: number; deadline: number } | null>(null);
+  const pendingGoRef = useRef<{ target: number; id: number; el: HTMLDivElement; height: number; targetTop: number; deadline: number } | null>(null);
   const scrollAnimRef = useRef<{ raf: number; target: number; id: number; el: HTMLDivElement; height: number } | null>(null);
   const draggingRef = useRef(false);
   const dragRafRef = useRef(0);
   const dragHeightRef = useRef(0);
+  const dragBaseTopRef = useRef<number | null>(null);
   const dragPendingRef = useRef<{ el: HTMLDivElement; top: number } | null>(null);
   const cancelDragRaf = useCallback(() => {
     if (dragRafRef.current) {
@@ -196,6 +271,7 @@ export function useFeedViewport({
     }
     cancelDragRaf();
     dragHeightRef.current = 0;
+    dragBaseTopRef.current = null;
     draggingRef.current = false;
   }, [cancelDragRaf]);
   const suppressScroll = useCallback((ms = 450) => {
@@ -246,10 +322,12 @@ export function useFeedViewport({
       && lastBoxHeightRef.current > 0,
     );
     const anchorNow = (targetBox: HTMLDivElement) => {
-      const h = targetBox.clientHeight || 1;
+      const h = measureFeedStepHeight(targetBox);
       lastBoxWidthRef.current = targetBox.clientWidth;
-      if (targetBox.clientHeight > 0) lastBoxHeightRef.current = targetBox.clientHeight;
-      const top = (fsRef.current || fullscreenRef.current) ? 0 : idxRef.current * h;
+      if (h > 0) lastBoxHeightRef.current = h;
+      const isFs = fsRef.current || fullscreenRef.current;
+      if (!isFs && h <= 0) return;
+      const top = isFs ? 0 : measureFeedItemTop(targetBox, idxRef.current, h);
       if (Math.abs(targetBox.scrollTop - top) > 1) {
         anchoredScroll.current = top;
         targetBox.scrollTop = top;
@@ -290,16 +368,21 @@ export function useFeedViewport({
       }
       syncViewportIfChanged();
       const box = boxRef.current;
-      if (!box || box.clientHeight <= 0) return;
-      const h = box.clientHeight;
-      if (lastBoxHeightRef.current > 0 && Math.abs(h - lastBoxHeightRef.current) <= 1 && box.clientWidth === lastBoxWidthRef.current) return;
-      lastBoxWidthRef.current = el.clientWidth;
+      if (!box) return;
+      const h = measureFeedStepHeight(box);
+      if (h <= 0) return;
+      const heightDelta = Math.abs(h - lastBoxHeightRef.current);
+      if (lastBoxHeightRef.current > 0 && heightDelta <= 0.01 && box.clientWidth === lastBoxWidthRef.current) return;
+      const widthChanged = box.clientWidth !== lastBoxWidthRef.current;
+      lastBoxWidthRef.current = box.clientWidth;
       lastBoxHeightRef.current = h;
-      suppressScroll(350);
-      const top = (fsRef.current || fullscreenRef.current) ? 0 : idxRef.current * h;
-      if (Math.abs(box.scrollTop - top) > 1) {
-        anchoredScroll.current = top;
-        box.scrollTop = top;
+      const top = (fsRef.current || fullscreenRef.current) ? 0 : measureFeedItemTop(box, idxRef.current, h);
+      if (widthChanged || heightDelta > 1 || Math.abs(box.scrollTop - top) > 1) {
+        suppressScroll(350);
+        if (Math.abs(box.scrollTop - top) > 1) {
+          anchoredScroll.current = top;
+          box.scrollTop = top;
+        }
       }
     });
     ro.observe(el);
@@ -319,9 +402,9 @@ export function useFeedViewport({
   const animateMobileScroll = useCallback((el: HTMLDivElement, target: number, targetId: number, durationMs?: number) => {
     window.clearTimeout(swipeTimer.current);
     clearGoSettle();
-    const h = el.clientHeight;
+    const h = measureFeedStepHeight(el);
     if (h <= 0) return;
-    const targetTop = target * h;
+    const targetTop = measureFeedItemTop(el, target, h);
     const startTop = el.scrollTop;
     const dist = targetTop - startTop;
     const finish = () => {
@@ -344,9 +427,10 @@ export function useFeedViewport({
     scrollAnimRef.current = anim;
     const step = (now: number) => {
       if (scrollAnimRef.current !== anim) return;
+      const liveH = measureFeedStepHeight(el);
       if (!activeRef.current || fsRef.current || fullscreenRef.current || pinchRef.current
         || performance.now() < suppressScrollUntilRef.current
-        || boxRef.current !== el || el.clientHeight <= 0 || Math.abs(el.clientHeight - h) > 1
+        || boxRef.current !== el || liveH <= 0 || Math.abs(liveH - h) > 1
         || idsRef.current[target] !== targetId) {
         scrollAnimRef.current = null;
         return;
@@ -376,9 +460,10 @@ export function useFeedViewport({
       if (!pending || !activeRef.current || fsRef.current || fullscreenRef.current || pinchRef.current
         || performance.now() < suppressScrollUntilRef.current) return;
       const { target, id, el, height } = pending;
-      if (boxRef.current !== el || el.clientHeight <= 0 || Math.abs(el.clientHeight - height) > 1) return;
+      const liveH = measureFeedStepHeight(el);
+      if (boxRef.current !== el || liveH <= 0 || Math.abs(liveH - height) > 1) return;
       if (idsRef.current[target] !== id) return;
-      const targetTop = target * el.clientHeight;
+      const targetTop = measureFeedItemTop(el, target, liveH);
       if (Math.abs(el.scrollTop - targetTop) > 1) {
         anchoredScroll.current = targetTop;
         el.scrollTop = targetTop;
@@ -394,10 +479,11 @@ export function useFeedViewport({
   const onScroll = useCallback(() => {
     if (!activeRef.current || fsRef.current || fullscreenRef.current || pinchRef.current || isNativePipActive()) return;
     const el = boxRef.current;
-    if (!el || el.clientHeight <= 0) return;
-    const h = el.clientHeight;
+    if (!el) return;
+    const h = measureFeedStepHeight(el);
+    if (h <= 0) return;
     if (performance.now() < suppressScrollUntilRef.current) {
-      const top = idxRef.current * h;
+      const top = measureFeedItemTop(el, idxRef.current, h);
       if (Math.abs(el.scrollTop - top) > 1) {
         anchoredScroll.current = top;
         el.scrollTop = top;
@@ -408,7 +494,7 @@ export function useFeedViewport({
       lastBoxWidthRef.current = el.clientWidth;
       lastBoxHeightRef.current = h;
       suppressScroll(350);
-      const top = idxRef.current * h;
+      const top = measureFeedItemTop(el, idxRef.current, h);
       anchoredScroll.current = top;
       el.scrollTop = top;
       return;
@@ -425,7 +511,7 @@ export function useFeedViewport({
     if (pending) {
       if (pending.el !== el || Math.abs(h - pending.height) > 1 || idsRef.current[pending.target] !== pending.id) {
         clearGoSettle();
-      } else if (Math.abs(el.scrollTop - pending.target * h) <= 1) {
+      } else if (Math.abs(el.scrollTop - pending.targetTop) <= 1) {
         const target = pending.target;
         clearGoSettle();
         window.clearTimeout(swipeTimer.current);
@@ -443,7 +529,7 @@ export function useFeedViewport({
         return;
       }
     }
-    const i = Math.max(0, Math.min(effectiveVideoIds.length - 1, Math.round(el.scrollTop / h)));
+    const i = resolveFeedScrollIndex(el, h, effectiveVideoIds.length);
     const id = idsRef.current[i];
     if (id === undefined) return;
     if (renderIndexRef.current !== i) {
@@ -455,13 +541,14 @@ export function useFeedViewport({
     swipeTimer.current = window.setTimeout(() => {
       // A layout transition can change the geometry before resize/scroll is delivered.
       // A queued scroll may only commit against the same active, stable list.
+      const liveH = boxRef.current === el ? measureFeedStepHeight(el) : 0;
       if (!activeRef.current || fsRef.current || fullscreenRef.current || pinchRef.current
         || scrollAnimRef.current || draggingRef.current
         || performance.now() < suppressScrollUntilRef.current || boxRef.current !== el
-        || Math.abs(el.clientHeight - h) > 1
-        || Math.max(0, Math.min(idsRef.current.length - 1, Math.round(el.scrollTop / el.clientHeight))) !== i
+        || liveH <= 0 || Math.abs(liveH - h) > 1
+        || resolveFeedScrollIndex(el, liveH, idsRef.current.length) !== i
         || idsRef.current[i] !== id) return;
-      const targetTop = i * el.clientHeight;
+      const targetTop = measureFeedItemTop(el, i, liveH);
       if (Math.abs(el.scrollTop - targetTop) > 1) {
         anchoredScroll.current = targetTop;
         el.scrollTop = targetTop;
@@ -480,17 +567,18 @@ export function useFeedViewport({
       return;
     }
     const el = boxRef.current;
-    if (!el || el.clientHeight <= 0) return;
-    const h = el.clientHeight;
+    if (!el) return;
+    const h = measureFeedStepHeight(el);
+    if (h <= 0) return;
     const targetId = idsRef.current[next];
     if (targetId === undefined) return;
     if (!isDesktop) {
       animateMobileScroll(el, next, targetId, next === idxRef.current ? 160 : undefined);
       return;
     }
+    const targetTop = measureFeedItemTop(el, next, h);
     if (next === idxRef.current) {
       clearGoSettle();
-      const targetTop = next * h;
       if (Math.abs(el.scrollTop - targetTop) > 1) {
         anchoredScroll.current = targetTop;
         el.scrollTop = targetTop;
@@ -498,8 +586,8 @@ export function useFeedViewport({
       return;
     }
     anchoredScroll.current = null;
-    pendingGoRef.current = { target: next, id: targetId, el, height: h, deadline: performance.now() + 900 };
-    el.scrollTo({ top: next * h, behavior: "smooth" });
+    pendingGoRef.current = { target: next, id: targetId, el, height: h, targetTop, deadline: performance.now() + 900 };
+    el.scrollTo({ top: targetTop, behavior: "smooth" });
     scheduleGoSettle(550);
   }, [boxRef, fs, isDesktop, effectiveVideoIds.length, resolveSwipe, clearGoSettle, animateMobileScroll, scheduleGoSettle]);
 
@@ -508,18 +596,23 @@ export function useFeedViewport({
       || scrollAnimRef.current || performance.now() < suppressScrollUntilRef.current) return;
     const el = boxRef.current;
     if (!el) return;
-    let h = draggingRef.current && dragHeightRef.current > 0 ? dragHeightRef.current : 0;
-    if (h <= 0) {
-      h = el.clientHeight;
-      if (h <= 0) return;
-      if (dy !== 0) dragHeightRef.current = h;
-    }
     const baseIdx = idxRef.current;
     const maxIdx = Math.max(0, idsRef.current.length - 1);
-    const baseTop = baseIdx * h;
+    let h = draggingRef.current && dragHeightRef.current > 0 ? dragHeightRef.current : 0;
+    let baseTop = draggingRef.current && dragBaseTopRef.current !== null ? dragBaseTopRef.current : -1;
+    if (h <= 0 || baseTop < 0) {
+      h = measureFeedStepHeight(el);
+      if (h <= 0) return;
+      baseTop = measureFeedItemTop(el, baseIdx, h);
+      if (dy !== 0) {
+        dragHeightRef.current = h;
+        dragBaseTopRef.current = baseTop;
+      }
+    }
     if (dy === 0) {
       cancelDragRaf();
       dragHeightRef.current = 0;
+      dragBaseTopRef.current = null;
       draggingRef.current = false;
       if (Math.abs(el.scrollTop - baseTop) > 0.5) {
         anchoredScroll.current = baseTop;
@@ -530,7 +623,8 @@ export function useFeedViewport({
     draggingRef.current = true;
     window.clearTimeout(swipeTimer.current);
     const clampedOffset = Math.max(-h * 0.92, Math.min(h * 0.92, -dy));
-    const nextTop = Math.max(0, Math.min(maxIdx * h, baseTop + clampedOffset));
+    const maxTop = baseIdx >= maxIdx ? baseTop : baseTop + h;
+    const nextTop = Math.max(0, Math.min(maxTop, baseTop + clampedOffset));
     if (typeof window.requestAnimationFrame !== "function") {
       anchoredScroll.current = nextTop;
       el.scrollTop = nextTop;
@@ -555,6 +649,7 @@ export function useFeedViewport({
     const pending = dragPendingRef.current;
     cancelDragRaf();
     dragHeightRef.current = 0;
+    dragBaseTopRef.current = null;
     draggingRef.current = false;
     if (dir !== 0) {
       if (pending && !isDesktop && activeRef.current && !fsRef.current && !fullscreenRef.current
@@ -570,8 +665,10 @@ export function useFeedViewport({
     const el = boxRef.current;
     const curIdx = idxRef.current;
     const curId = idsRef.current[curIdx];
-    if (!el || el.clientHeight <= 0 || curId === undefined) return;
-    if (Math.abs(el.scrollTop - curIdx * el.clientHeight) > 0.5) {
+    const h = el ? measureFeedStepHeight(el) : 0;
+    if (!el || h <= 0 || curId === undefined) return;
+    const curTop = measureFeedItemTop(el, curIdx, h);
+    if (Math.abs(el.scrollTop - curTop) > 1) {
       animateMobileScroll(el, curIdx, curId, 160);
     }
   }, [boxRef, isDesktop, pinchRef, cancelDragRaf, go, animateMobileScroll]);
@@ -744,7 +841,8 @@ export function useFeedViewport({
     /* 固定已经生效的当前条目，不让待定滚动影响窗口全屏切换。 */
     const box = boxRef.current;
     if (box) {
-      const top = idxRef.current * (box.clientHeight || 1);
+      const h = measureFeedStepHeight(box);
+      const top = measureFeedItemTop(box, idxRef.current, h || 1);
       anchoredScroll.current = top;
       box.scrollTop = top;
     }
@@ -1001,9 +1099,10 @@ export function useFeedViewport({
       followUpRaf = requestAnimationFrame(() => {
         if (isNativePipActive()) return;
         const box = boxRef.current;
-        if (box && box.clientHeight > 0) {
-          lastBoxHeightRef.current = box.clientHeight;
-          const top = (fsRef.current || fullscreenRef.current) ? 0 : idxRef.current * box.clientHeight;
+        const h = box ? measureFeedStepHeight(box) : 0;
+        if (box && h > 0) {
+          lastBoxHeightRef.current = h;
+          const top = (fsRef.current || fullscreenRef.current) ? 0 : measureFeedItemTop(box, idxRef.current, h);
           anchoredScroll.current = top;
           box.scrollTop = top;
         }
@@ -1057,11 +1156,14 @@ export function useFeedViewport({
     const syncScroll = () => {
       syncViewportIfChanged();
       const box = boxRef.current;
-      if (!box || !active || fsRef.current || fullscreenRef.current || box.clientHeight <= 0) return;
-      lastBoxHeightRef.current = box.clientHeight;
-      const top = idxRef.current * box.clientHeight;
-      anchoredScroll.current = top;
-      box.scrollTop = top;
+      const h = box ? measureFeedStepHeight(box) : 0;
+      if (!box || !active || fsRef.current || fullscreenRef.current || h <= 0) return;
+      lastBoxHeightRef.current = h;
+      const top = measureFeedItemTop(box, idxRef.current, h);
+      if (Math.abs(box.scrollTop - top) > 0.5) {
+        anchoredScroll.current = top;
+        box.scrollTop = top;
+      }
     };
     syncScroll();
     const raf = requestAnimationFrame(syncScroll);

@@ -86,6 +86,7 @@ const SRC_RUNTIME_RE = /视频源执行失败|加载视频源脚本失败|初始
 const SITE_ACCESS_REASON_KEYS = new Set([
   "error.sourceSiteVerifyIncomplete",
   "error.sourceBrowserFetchInteractiveUnsupportedTv",
+  "error.sourceBrowserFetchNeedsVerification",
   "error.sourceCookieRequired",
   "error.sourceSiteVerifyRequired",
 ]);
@@ -685,6 +686,15 @@ export function classifyApiError(rawError: unknown): ClassifiedApiError {
     logSummary: clean,
     ...(needsSiteAccess ? { needsSiteAccess: true } : {}),
   };
+}
+
+/** A host/plugin verification signal, not a plain 403, a login failure or a translated hint. */
+export function isSiteVerificationRequired(err: unknown): boolean {
+  if (!err) return false;
+  const reason = (typeof err === "object" && (err as ApiCallError).reasonCode)
+    || classifyApiError(err instanceof Error ? err.message : err).reasonCode;
+  return reason === "SRC_SITE_VERIFY" || reason === "error.sourceBrowserFetchNeedsVerification"
+    || reason === "error.sourceSiteVerifyRequired";
 }
 
 /** Determine whether an error (Error object or display string) indicates missing site verification or cookies. */

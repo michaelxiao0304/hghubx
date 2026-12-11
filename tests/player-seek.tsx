@@ -38,6 +38,7 @@ const fixture = {
   rejectPlaybackApi: new URLSearchParams(location.search).has("api-failure"),
   seeks: [] as number[], errors: [] as string[],
   playCalls: [] as [number, number][],
+  loadedItems: [] as [number, number][],
   setActive: (_active: boolean) => {},
   setMounted: (_mounted: boolean) => {},
   logs: [] as { event: string; data: Record<string, unknown> }[],
@@ -83,6 +84,18 @@ if (diagnosticTest) {
   // Test-only handle: exercise the real engine's public API without rewriting production modules.
   const attach = Hls.prototype.attachMedia;
   Hls.prototype.attachMedia = function (...args) { testHls = this; return attach.apply(this, args); };
+  if (swipeEpTest || rotationKeepTest) {
+    // Observe what enters the active player, not prefetch calls or private IDs in production logs.
+    const loadSource = Hls.prototype.loadSource;
+    Hls.prototype.loadSource = function (src) {
+      const outer = new URL(src, location.href);
+      const target = new URL(outer.searchParams.get("u") ?? outer.href, outer.href);
+      if (target.searchParams.has("fixtureItem")) {
+        fixture.loadedItems.push([Number(target.searchParams.get("fixtureItem")), Number(target.searchParams.get("ep"))]);
+      }
+      return loadSource.call(this, src);
+    };
+  }
   // Simulate a persistent decoder failure without detaching MSE or allowing
   // fresh buffers to reset the application's bounded recovery budget.
   const recoverMediaError = Hls.prototype.recoverMediaError;
@@ -135,7 +148,8 @@ api.play = async (id = 991, ep = 1) => {
   if (libraryTest) {
     url.searchParams.set("video", String(id));
     url.searchParams.set("episode", String(ep));
-  } else if (swipeEpTest) {
+  } else if (swipeEpTest || rotationKeepTest) {
+    url.searchParams.set("fixtureItem", String(id));
     url.searchParams.set("ep", String(ep));
   }
   return { id, ep_num: ep, title: rotationKeepTest ? titleFor(id) : "Seek fixture", duration: 90, video_url: url.href };

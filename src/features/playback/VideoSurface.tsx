@@ -37,6 +37,7 @@ export type { HlsQualityLevel } from "./qualityPolicy";
 declare const __HGHUBX_HLS_WORKER_PATH__: string | undefined;
 
 const OUTRO_COUNTDOWN_SECS = 5;
+const SEEK_WAIT_PROGRESS_SECONDS = 0.05;
 const VOLUME_EPSILON = 0.001;
 const RATE_EPSILON = 0.001;
 const IOS_AUDIO_TRANSITION_GUARD_MS = 800;
@@ -629,9 +630,11 @@ type Props = {
   onPause?: () => void;
   onWaiting?: () => void;
   onLoadingStatus?: (message: string) => void;
+  onSeekWaitResolved?: () => void;
+  reportNativeStartupErrors?: boolean;
   onSeeked?: () => void;
   onEnded?: () => void;
-  onError?: (msg: string) => void;
+  onError?: (msg: string, nativeErrorCode?: number) => void;
   onClearError?: () => void;
   onClick?: () => void;
   className?: string;
@@ -646,7 +649,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     skipTiming, skipIntroSecs = 0, skipOutroSecs = 0, initialStartTime, initialStartKey, initialStartDuration,
     hlsLevel, onHlsLevelsChange,
     srTestOptions, onToast,
-    onTime, onDuration, onSize, onPlay, onPlaying, onPause, onWaiting, onLoadingStatus, onSeeked, onEnded, onError, onClearError, onClick, className = "",
+    onTime, onDuration, onSize, onPlay, onPlaying, onPause, onWaiting, onLoadingStatus, reportNativeStartupErrors = false, onSeekWaitResolved, onSeeked, onEnded, onError, onClearError, onClick, className = "",
   },
   ref,
 ) {
@@ -663,6 +666,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const hlsPoolRef = useRef<{ hls: Hls; ctor: HlsCtor; video: HTMLVideoElement; configKey: string; tainted: boolean } | null>(null);
   const recoveryRef = useRef<HlsRecovery | null>(null);
   const nearEndFiredRef = useRef(false);
+  const seekWaitRef = useRef<{ stream: typeof streamKey; position: number | null; advanced: boolean } | null>(null);
   const introHandledSrcRef = useRef("");
   const outroHandledSrcRef = useRef("");
   const resumingSrcRef = useRef(false);
@@ -797,7 +801,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       }
       armIosAudioGuard();
       const seq = ++playPrepSeqRef.current;
-      const prep = beginIosAudioPlaybackPrep(backgroundPlayRef.current, true);
+      const prep = beginIosAudioPlaybackPrep(backgroundPlayRef.current, true, video.readyState < 3);
       return prep.done.then(() => {
         const stillValid = playPrepSeqRef.current === seq
           && videoRef.current === video
@@ -1075,7 +1079,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     cancelPendingMutedPrep(false);
     pendingMutedRef.current = false;
     armMuteGuard();
-    const prep = beginIosAudioPlaybackPrep(backgroundPlayRef.current, true);
+    const prep = beginIosAudioPlaybackPrep(backgroundPlayRef.current, true, v.readyState < 3);
     pendingMutedFinishRef.current = prep.finish;
     void prep.done.then(() => {
       if (muteSyncSeqRef.current !== seq) {
@@ -1122,7 +1126,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   }, []);
   const proxyRecovery = useProxyPlaybackRecovery(videoRef, src, activity, trace, streamKey);
   const watchdog = usePlaybackWatchdog(videoRef, hlsRef, src, activity, proxyRecovery,
-    message => { recoveryRef.current?.dispose(); onError?.(message); }, trace);
+    (message, code) => { recoveryRef.current?.dispose(); onError?.(message, code); }, trace);
   useEffect(() => { onLoadingStatus?.(watchdog.status); }, [watchdog.status, onLoadingStatus]);
   const latestRevisionRef = useRef(proxyRecovery.revision);
   latestRevisionRef.current = proxyRecovery.revision;
@@ -1313,6 +1317,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     reportedSizeRef.current = { key: "", w: 0, h: 0 };
     reportedDurationRef.current = 0;
     nearEndFiredRef.current = false;
+    seekWaitRef.current = null;
     introHandledSrcRef.current = "";
     outroHandledSrcRef.current = "";
     setOutroCountdown(null);
@@ -1674,10 +1679,12 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   useEffect(() => { if (videoRef.current) setVideoPlaybackRate(videoRef.current, rate); }, [rate]);
 
   const handleVideoError = () => {
-    if (hlsRef.current || suspendedRef.current) return;
-    const error = videoRef.current?.error ?? null;
-    if (error?.code === 2) watchdog.networkError();
-    else watchdog.fail(mediaErrorMessage(error));
+    if (hlsRef.current || suspendedRef.current || !attachedSource.current || attachedSource.current !== latestSource.current) return;
+    const video = videoRef.current;
+    const error = video?.error ?? null;
+    const code = video?.getAttribute("src") ? error?.code : undefined;
+    if (error?.code === 2 && !(reportNativeStartupErrors && code === 2)) watchdog.networkError();
+    else watchdog.fail(mediaErrorMessage(error), code);
   };
 
   const maybeSkipIntro = (v: HTMLVideoElement) => {
@@ -1820,6 +1827,25 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           reportSize(v);
           reportDuration(v);
           syncGapController(undefined, v);
+          // Some WebViews continue from a seek without another playing event.
+          // A lone position jump is not playback: require two advances after seeked.
+          const seekWait = seekWaitRef.current;
+          if (seekWait && seekWait.stream === streamKey && seekWait.position !== null
+            && activity.isActive() && !v.paused && !v.seeking && !v.ended && v.readyState >= 2) {
+            const delta = v.currentTime - seekWait.position;
+            if (delta >= SEEK_WAIT_PROGRESS_SECONDS) {
+              if (seekWait.advanced) {
+                seekWaitRef.current = null;
+                onSeekWaitResolved?.();
+              } else {
+                seekWait.position = v.currentTime;
+                seekWait.advanced = true;
+              }
+            } else if (delta <= -SEEK_WAIT_PROGRESS_SECONDS) {
+              seekWait.position = v.currentTime;
+              seekWait.advanced = false;
+            }
+          }
           onTime?.(v.currentTime);
           const d = v.duration;
           const { intro, outro, mode } = skipPrefsRef.current;
@@ -1899,6 +1925,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           const v = e.target as HTMLVideoElement;
           syncStreamController(undefined, "normal");
           syncGapController(undefined, v, false, true);
+          if (onSeekWaitResolved) {
+            seekWaitRef.current = v.seeking && !suspendedRef.current && attachedSource.current === latestSource.current
+              ? { stream: streamKey, position: null, advanced: false } : null;
+          }
           onWaiting?.();
         }}
         onStalled={(e) => {
@@ -1908,6 +1938,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         }}
         onSeeking={(e) => {
           const v = e.target as HTMLVideoElement;
+          if (seekWaitRef.current) seekWaitRef.current.position = null;
           resumeLoadFromPause(v.currentTime);
           syncStreamController(undefined, "normal");
           syncGapController(undefined, v, false, true);
@@ -1916,10 +1947,16 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           setOutroCountdown(null);
           const v = e.target as HTMLVideoElement;
           syncGapController(undefined, v);
+          const seekWait = seekWaitRef.current;
+          if (seekWait && seekWait.stream === streamKey) {
+            seekWait.position = v.currentTime;
+            seekWait.advanced = false;
+          }
           if (v.paused) schedulePauseStop();
           onSeeked?.();
         }}
         onPlaying={(e) => {
+          seekWaitRef.current = null;
           clearPauseStopTimers();
           stoppedByPauseRef.current = false;
           const v = e.target as HTMLVideoElement;
@@ -1930,6 +1967,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           if (activity.isActive()) onPlaying?.();
         }}
         onEnded={(e) => {
+          seekWaitRef.current = null;
           syncGapController(undefined, e.target as HTMLVideoElement);
           schedulePauseStop();
           if (activity.isActive()) onEnded?.();

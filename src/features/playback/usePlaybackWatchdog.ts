@@ -11,21 +11,21 @@ const MAX_RETRIES = 2;
 
 /** Bound silent stalls independently of engine error events. Only real clock progress resets the budget. */
 export function usePlaybackWatchdog(videoRef: RefObject<HTMLVideoElement | null>, hlsRef: RefObject<Hls | null>,
-  src: string, activity: Activity, recovery: Recovery, onError: (message: string) => void,
+  src: string, activity: Activity, recovery: Recovery, onError: (message: string, nativeErrorCode?: number) => void,
   trace: (event: string, data?: Record<string, unknown>) => void) {
   const [status, setStatus] = useState("");
   const latest = useRef({ activity, recovery, onError, trace });
   latest.current = { activity, recovery, onError, trace };
   const state = useRef({ src: "", attempts: 0, automatic: false, terminal: false, networkError: false });
 
-  const fail = useCallback((message: string) => {
+  const fail = useCallback((message: string, nativeErrorCode?: number) => {
     if (state.current.terminal) return;
     state.current.terminal = true;
     state.current.networkError = false;
     setStatus("");
     hlsRef.current?.stopLoad();
     videoRef.current?.pause();
-    latest.current.onError(message);
+    latest.current.onError(message, nativeErrorCode);
   }, [videoRef, hlsRef]);
   const retry = useCallback(() => {
     if (latest.current.activity.isActive()) latest.current.recovery.retry("manual", true);

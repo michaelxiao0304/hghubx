@@ -7,8 +7,8 @@ import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { IClose } from "../../shared/ui/icons";
 
 /** A dismissible player notice, leaving navigation and video selection available. */
-export function PlaybackFeedback({ error, waiting, status, onRetry, onLogin, onNetwork }: {
-  error: string; waiting: boolean; status?: string;
+export function PlaybackFeedback({ error, waiting, status, recoveryKey, delayMs, onSiteAccessResolved, onRetry, onLogin, onNetwork }: {
+  error: string; waiting: boolean; status?: string; recoveryKey?: string; delayMs?: number; onSiteAccessResolved?: () => void;
   onRetry: () => void; onLogin?: () => void; onNetwork?: () => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -25,13 +25,13 @@ export function PlaybackFeedback({ error, waiting, status, onRetry, onLogin, onN
         <Button className="min-h-11 px-3" onClick={onRetry}>{tr("common.retry")}</Button>
         {onNetwork && <Button className="min-h-11 px-3" onClick={onNetwork}>{tr("network.settings")}</Button>}
       </div>
-      {!collapsed && <ErrorRecoveryActions variant="overlay" compact error={error} onRetry={onRetry} />}
+      {!collapsed && <ErrorRecoveryActions variant="overlay" compact error={error} onRetry={onRetry} onSiteAccessResolved={onSiteAccessResolved} recoveryKey={recoveryKey} />}
     </div>
   </div>;
   if (!waiting) return null;
   return <div className="absolute inset-0 z-10 flex flex-col gap-3 items-center justify-center pointer-events-none text-white">
     <progress className="sr-only" aria-label={status || tr("playback.loadingVideo")} />
-    <BufferingIndicator />
+    <BufferingIndicator key={recoveryKey} delayMs={delayMs} />
     {status && <p className="rounded-lg bg-black/70 px-3 py-2 text-[13px] text-center">{status}</p>}
   </div>;
 }

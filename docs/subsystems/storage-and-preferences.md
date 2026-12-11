@@ -49,7 +49,7 @@
 - 诊断日志上限与清理：[`src-tauri/src/logging.rs`](../../src-tauri/src/logging.rs) 的
   `append_debug()`、`log_file_limits()`、`trim_rotated_pair()`、`trim_debug_files()`、`clear_debug_files()`；
   [`src-tauri/src/playback_log.rs`](../../src-tauri/src/playback_log.rs) 的异步命令
-  `playback_log_status`、`playback_log_set`、`playback_log_set_limit`、`playback_log_clear`、`playback_log_write`、`playback_log_export_full`（均经 `tauri::async_runtime::spawn_blocking` 卸载磁盘读写与修剪，不阻塞 WebView 主线程；`playback_log::record()` 经 16 KiB `BufWriter` 按 2 秒周期缓冲刷盘，状态查询、开关切换、批次写完、清空、导出与进程退出时即时刷盘，自定义协议 `protocol.request` 移入 `tauri::async_runtime::spawn` 内异步记录；`playback_log_export_full` 在 `reveal == true` 且原生已打开/分享或用户取消时仅回传首行环境头并保留真实 `bytes`/`lineCount`，避免经 IPC 重复搬运数十 MiB 全文）、`Status`、`ClearReport`；
+  `playback_log_status`、`playback_log_set`、`playback_log_set_limit`、`playback_log_clear`、`playback_log_write`、`playback_log_export_full`（均经 `tauri::async_runtime::spawn_blocking` 卸载磁盘读写与修剪，不阻塞 WebView 主线程；`playback_log::record()` 经 16 KiB `BufWriter` 按 2 秒周期缓冲刷盘，状态查询、开关切换、批次写完、清空、导出与进程退出时即时刷盘，自定义协议 `protocol.request` 移入 `tauri::async_runtime::spawn` 内异步记录；`Status.used_bytes` 仅统计受 `limit_mb` 管控的 4 个日志文件 `playback.*` 与 `debug.*`；私有导出临时文件 `exports/hghubx-logs-*.jsonl.txt` 最多保留最新 1 份，在启动绑定 `bind`/`bind_export_dir` 与设置有限上限 `set_limit_mb` 时自动清理，并在 `playback_log_clear` 时一并清除；`playback_log_export_full` 在 `reveal == true` 且原生已打开/分享或用户取消时仅回传首行环境头并保留真实 `bytes`/`lineCount`，避免经 IPC 重复搬运数十 MiB 全文）、`Status`、`ClearReport`；
   前端封装 [`src/shared/diagnostics/playbackDiagnostics.ts`](../../src/shared/diagnostics/playbackDiagnostics.ts) 的
   `LOG_LIMIT_TIERS`、`refreshPlaybackLogStatus()`、`setPlaybackLogLimit()`、`clearPlaybackLog()`。
 - 账号同步与批量收藏回归：[`scripts/test-account-sync-empty-state.mjs`](../../scripts/test-account-sync-empty-state.mjs)，
@@ -143,7 +143,7 @@
 - 偏好：读取 → normalize → 内存快照 + revision；编辑 → 写 localStorage → 成功则更新快照；
   失败则仍更新快照并设置 `storageError`；storage 事件只接受本键或 `key=null`。
 - 视频源整理：置顶仅影响列表顺序，同层保留原顺序及「使用中」标记，不改变启用源或线路。
-  搜索同时匹配备注和组名；可以按「已置顶」「未分组」或自定义组筛选（无自定义组且未筛选时自动隐藏冗余筛选条，保留工具栏「管理分组」入口）。筛选和编辑分组共用应用内单选控件（[`SourceSelect.tsx`](../../src/features/settings/SourceSelect.tsx)），
+  搜索同时匹配备注和组名；可以按「已置顶」「未分组」或自定义组筛选（无自定义组且未筛选时自动隐藏冗余筛选条，保留工具栏「管理分组」入口）。筛选和编辑分组共用应用内单选控件（[`SourceSelect.tsx`](../../src/shared/ui/SourceSelect.tsx)），
   手机从底部 `Sheet` 展开，桌面使用锚定视口的 Portal 浮层列表（支持键盘 `aria-activedescendant` 导航）。选项标记当前值，返回或取消不会改值。筛选即时生效，编辑分组只更新草稿，
   点「保存」才写入。宽屏桌面设置页在「视频源」面板内直接内嵌 `SourceManager`，单条源移除前弹出 `ConfirmDialog` 二次确认（移除当前正在使用的源时明确警示），移动端卡片 `···` 操作菜单改由嵌套底部操作 `Sheet` 承载（`>=44px` 行高）。每个源最多属于一个组，
   删除分组只解除归属，不删除源、置顶或备注。置顶、备注和分组在同一源更新、回滚或移除后重新导入时保留，
@@ -216,6 +216,7 @@
   偏好丢失。各平台仅清理已知纯缓存类或子目录（Windows 尤其不可清空整个 `%LOCALAPPDATA%` 根目录）。
 - 本地写入失败要可见（偏好提示、账号 `sync.error`），不能静默显示“已保存”。
 - 日志和错误提示不输出 token、账号 ID、收藏内容或完整存储值。
+- 播放诊断的磁盘换卷仍用用户选定的日志档位；即使选「无上限」，前端待发送队列、后端待落盘的 512 条原生记录、每条数据的 8 KiB 和导出读取保护仍生效。队列溢出或原生记录超限会记计数，不默认为日志完整。Debug 文本落盘和旧行导出时再清除凭据与完整 URL。
 - `CREDENTIAL_KEY` 按 `sourceId` 分槽保存在本机 WebView，只供同源同账号静默重登使用（`bySource` 与 `legacy` 均空时经 `removeItem` 删除该键）。密码仅经 `api_login` 发送到校验过的登录接口，
   不进入 IPC 返回值、日志或同步错误文案。账号或视频源不同不读取他源凭据（旧版 `legacy`/v1 条目同时校验 `userId` 与 `expectedOrigin`）；自定义线路不接收其他线路保存的凭据。
 - TV PIN 输入缓冲只由 `appendDigit`/`removeLast`/`clearAll` 的同步路径清空；不得用 passive

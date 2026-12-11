@@ -1,8 +1,8 @@
 # HGhubX 工程入口
 
 这份文件给修改仓库的工程师和 coding agent 用。它不是产品说明，也不重复 README。
-用中文沟通，修改和打包前先核对代码及实际运行版本。当前同步基线：上游 main（标准版 3.8.0）、
-`0519ab5382ccf6b42794cc944ebab3c790a0a08a`（2026-12-11）。当前目录与依赖边界见
+用中文沟通，修改和打包前先核对代码及实际运行版本。当前同步基线：上游 main（标准版 3.8.1）、
+`9675fcc2a3c6eb6d0797b152f0dfa36e82a6a859`（2026-12-12）。当前目录与依赖边界见
 [`docs/architecture.md`](docs/architecture.md)；实际文件以工作区为准，不要凭旧路径猜文件。
 
 ## 合并源仓库的默认要求
@@ -38,6 +38,7 @@
 3. [`docs/code-standards.md`](docs/code-standards.md)：本仓库的评审规则。
 4. [`docs/lessons.md`](docs/lessons.md)：已经造成过回归、以后必须检查的教训。
 5. [`docs/source-plugins/lessons.md`](docs/source-plugins/lessons.md)：制作、抓取、解析或验收视频源前必查的教训库（排查到新的通用抓取/解析坑须按脱敏格式持续追加）。
+6. [`docs/subsystems/ui-components.md`](docs/subsystems/ui-components.md)：修改任何界面前先查公共组件、交互和跨端规则，不在业务页另造同类控件。
 
 只改一个面板、一个缓存或一条播放路径时，仍然先读它所在子系统的整页。不要从
 组件文件名推断契约；以页面列出的 Rust 命令、前端 key 和状态检查为准。
@@ -228,9 +229,10 @@ chore(release): prepare 2.3.0
 Merge PR #152 into staging: bottom scrub rail highlight and TV launch PIN
 ```
 
-## PR 描述格式
+## PR 标题与描述格式
 
-中文两段式，骨架内联如下（不引用既有 PR 作为格式来源）：
+- PR 标题使用英文，简洁说明这次变更。例如：`fix(source): avoid duplicate quick-switch work`。
+- PR 描述使用中文两段式，骨架内联如下（不引用既有 PR 作为格式来源）：
 
 ```markdown
 Closes #N            <- 仅关联 issue 时保留
@@ -292,5 +294,5 @@ Closes #N            <- 仅关联 issue 时保留
 - `docs/lessons.md` 行格式：`| 日期 | 主题 | 症状 | 根因 | 规则 | 回归测试或来源 |`，
   来源指向真实测试或代码路径；`docs/source-plugins/lessons.md` 行格式：
   `| 日期 | 主题 | 症状 | 根因 | 规则（抓取/解析必查） | 验证或对应工具 |`，须脱敏且遵守壳净度。
-- 英文只出现在：commit subject、代码标识符、命令与字面输出、CI job 名。
+- 英文只出现在：PR 标题、commit subject、代码标识符、命令与字面输出、CI job 名。
 - 风格规则一律内联模板自包含；历史提交/PR/Release 可能被改写或删除，不得作为格式定义的唯一来源。

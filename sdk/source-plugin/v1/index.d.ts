@@ -230,6 +230,11 @@ export interface HostFetchRequest {
   redirect?: "follow" | "manual";
   /** 默认 "text"；设为 "base64" 时返回原始字节的标准 Base64（bodyBase64），text 置空。 */
   responseType?: "text" | "base64";
+  /**
+   * 浏览器模式下普通文本 GET 进入整页导航时的可选 HTML 就绪提示：仅在普通页面已可读且全部 Rust 正则表达式匹配时提前返回快照。
+   * 最多 4 条，每条最多 256 UTF-8 字节；请匹配解析所需的完整内容。无匹配或任一表达式无效时沿用正常等待；不改变同源快速取页或站点验证。
+   */
+  browserReadyHtml?: string[];
 }
 
 export interface HostFetchResponse {
@@ -546,6 +551,7 @@ export interface SourceHost {
   fetchAsync(input: HostFetchRequest): Promise<HostFetchResponse>;
   /** 同步；经应用内隔离 WebView 以 GET 方式获取白名单 HTTPS 响应与同源 Cookie（响应体上限 2 MiB UTF-8；默认在同源会话预热后优先走并发 window.fetch() 快路径保留原始 JSON/HTML，需 DOM 渲染时传 render: true 或 waitForSelector/waitMs）。 */
   browserFetch(input: HostBrowserFetchRequest): HostFetchResponse;
+  /** 同步；输入 HTML 上限 2 MiB、CSS 选择器上限 256 字节，单次最多返回 5000 个匹配节点（同一调用内复用文档解析缓存）。 */
   htmlQuery(html: string, selector: string): { text: string; html: string; attrs: Record<string, string> }[];
   readonly crypto: HostCrypto;
   readonly storage: {

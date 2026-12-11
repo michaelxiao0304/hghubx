@@ -1,6 +1,6 @@
 [package]
 name = "hghubx"
-version = "3.8.0"
+version = "3.8.1"
 description = "HGhubX client"
 authors = ["HGhubX"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -28,6 +28,7 @@ tauri-plugin-clipboard-manager = "=2.5.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dom_query = { version = "=0.28.0", default-features = false }
+regex = "1"
 time = { version = "0.3", features = ["formatting"] }
 # 注意：system-proxy 必须显式列出。关掉 default-features 会连带丢掉它，
 # 客户端就不看 Windows/macOS 固定系统代理而直连，
@@ -126,9 +127,15 @@ windows-sys = { version = "0.61", features = [
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
 ] }
-# WebView2 零 IPC 脚本求值（两者已在 Cargo.lock 中由 wry 引入）。
+# WebView2 零 IPC 脚本求值与主窗边界同步子类（均已在 Cargo.lock 中由 wry 引入）。
 webview2-com = "0.39"
 windows-core = "0.62"
+windows = { version = "0.62", default-features = false, features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 # rquickjs-sys 只预置了桌面平台绑定；Android / iOS / OHOS 交叉编译需启用 bindgen 生成对应 ABI 绑定。
 [target.'cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))'.dependencies]

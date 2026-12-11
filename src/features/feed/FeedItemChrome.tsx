@@ -1,6 +1,8 @@
 import { memo, type Dispatch, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction } from "react";
 import { Button } from "../../shared/ui/ios/controls";
 import { PlaybackFeedback } from "../playback/PlaybackFeedback";
+import { Loader } from "../../shared/ui/ios/effects";
+import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { fmt } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
 import { useNavigationActions, usePreferences, useSourceState, type Toast } from "../../shared/model/store";
@@ -20,6 +22,8 @@ import { tr } from "../../shared/i18n";
 import { hasPlaybackCapability, isDemoOfflineSource } from "../../shared/lib/demoSource";
 import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
+const FEED_BUFFERING_INDICATOR_DELAY_MS = 750;
+
 function MobileTagHint() {
   const tagHint = useTagHint();
   if (tagHint.dismissed) return null;
@@ -27,6 +31,19 @@ function MobileTagHint() {
     <span>{tr("feed.tapToBrowseHoldToBlock")}</span>
     <Button type="button" className="current-video-tags-hint-dismiss"
       aria-label={tr("feed.dismissTagActionHint")} onClick={tagHint.dismiss}>{tr("feed.dontShowAgain")}</Button>
+  </div>;
+}
+
+export function FeedTagGatePending({ active, error, recoveryKey, onRetry }: {
+  active: boolean; error?: string; recoveryKey: string; onRetry: () => void;
+}) {
+  return <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-3"
+    inert={!active || undefined} aria-hidden={!active || undefined}>
+    {error ? <>
+      <span className="text-[13px] text-white/70">{tr("feed.unableToLoadContentRightNow")}</span>
+      <Button onClick={onRetry} className="min-h-11 rounded-full bg-white/10 px-4 text-white">{tr("common.retry")}</Button>
+      <ErrorRecoveryActions variant="overlay" siteAccessOnly error={error} onSiteAccessResolved={onRetry} recoveryKey={recoveryKey} />
+    </> : active && <Loader className="w-9 h-9 spinner" label={tr("feed.loadingContent")} />}
   </div>;
 }
 
@@ -98,6 +115,8 @@ type Props = {
   onBarMove: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onBarUp: (e: ReactPointerEvent<HTMLDivElement>, cancelled?: boolean) => void;
   onRetryStream: () => void;
+  onSiteAccessResolved?: () => void;
+  recoveryKey?: string;
   toast?: (msg: string, icon?: Toast["icon"]) => void;
   topTools?: ReactNode;
 };
@@ -110,7 +129,7 @@ const FeedItemChrome = memo(function FeedItemChrome({
   paused, onTogglePlay, waiting, showFeedback, loadingStatus, onLogin, onNetwork, err, scrubbing: isScrubbing, scrubPreview, scrub = null, barPct = null, barRef, playbackClock,
   onBack, enterFs, stepDir, canStep, onLike, onFav, setPanel, openTag, openTagMenu, onOpenAuthor,
   muted, onToggleMuted, swipeEnabled, swipeEp, onToggleSwipe, onLock,
-  onBarDown, onBarMove, onBarUp, onRetryStream, topTools,
+  onBarDown, onBarMove, onBarUp, onRetryStream, onSiteAccessResolved, recoveryKey, topTools,
 }: Props) {
   const { capabilities, activeSource } = useSourceState();
   const { hiddenPlaybackButtons } = usePreferences();
@@ -441,7 +460,8 @@ const FeedItemChrome = memo(function FeedItemChrome({
           </Button>
         </div>
       )}
-      {effectiveActive && showFeedback && !playbackDisabled && <PlaybackFeedback error={err} waiting={(waiting && !paused) || !!loadingStatus} status={loadingStatus}
+      {effectiveActive && showFeedback && !playbackDisabled && <PlaybackFeedback error={err} waiting={!scrubbing && ((waiting && !paused) || !!loadingStatus)} status={loadingStatus}
+        recoveryKey={recoveryKey} delayMs={FEED_BUFFERING_INDICATOR_DELAY_MS} onSiteAccessResolved={onSiteAccessResolved}
         onRetry={onRetryStream} onLogin={onLogin} onNetwork={onNetwork} />}
     </>
   );

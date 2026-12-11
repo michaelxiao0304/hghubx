@@ -1497,6 +1497,27 @@ pub(crate) fn media_error_code(err: &str) -> &'static str {
     "MEDIA_NET"
 }
 
+/// Response-local diagnostic metadata: never reflected as a request or upstream header.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MediaProxyDiagnostic {
+    pub(crate) error_code: Option<&'static str>,
+    pub(crate) cache: Option<&'static str>,
+}
+
+fn with_media_cache_hit(mut response: Response<MediaBody>, cache: &'static str) -> Response<MediaBody> {
+    if crate::playback_log::enabled() {
+        if let Some(diagnostic) = response.extensions_mut().get_mut::<MediaProxyDiagnostic>() {
+            diagnostic.cache = Some(cache);
+        } else {
+            response.extensions_mut().insert(MediaProxyDiagnostic {
+                cache: Some(cache),
+                ..MediaProxyDiagnostic::default()
+            });
+        }
+    }
+    response
+}
+
 pub(crate) fn respond_error(status: u16, err: String) -> Response<MediaBody> {
     let code = media_error_code(&err);
     let mut response = respond_body(
@@ -1509,6 +1530,12 @@ pub(crate) fn respond_error(status: u16, err: String) -> Response<MediaBody> {
         header::HeaderName::from_static("x-hg-error-code"),
         HeaderValue::from_static(code),
     );
+    if crate::playback_log::enabled() {
+        response.extensions_mut().insert(MediaProxyDiagnostic {
+            error_code: Some(code),
+            cache: None,
+        });
+    }
     response
 }
 
@@ -3820,6 +3847,8 @@ async fn fetch_range_with_retries(
                             "resource": crate::playback_log::resource_id(url),
                             "attempt": attempt + 1,
                             "error_kind": crate::playback_log::error_kind(&text),
+                            "media_error_code": media_error_code(&text),
+                            "transport": "buffered",
                         }),
                     );
                 }
@@ -3879,11 +3908,21 @@ where
     result
 }
 
+fn preheat_empty_response() -> Response<MediaBody> {
+    respond_body(
+        204,
+        "application/octet-stream",
+        MediaBody::Static(b""),
+        "no-store",
+    )
+}
+
 async fn try_range(
     url: &str,
     range: Option<&str>,
     origin: &str,
     hls_unwrap: Option<crate::source::manifest::HlsUnwrapSpec>,
+    preheat: bool,
     refresh: bool,
 ) -> Option<Response<MediaBody>> {
     let raw_range = range?;
@@ -3897,28 +3936,34 @@ async fn try_range(
         return None;
     }
     let req_range = parse_and_clamp_range(raw_range)?;
-    crate::media_prefetch::on_segment_access(url);
+    if !preheat {
+        crate::media_prefetch::on_segment_access(url);
+    }
 
     let scope = range_cache_scope_with(hls_unwrap);
     if let Some(hit) = lookup_cached_range(scope, url, &req_range) {
-        return Some(build_partial_body_response(
-            &hit.mime,
-            hit.start,
-            hit.end,
-            hit.total,
-            MediaBody::shared_slice(hit.bytes, hit.slice_start, hit.slice_end),
-        ));
+        let response = if preheat {
+            preheat_empty_response()
+        } else {
+            build_partial_body_response(
+                &hit.mime,
+                hit.start,
+                hit.end,
+                hit.total,
+                MediaBody::shared_slice(hit.bytes, hit.slice_start, hit.slice_end),
+            )
+        };
+        return Some(with_media_cache_hit(response, "range"));
     }
     if let Some(hit) =
         lookup_stream_window_cache(scope, url, window_query_from_upstream(&req_range))
     {
-        return Some(build_partial_body_response(
-            &hit.mime,
-            hit.start,
-            hit.end,
-            hit.total,
-            hit.body,
-        ));
+        let response = if preheat {
+            preheat_empty_response()
+        } else {
+            build_partial_body_response(&hit.mime, hit.start, hit.end, hit.total, hit.body)
+        };
+        return Some(with_media_cache_hit(response, "range"));
     }
 
     let mut flight_key = range_key_prefix(scope, url);
@@ -3928,6 +3973,9 @@ async fn try_range(
     })
     .await
     {
+        RangeFlightOutcome::Partial { .. } | RangeFlightOutcome::FullBody { .. } if preheat => {
+            Some(preheat_empty_response())
+        }
         RangeFlightOutcome::Partial {
             mime,
             parsed,
@@ -4035,9 +4083,10 @@ pub(crate) async fn prefetch_variant_playlist(
 /// Unified `/seg` dispatcher: serves bounded upstream byte ranges for uncached
 /// direct media, or falls back to the cached HLS segment/sub-playlist pipeline.
 /// Rewritten nested variant playlists are cached in `PL_CACHE` as zero-copy `SharedStr`.
-/// When `preheat` is true, warms the Rust cache without cancelling active playback
-/// lookahead, returning `204 No Content` for binary segments to avoid copying 1–4 MiB
-/// over IPC, while still returning rewritten `200 OK` text for nested variant playlists.
+/// When `preheat` is true, warms the Rust cache (`SEG_CACHE` or bounded `RANGE_CACHE`
+/// when `Range` is supplied) without cancelling active playback lookahead, returning
+/// `204 No Content` for binary payloads to avoid copying 1–4 MiB over IPC, while still
+/// returning rewritten `200 OK` text for nested variant playlists.
 pub(crate) async fn serve_segment(
     url: &str,
     range: Option<&str>,
@@ -4074,24 +4123,35 @@ pub(crate) async fn serve_segment(
             if !preheat {
                 crate::media_prefetch::activate_playlist(url);
             }
-            return respond_body(
+            let response = respond_body(
                 200,
                 "application/vnd.apple.mpegurl",
                 MediaBody::SharedStr(hit),
                 PROXIED_MEDIA_CACHE_CONTROL,
             );
+            return with_media_cache_hit(response, "playlist");
         }
     }
-    let loaded = if let Some((ctype, bytes)) = get_cached_segment(url, hls_unwrap, refresh) {
+    let cached = get_cached_segment(url, hls_unwrap, refresh);
+    let cache_hit = cached.is_some();
+    let finish = |response| {
+        if cache_hit {
+            with_media_cache_hit(response, "segment")
+        } else {
+            response
+        }
+    };
+    let loaded = if let Some((ctype, bytes)) = cached {
         if !preheat {
             crate::media_prefetch::on_segment_access(url);
         }
         Ok((Some(ctype), bytes))
     } else {
-        if !preheat {
-            if let Some(resp) = try_range(url, range, origin, hls_unwrap, refresh).await {
-                return resp;
-            }
+        if let Some(resp) = try_range(url, range, origin, hls_unwrap, preheat, refresh).await {
+            return resp;
+        }
+        if preheat && range.is_some() {
+            return preheat_empty_response();
         }
         if preheat {
             load_segment_raw_with_unwrap(url, hls_unwrap, refresh).await
@@ -4105,7 +4165,7 @@ pub(crate) async fn serve_segment(
                 || bytes.starts_with(b"#EXTM3U")
                 || bytes.starts_with(b"\xef\xbb\xbf#EXTM3U");
             if is_playlist {
-                return match std::str::from_utf8(&bytes) {
+                return finish(match std::str::from_utf8(&bytes) {
                     Ok(text) => {
                         let still_current = playlist_cache_scope() == pl_scope;
                         let pl_key = pl_key.unwrap_or_else(|| playlist_cache_key(pl_scope, origin, url));
@@ -4136,22 +4196,22 @@ pub(crate) async fn serve_segment(
                         );
                         respond_error(502, msg)
                     }
-                };
+                });
             }
             if preheat {
-                return respond_body(
+                return finish(respond_body(
                     204,
                     "application/octet-stream",
                     MediaBody::Static(b""),
                     "no-store",
-                );
+                ));
             }
-            serve_cached_body(
+            finish(serve_cached_body(
                 ctype.as_deref().unwrap_or("application/octet-stream"),
                 bytes,
                 range,
                 PROXIED_MEDIA_CACHE_CONTROL,
-            )
+            ))
         }
         Err(e) => respond_error(proxy_err_status(&e), e),
     }
@@ -5161,6 +5221,8 @@ pub(crate) async fn open_stream_segment(
                     "content_type": resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
                     "content_range": resp.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
                     "elapsed_ms": 0u64,
+                    "transport": "buffered",
+                    "cache": "segment",
                 }),
             );
         }
@@ -5215,6 +5277,8 @@ pub(crate) async fn open_stream_segment(
                         "content_type": resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
                         "content_range": resp.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
                         "elapsed_ms": 0u64,
+                        "transport": "buffered",
+                        "cache": "range",
                     }),
                 );
             }
@@ -5321,6 +5385,8 @@ pub(crate) async fn open_stream_segment(
                             "resource": crate::playback_log::resource_id(&target),
                             "attempt": attempt + 1,
                             "error_kind": crate::playback_log::error_kind(&text),
+                            "media_error_code": media_error_code(&text),
+                            "transport": "stream",
                         }),
                     );
                 }
@@ -5341,6 +5407,7 @@ pub(crate) async fn open_stream_segment(
     }
 
     let status = proxy_err_status(&last_err);
+    let response = respond_error(status, last_err);
     if let Some((started, res_id)) = started
         .zip(resource)
         .filter(|_| crate::playback_log::enabled())
@@ -5355,15 +5422,17 @@ pub(crate) async fn open_stream_segment(
                 "route": "segment_or_key",
                 "resource": res_id,
                 "status": status,
-                "bytes": last_err.len(),
+                "bytes": response.body().len(),
                 "content_type": "text/plain",
                 "content_range": null,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "streamed": true,
+                "transport": "stream",
+                "media_error_code": response.extensions().get::<MediaProxyDiagnostic>().and_then(|diagnostic| diagnostic.error_code),
             }),
         );
     }
-    StreamDecision::Buffered(respond_error(status, last_err))
+    StreamDecision::Buffered(response)
 }
 
 #[cfg(any(target_os = "linux", target_os = "ios", test))]
@@ -5395,6 +5464,7 @@ fn record_stream_end(segment: &StreamedSegment, bytes: u64) {
                 "content_range": segment.content_range,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "streamed": true,
+                "transport": "stream",
             }),
         );
     }

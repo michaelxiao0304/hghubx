@@ -51,6 +51,8 @@ mod session;
 mod source_migration;
 mod source;
 mod updater;
+#[cfg(target_os = "windows")]
+mod windows_window;
 
 use api::Api;
 use tauri::Manager;
@@ -171,6 +173,9 @@ fn set_windows_main_visibility(window: &tauri::Window, visible: bool) {
             // Halt GPU compositing, WebGL, and rAF while minimized without calling TrySuspend()
             // so background audio playback continues uninterrupted.
             let _ = unsafe { controller.SetIsVisible(visible) };
+            if visible {
+                unsafe { windows_window::sync_controller_to_parent(&controller) };
+            }
             if let Ok(core) = unsafe { controller.CoreWebView2() } {
                 if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
                     let level = if visible {
@@ -246,6 +251,85 @@ fn sync_app_theme(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn hghubx_macos_set_app_icon_png(bytes: *const u8, len: usize);
+}
+
+#[tauri::command]
+fn sync_window_surface_icon(
+    app: tauri::AppHandle,
+    rgba_base64: Option<String>,
+    png_base64: Option<String>,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use base64::Engine;
+        let _ = (&app, rgba_base64, width, height);
+        match png_base64 {
+            Some(encoded) if encoded.len() <= 2 * 1024 * 1024 => {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) {
+                    if !bytes.is_empty() {
+                        // SAFETY: hghubx_macos_set_app_icon_png synchronously copies bytes into NSData before returning.
+                        unsafe { hghubx_macos_set_app_icon_png(bytes.as_ptr(), bytes.len()); }
+                    }
+                }
+            }
+            Some(_) => {}
+            None => {
+                // SAFETY: NULL + 0 resets the runtime Dock icon back to the bundle icon.
+                unsafe { hghubx_macos_set_app_icon_png(std::ptr::null(), 0); }
+            }
+        }
+    }
+    #[cfg(any(target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
+    {
+        use base64::Engine;
+        let _ = png_base64;
+        if let Some(window) = app.get_webview_window("main") {
+            match rgba_base64 {
+                Some(encoded)
+                    if width > 0
+                        && height > 0
+                        && width <= 512
+                        && height <= 512
+                        && encoded.len() <= 2 * 1024 * 1024 =>
+                {
+                    if let Ok(rgba) =
+                        base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes())
+                    {
+                        let expected = (width as usize)
+                            .saturating_mul(height as usize)
+                            .saturating_mul(4);
+                        if rgba.len() == expected {
+                            let _ = window.set_icon(tauri::image::Image::new_owned(
+                                rgba, width, height,
+                            ));
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(default_icon) = app.default_window_icon() {
+                        let _ = window.set_icon(default_icon.clone());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )))]
+    {
+        let _ = (&app, rgba_base64, png_base64, width, height);
+    }
+    Ok(())
+}
+
 /// 桌面端将已打开的安全验证小窗置前聚焦（移动端为空操作）。
 #[tauri::command]
 fn browser_verify_focus() -> Result<(), String> {
@@ -315,6 +399,9 @@ pub(crate) struct NativeMediaSessionPayload {
     #[serde(default)]
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) muted: bool,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) buffering: bool,
     pub(crate) artwork_key: String,
     pub(crate) artwork_base64: Option<String>,
 }
@@ -332,8 +419,9 @@ async fn sync_native_media_session(
         let playing = state.playing;
         let background_play = state.background_play;
         let muted = state.muted;
+        let buffering = state.buffering;
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            ios_media_session::sync(playing, background_play, muted);
+            ios_media_session::sync(playing, background_play, muted, buffering);
         })
         .await;
         Ok(())
@@ -737,7 +825,14 @@ pub fn run() {
                     if webview.label() == "main" {
                         linux_webview::configure(&webview);
                     }
-                    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+                    #[cfg(target_os = "windows")]
+                    if webview.label() == "main" {
+                        windows_window::install_main_webview_bounds_sync(&webview);
+                    }
+                    #[cfg(not(any(
+                        target_os = "windows",
+                        all(target_os = "linux", not(target_env = "ohos"))
+                    )))]
                     let _ = webview;
                 })
                 .on_navigation(|webview, url| {
@@ -850,6 +945,7 @@ pub fn run() {
             system_theme,
             set_system_bar_theme,
             sync_app_theme,
+            sync_window_surface_icon,
             browser_verify_focus,
             browser_verify_cancel,
             source::commands::browser_verify_confirm,

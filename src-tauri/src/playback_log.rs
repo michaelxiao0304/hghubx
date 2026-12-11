@@ -23,21 +23,35 @@ const MAX_FULL_DEBUG: usize = 8 * 1024 * 1024;
 const FLUSH_BUFFER_BYTES: usize = 8 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_PENDING_RECORDS: usize = 512;
+const MAX_EVENT_DATA_BYTES: usize = 8 * 1024;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static LOG: Lazy<Mutex<Journal>> = Lazy::new(|| Mutex::new(Journal::default()));
 
+#[derive(Default)]
 struct PendingRecords {
     queue: VecDeque<(String, Value)>,
     draining: bool,
+    overflow: u64,
+    oversized: u64,
 }
 
-static PENDING_RECORDS: Lazy<Mutex<PendingRecords>> = Lazy::new(|| {
-    Mutex::new(PendingRecords {
-        queue: VecDeque::new(),
-        draining: false,
-    })
-});
+impl PendingRecords {
+    fn push(&mut self, event: &str, data: Value, oversized: bool) {
+        if oversized {
+            self.oversized = self.oversized.saturating_add(1);
+            return;
+        }
+        if self.queue.len() >= MAX_PENDING_RECORDS {
+            self.queue.pop_front();
+            self.overflow = self.overflow.saturating_add(1);
+        }
+        self.queue.push_back((event.to_owned(), data));
+    }
+}
+
+static PENDING_RECORDS: Lazy<Mutex<PendingRecords>> =
+    Lazy::new(|| Mutex::new(PendingRecords::default()));
 
 struct Journal {
     dir: Option<PathBuf>,
@@ -76,7 +90,7 @@ impl Default for Journal {
 fn is_urgent_event(event: &str) -> bool {
     matches!(
         event,
-        "diagnostics.toggle" | "process.start" | "security.origin_denied"
+        "diagnostics.toggle" | "diagnostics.dropped" | "process.start" | "security.origin_denied"
     ) || event.contains("error")
         || event.contains("fail")
         || event.contains("timeout")
@@ -297,10 +311,17 @@ fn scrub(value: &Value, depth: usize) -> Value {
                         "authorization",
                         "body",
                         "message",
+                        "secret",
                         "reason",
                     ]
                     .iter()
                     .any(|s| k.contains(s))
+                        || matches!(
+                            k.as_str(),
+                            "err" | "msg" | "query" | "query_string" | "html"
+                                | "headers" | "request_headers" | "response_headers" | "payload"
+                                | "video_id" | "post_id" | "user_id"
+                        )
                     {
                         None
                     } else {
@@ -321,23 +342,6 @@ fn is_private_export_file(path: &Path) -> bool {
         return false;
     };
     name.starts_with("hghubx-logs-") && name.ends_with(".jsonl.txt")
-}
-
-fn exports_used_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if is_private_export_file(&path) {
-                Some(fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
-            } else {
-                None
-            }
-        })
-        .fold(0u64, u64::saturating_add)
 }
 
 fn clear_private_exports(dir: &Path) -> Result<u64, String> {
@@ -369,17 +373,22 @@ impl Journal {
             .iter()
             .map(|name| fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0))
             .fold(0u64, u64::saturating_add);
-        let debug_bytes = debug_used_bytes(dir);
-        let local_exports = dir.join("exports");
-        let mut export_bytes = exports_used_bytes(&local_exports);
-        if let Some(cache_exports) = self.export_cache_dir.as_ref() {
-            if cache_exports != &local_exports {
-                export_bytes = export_bytes.saturating_add(exports_used_bytes(cache_exports));
+        playback_bytes.saturating_add(debug_used_bytes(dir))
+    }
+
+    fn clear_private_export_dirs(&mut self) -> Result<u64, String> {
+        let mut freed = 0u64;
+        let local_exports = self.dir.as_ref().map(|d| d.join("exports"));
+        if let Some(ref local) = local_exports {
+            freed = freed.saturating_add(clear_private_exports(local)?);
+        }
+        if let Some(ref cache_exports) = self.export_cache_dir {
+            if local_exports.as_ref() != Some(cache_exports) {
+                freed = freed.saturating_add(clear_private_exports(cache_exports)?);
             }
         }
-        playback_bytes
-            .saturating_add(debug_bytes)
-            .saturating_add(export_bytes)
+        self.last_export = None;
+        Ok(freed)
     }
 
     fn flush_writer(&mut self) {
@@ -576,6 +585,9 @@ impl Journal {
         if let Some(dbg_limit) = debug_limit {
             trim_debug_files(&dir, dbg_limit)?;
         }
+        if valid > 0 {
+            let _ = self.clear_private_export_dirs();
+        }
         self.error = None;
         Ok(())
     }
@@ -593,14 +605,7 @@ impl Journal {
             }
         }
         freed = freed.saturating_add(clear_debug_files(&dir)?);
-        let local_exports = dir.join("exports");
-        freed = freed.saturating_add(clear_private_exports(&local_exports)?);
-        if let Some(cache_exports) = self.export_cache_dir.as_ref() {
-            if cache_exports != &local_exports {
-                freed = freed.saturating_add(clear_private_exports(cache_exports)?);
-            }
-        }
-        self.last_export = None;
+        freed = freed.saturating_add(self.clear_private_export_dirs()?);
         self.error = None;
         let status = self.status();
         let remaining_bytes = status.used_bytes;
@@ -620,20 +625,33 @@ fn app_version() -> &'static str {
 
 fn drain_pending_records_into(log: &mut Journal) {
     loop {
-        let batch: Vec<(String, Value)> = {
+        let (batch, overflow, oversized) = {
             let Ok(mut pending) = PENDING_RECORDS.lock() else {
                 return;
             };
-            if pending.queue.is_empty() {
+            if pending.queue.is_empty() && pending.overflow == 0 && pending.oversized == 0 {
                 pending.draining = false;
                 return;
             }
-            pending.queue.drain(..).collect()
+            (
+                std::mem::take(&mut pending.queue),
+                std::mem::take(&mut pending.overflow),
+                std::mem::take(&mut pending.oversized),
+            )
         };
         if !log.enabled {
             continue;
         }
         let limit = log.playback_file_limit();
+        if overflow != 0 || oversized != 0 {
+            if let Err(e) = log.append_buffered(
+                "diagnostics.dropped",
+                json!({ "overflow": overflow, "oversized": oversized }),
+                limit,
+            ) {
+                log.error = Some(e);
+            }
+        }
         for (event, data) in batch {
             if let Err(e) = log.append_buffered(&event, data, limit) {
                 log.error = Some(e);
@@ -653,6 +671,8 @@ pub fn bind(dir: &Path) {
         drain_pending_records_into(&mut log);
         log.close_writer();
         log.dir = Some(dir.to_path_buf());
+        log.last_export = None;
+        let _ = clear_private_exports(&dir.join("exports"));
         let saved = fs::read_to_string(dir.join("playback-diagnostics.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -683,6 +703,8 @@ pub fn bind(dir: &Path) {
 pub fn bind_export_dir(dir: &Path) {
     if let Ok(mut log) = LOG.lock() {
         log.export_cache_dir = Some(dir.to_path_buf());
+        log.last_export = None;
+        let _ = clear_private_exports(dir);
     }
 }
 
@@ -690,6 +712,7 @@ pub fn record(event: &str, data: Value) {
     if !enabled() {
         return;
     }
+    let oversized = json_exceeds_limit(&data, MAX_EVENT_DATA_BYTES);
     if let Some(handle) = tokio::runtime::Handle::try_current()
         .ok()
         .or_else(crate::runtime_handle)
@@ -698,10 +721,7 @@ pub fn record(event: &str, data: Value) {
             let Ok(mut pending) = PENDING_RECORDS.lock() else {
                 return;
             };
-            if pending.queue.len() >= MAX_PENDING_RECORDS {
-                pending.queue.pop_front();
-            }
-            pending.queue.push_back((event.to_string(), data));
+            pending.push(event, data, oversized);
             if pending.draining {
                 false
             } else {
@@ -718,6 +738,11 @@ pub fn record(event: &str, data: Value) {
         drain_pending_records_into(&mut log);
         if log.enabled {
             let limit = log.playback_file_limit();
+            let (event, data) = if oversized {
+                ("diagnostics.dropped", json!({ "oversized": 1 }))
+            } else {
+                (event, data)
+            };
             if let Err(e) = log.append_buffered(event, data, limit) {
                 log.error = Some(e);
             }
@@ -801,7 +826,7 @@ pub async fn playback_log_write(entries: Vec<Entry>) -> Result<(), String> {
                     .event
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                || json_exceeds_limit(&entry.data, 8192)
+                || json_exceeds_limit(&entry.data, MAX_EVENT_DATA_BYTES)
             {
                 log.flush_writer();
                 return Err("error.logEntryInvalid".into());
@@ -1038,7 +1063,7 @@ fn write_export_file(
         return None;
     }
     if prune_old {
-        prune_old_exports(&export_dir, &dest, 3);
+        prune_old_exports(&export_dir, &dest, 1);
     }
     Some(dest)
 }
@@ -1150,6 +1175,39 @@ async fn reveal_or_open_export(
 
 type BoundedLogLines = (Vec<String>, Option<(u64, usize)>);
 
+fn playback_line_for_export(line: &str) -> Option<String> {
+    // Previous releases could put user-facing page keys and raw error
+    // details in the journal. Do not pass through unreadable old lines.
+    if line.len() > MAX_EVENT_DATA_BYTES * 2 {
+        return None;
+    }
+    let mut record: Value = serde_json::from_str(line).ok()?;
+    let event = record["event"].as_str()?;
+    let is_frontend = event.starts_with("web.");
+    let is_navigation = event == "web.navigation.change";
+    if let Some(data) = record.get_mut("data") {
+        let mut safe = scrub(data, 0);
+        if let Some(fields) = safe.as_object_mut() {
+            if is_frontend {
+                fields.remove("id");
+            }
+            if let Some(stack) = fields
+                .get_mut("stack")
+                .and_then(Value::as_array_mut)
+                .filter(|_| is_navigation)
+            {
+                for page in stack {
+                    if let Some(fields) = page.as_object_mut() {
+                        fields.remove("key");
+                    }
+                }
+            }
+        }
+        *data = safe;
+    }
+    Some(record.to_string())
+}
+
 fn read_playback_lines(dir: &Path) -> Result<BoundedLogLines, String> {
     let mut body: Vec<String> = Vec::new();
     let mut total_bytes = 0u64;
@@ -1160,12 +1218,17 @@ fn read_playback_lines(dir: &Path) -> Result<BoundedLogLines, String> {
         if path.exists() {
             let (bytes, file_len, truncated) = read_tail_window(&path, MAX_FULL_PLAYBACK_FILE)?;
             total_bytes = total_bytes.saturating_add(file_len);
-            kept_bytes = kept_bytes.saturating_add(bytes.len());
             any_truncated |= truncated;
             let raw = String::from_utf8_lossy(&bytes);
             for line in raw.lines() {
-                if !line.is_empty() {
-                    body.push(line.to_string());
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(safe) = playback_line_for_export(line) {
+                    kept_bytes = kept_bytes.saturating_add(line.len() + 1);
+                    body.push(safe);
+                } else {
+                    any_truncated = true;
                 }
             }
         }
@@ -1223,6 +1286,25 @@ fn export_full(dir: &Path) -> Result<(String, usize, bool), String> {
         text.push('\n');
     }
     Ok((text, line_count, truncated))
+}
+
+fn debug_export_text(line: &str) -> String {
+    // Rotated debug files can belong to a previous process.
+    let line = line
+        .strip_prefix("[pid=")
+        .and_then(|s| s.split_once("] "))
+        .filter(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(line, |(_, text)| text);
+    if line.starts_with("[play] id=") {
+        return "[play] [legacy details redacted]".to_owned();
+    }
+    let summary = if line.starts_with("[api] ") {
+        // Older API lines can append arbitrary transport or upstream text.
+        line.split_once(" → ").map_or(line, |(summary, _)| summary)
+    } else {
+        line
+    };
+    crate::logging::sanitize_diagnostic_text(summary)
 }
 
 /// 始终在写的 debug.previous.log + debug.log 尾部，也转成同构记录（`debug.line`）。
@@ -1284,8 +1366,7 @@ fn debug_lines_bounded(
                 Some((ts, rest)) => (Some(ts), rest),
                 None => (None, line),
             };
-            let rest = rest.strip_prefix(&format!("[pid={pid}] ")).unwrap_or(rest);
-            let safe_text = crate::net::redact_error_proxy_auth(rest);
+            let safe_text = debug_export_text(rest);
             out.push(
                 json!({
                     "ts": stamp,
@@ -1547,9 +1628,19 @@ mod tests {
         fs::write(cache_exports.join("keep.txt"), "keep").unwrap();
 
         let before = log.status().used_bytes;
+        let active_bytes = [
+            "playback.log",
+            "playback.previous.log",
+            "debug.log",
+            "debug.previous.log",
+        ]
+        .iter()
+        .map(|name| fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
         assert!(before > 0);
+        assert_eq!(before, active_bytes);
         let report = log.clear_logs().unwrap();
-        assert_eq!(report.freed_bytes, before);
+        assert_eq!(report.freed_bytes, before + 3);
         assert_eq!(report.remaining_bytes, 0);
         assert_eq!(report.status.used_bytes, 0);
         assert!(report.status.enabled);

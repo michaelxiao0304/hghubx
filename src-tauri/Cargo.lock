@@ -1752,7 +1752,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hghubx"
-version = "3.8.0"
+version = "3.8.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1771,6 +1771,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "plist",
+ "regex",
  "reqwest",
  "ring",
  "rquickjs",
@@ -1791,6 +1792,7 @@ dependencies = [
  "webkit2gtk",
  "webpki-roots",
  "webview2-com",
+ "windows",
  "windows-core",
  "windows-sys 0.61.2",
  "winreg",
