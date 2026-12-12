@@ -147,6 +147,17 @@ CI 发布签名与通知凭据存于 GitHub Actions secrets；本地开发证书
   更新弹窗始终提供「重新检查」入口；所选版本已被更新的正式版替代时明确提示，不自动安装其他版本。
   旧版首次接入桌面更新能力需手动覆盖安装一次。
 
+### iOS 侧载更新源
+
+- 仓库根目录 [`altstore.json`](../../altstore.json) 是 AltStore Classic / SideStore 通用源，指向正式
+  Release 的 `HGhubX_<version>_ios.ipa`。在客户端添加
+  `https://raw.githubusercontent.com/zxsos/HGhubX/main/altstore.json` 后即可安装并接收更新提示；
+  IPA 由侧载客户端用用户的 Apple ID 重签。
+- 每次标准版正式发布后，在仓库根目录运行 `node scripts/update-altstore-source.mjs <version>`，随后提交。
+  维护脚本需要 Python 3，默认下载正式 IPA，也可用 `--ipa <路径>` 读取已下载的同一产物。
+  脚本核对包名和版本，从包内 `Info.plist` 读取最低 iOS 版本及隐私权限说明，以实际文件字节数填写大小，
+  并把当版条目写到 `versions` 首位。重跑同版本会保留已有日期与说明，除非传入 `--date` 或 `--notes`。
+
 ### 桌面更新签名
 
 - 正式更新公钥用仓库 Actions 变量 `TAURI_UPDATER_PUBLIC_KEY` 配置并编入正式桌面安装包。
