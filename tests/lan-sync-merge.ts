@@ -4,7 +4,6 @@ import {
   exportSourceOrganizationMap,
   MAX_BLOCKED_TAGS,
   MAX_LAN_HISTORY_ITEMS,
-  MAX_PINNED_TAGS,
   mergeContentTagLists,
   mergeHistoryEntry,
   mergeSourceLibraryBucket,
@@ -12,6 +11,7 @@ import {
   mergeSourceOrganization,
 } from "../src/shared/lan/merge";
 import { mergeAndSortLanPeers } from "../src/shared/lan/useLanInterconnect";
+import { MAX_PINNED_TAGS, mergePinnedTags } from "../src/shared/model/contentPreferences";
 import { parseLanQrTarget, parseTvLanTarget } from "../src/shared/lib/qrDecode";
 import { STORAGE_KEYS } from "../src/shared/storage/storage";
 import {
@@ -166,18 +166,17 @@ export function runLanSyncMergeTests(): { passed: number; scenarios: string[] } 
   run("content prefs tag union never clobbers paused or hideUntagged", () => {
     const localPrefs = {
       blockedTags: ["Sci-Fi", "Horror"],
-      pinnedTags: ["Action"],
       paused: true,
       hideUntagged: true,
     };
     const merged = mergeContentTagLists(localPrefs, {
       blockedTags: ["  sci-fi ", "Comedy", "a".repeat(65), ""],
-      pinnedTags: ["ACTION", "Drama"],
       paused: false,
       hideUntagged: false,
     });
     assert.deepEqual(merged.blockedTags, ["Sci-Fi", "Horror", "Comedy"]);
-    assert.deepEqual(merged.pinnedTags, ["Action", "Drama"]);
+    const pins = mergePinnedTags([{ name: "Action", sourceId: "" }], ["ACTION", "Drama"]);
+    assert.deepEqual(pins, [{ name: "Action", sourceId: "" }, { name: "Drama", sourceId: "" }]);
     assert.equal(merged.paused, true, "local paused boolean must not be overwritten");
     assert.equal(merged.hideUntagged, true, "local hideUntagged boolean must not be overwritten");
 
@@ -185,13 +184,14 @@ export function runLanSyncMergeTests(): { passed: number; scenarios: string[] } 
     const manyBlocked = Array.from({ length: MAX_BLOCKED_TAGS + 15 }, (_, i) => `b${i}`);
     const manyPinned = Array.from({ length: MAX_PINNED_TAGS + 10 }, (_, i) => `p${i}`);
     const capped = mergeContentTagLists(
-      { blockedTags: ["local-first"], pinnedTags: ["pin-first"] },
-      { blockedTags: manyBlocked, pinnedTags: manyPinned },
+      { blockedTags: ["local-first"] },
+      { blockedTags: manyBlocked },
     );
     assert.equal(capped.blockedTags.length, MAX_BLOCKED_TAGS);
     assert.equal(capped.blockedTags[0], "local-first");
-    assert.equal(capped.pinnedTags.length, MAX_PINNED_TAGS);
-    assert.equal(capped.pinnedTags[0], "pin-first");
+    const cappedPins = mergePinnedTags([{ name: "pin-first", sourceId: "" }], manyPinned);
+    assert.equal(cappedPins.length, MAX_PINNED_TAGS);
+    assert.deepEqual(cappedPins[0], { name: "pin-first", sourceId: "" });
   });
 
   run("source organization non-destructive merge and storage schema compatibility", () => {

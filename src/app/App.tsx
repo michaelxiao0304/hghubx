@@ -1538,7 +1538,7 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
       libraries: ctx.exportSourceLibraries(ids),
       contentPrefs: {
         blockedTags: ctx.contentPrefs.blockedTags,
-        pinnedTags: ctx.contentPrefs.pinnedTags,
+        pinnedTags: ctx.contentPrefs.pinnedTags.map(tag => tag.name),
       },
       sourceOrg: exportSourceOrganizationMap(ids),
       playbackPrefs: {
