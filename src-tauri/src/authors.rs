@@ -1,4 +1,4 @@
-use crate::api::Api;
+use crate::api::{push_non_empty, Api};
 use serde_json::{json, Value};
 use tauri::State;
 
@@ -20,4 +20,27 @@ pub async fn api_popular_authors(
         })),
         Err(e) => Err(e),
     }
+}
+
+#[tauri::command]
+pub async fn api_user(state: State<'_, Api>, id: i64) -> Result<Value, String> {
+    state.source_call("user", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn api_user_stats(state: State<'_, Api>, id: i64) -> Result<Value, String> {
+    state.source_call("userStats", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn api_user_videos(
+    state: State<'_, Api>,
+    id: i64,
+    page: u32,
+    size: u32,
+    sort: Option<String>,
+) -> Result<Value, String> {
+    let mut payload = json!({ "id": id, "page": page, "size": size });
+    push_non_empty(&mut payload, "sort", sort);
+    state.source_call("userVideos", payload).await
 }

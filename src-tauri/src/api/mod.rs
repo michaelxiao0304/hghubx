@@ -28,6 +28,12 @@ use crate::session::{Session, SessionStore};
 use serde_json::Value;
 use std::sync::Arc;
 
+pub(crate) fn push_non_empty(payload: &mut Value, key: &str, value: Option<String>) {
+    if let Some(value) = value.filter(|v| !v.is_empty()) {
+        payload[key] = serde_json::json!(value);
+    }
+}
+
 pub struct Api {
     pub session: Arc<SessionStore>,
 }

@@ -1,14 +1,8 @@
-//! Feed, topics, tags, search, posts and user list commands (100% plugin-driven).
+//! Feed, topics, tags, search, posts and following commands (100% plugin-driven).
 
-use super::Api;
+use super::{push_non_empty, Api};
 use serde_json::{json, Value};
 use tauri::State;
-
-fn push_non_empty(payload: &mut Value, key: &str, value: Option<String>) {
-    if let Some(value) = value.filter(|v| !v.is_empty()) {
-        payload[key] = json!(value);
-    }
-}
 
 #[tauri::command]
 pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
@@ -175,27 +169,4 @@ pub async fn api_following(state: State<'_, Api>, page: u32, size: u32) -> Resul
     state
         .account_source_call("following", json!({ "page": page, "size": size }), None, None)
         .await
-}
-
-#[tauri::command]
-pub async fn api_user(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    state.source_call("user", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn api_user_stats(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    state.source_call("userStats", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn api_user_videos(
-    state: State<'_, Api>,
-    id: i64,
-    page: u32,
-    size: u32,
-    sort: Option<String>,
-) -> Result<Value, String> {
-    let mut payload = json!({ "id": id, "page": page, "size": size });
-    push_non_empty(&mut payload, "sort", sort);
-    state.source_call("userVideos", payload).await
 }

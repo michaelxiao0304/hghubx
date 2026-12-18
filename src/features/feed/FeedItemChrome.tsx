@@ -3,6 +3,7 @@ import { Button } from "../../shared/ui/ios/controls";
 import { PlaybackFeedback } from "../playback/PlaybackFeedback";
 import { Loader } from "../../shared/ui/ios/effects";
 import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
+import { PreferenceStorageNotice } from "../../shared/ui/PreferenceStorageNotice";
 import { fmt } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
 import { useNavigationActions, usePreferences, useSourceState, type Toast } from "../../shared/model/store";
@@ -31,6 +32,14 @@ function MobileTagHint() {
     <span>{tr("feed.tapToBrowseHoldToBlock")}</span>
     <Button type="button" className="current-video-tags-hint-dismiss"
       aria-label={tr("feed.dismissTagActionHint")} onClick={tagHint.dismiss}>{tr("feed.dontShowAgain")}</Button>
+  </div>;
+}
+
+export function FeedEmpty({ active, onBack }: { active: boolean; onBack?: () => void }) {
+  return <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-3" inert={!active || undefined} aria-hidden={!active || undefined}>
+    <span className="text-[14px] text-white/70">{tr("feed.noPlayableItemsInCurrentList")}</span>
+    <PreferenceStorageNotice className="mx-4 max-w-sm" />
+    {onBack && <Button onClick={onBack} className="min-h-11 rounded-full bg-white/10 px-5 text-white">{tr("common.back")}</Button>}
   </div>;
 }
 

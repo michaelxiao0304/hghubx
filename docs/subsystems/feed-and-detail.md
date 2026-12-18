@@ -21,7 +21,7 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
   [`useFeedActions.ts`](../../src/features/feed/useFeedActions.ts)、
   [`useFeedKeyboard.ts`](../../src/features/feed/useFeedKeyboard.ts)、
   [`KeyboardShortcutsModal.tsx`](../../src/features/feed/KeyboardShortcutsModal.tsx)、
-  [`FeedItemChrome.tsx`](../../src/features/feed/FeedItemChrome.tsx)、
+  [`FeedItemChrome.tsx`](../../src/features/feed/FeedItemChrome.tsx)（含列表空态 `FeedEmpty` 和标签加载状态 `FeedTagGatePending`）、
   [`FeedPlayerShellChrome.tsx`](../../src/features/feed/FeedPlayerShellChrome.tsx)、
   [`PlaybackSettingsPanel.tsx`](../../src/features/feed/PlaybackSettingsPanel.tsx)，以及横屏手势与快捷浮层
   [`useLandscapeGestures.ts`](../../src/features/playback/useLandscapeGestures.ts) 与
@@ -47,7 +47,8 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
 - 后端读取：[`src-tauri/src/api/feed.rs`](../../src-tauri/src/api/feed.rs)、
   [`src-tauri/src/api/video.rs`](../../src-tauri/src/api/video.rs)、
   [`src-tauri/src/api/interact.rs`](../../src-tauri/src/api/interact.rs)、
-  [`src-tauri/src/authors.rs`](../../src-tauri/src/authors.rs)（全部委托 [`src-tauri/src/source/mod.rs`](../../src-tauri/src/source/mod.rs) 当前激活的视频源插件）。
+  [`src-tauri/src/authors.rs`](../../src-tauri/src/authors.rs)（作者目录、作者资料、统计和作品列表）。
+  这些命令全部委托 [`src-tauri/src/source/mod.rs`](../../src-tauri/src/source/mod.rs) 当前激活的视频源插件。
 
 ## 主运行时路径
 
