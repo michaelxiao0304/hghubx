@@ -61,6 +61,7 @@ async fn published_rule(site: &str) -> Option<Webp> {
 }
 
 struct CachedRule {
+    source_id: String,
     site: String,
     scope: RequestScope,
     expires: Instant,
@@ -68,22 +69,22 @@ struct CachedRule {
 }
 static RULE: Mutex<Option<CachedRule>> = Mutex::const_new(None);
 
-pub(crate) async fn candidate(raw: &str, scope: RequestScope) -> Option<String> {
+pub(crate) async fn candidate(raw: &str, scope: RequestScope, source_id: &str) -> Option<String> {
     let original = eligible_original(raw)?;
     let site = net::base();
     if net::is_custom_line() || !(crate::lines::is_fixed(&site) || crate::lines::is_trusted_mirror(&site)) {
         return None;
     }
     let mut cached = RULE.lock().await;
-    if scope != net::request_scope() || site != net::base() { return None; }
-    if let Some(entry) = cached.as_ref().filter(|e| e.site == site && e.scope == scope && e.expires > Instant::now()) {
+    if scope != net::request_scope() || site != net::base() || source_id != crate::source::active_source_id() { return None; }
+    if let Some(entry) = cached.as_ref().filter(|e| e.source_id == source_id && e.site == site && e.scope == scope && e.expires > Instant::now()) {
         return entry.rule.as_ref()?.candidate(&site, &original);
     }
     let rule = tokio::time::timeout(CONFIG_TIMEOUT, published_rule(&site)).await.ok().flatten();
-    if scope != net::request_scope() || site != net::base() { return None; }
+    if scope != net::request_scope() || site != net::base() || source_id != crate::source::active_source_id() { return None; }
     let candidate = rule.as_ref().and_then(|r| r.candidate(&site, &original));
     let ttl = Duration::from_secs(if rule.is_some() { 900 } else { 30 });
-    *cached = Some(CachedRule { site, scope, expires: Instant::now() + ttl, rule });
+    *cached = Some(CachedRule { source_id: source_id.to_owned(), site, scope, expires: Instant::now() + ttl, rule });
     candidate
 }
 

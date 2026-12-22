@@ -1,7 +1,9 @@
 import { playbackRequest } from "../playback/playbackRequest";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
 import { api, logLine } from "../../shared/api/api";
-import type { Detail, Episode, PlayInfo, PlayQuality, Post, VideoCard } from "../../shared/api/types";
+import type { Detail, Episode, PlayDanmakuSource, PlayInfo, PlayQuality, Post, VideoCard } from "../../shared/api/types";
+import { useSourceState } from "../../shared/model/store";
+import { useDanmakuSession } from "../danmaku/useDanmakuSession";
 import { tracePlayback } from "../../shared/diagnostics/playbackDiagnostics";
 import { tr } from "../../shared/i18n";
 import type { PlaybackClock, VideoHandle } from "../playback";
@@ -29,8 +31,17 @@ type PlayGuard = {
   playKey: string;
 };
 
+function episodeDisplayTitle(episode: Episode | undefined): string | undefined {
+  if (typeof episode?.title !== "string") return undefined;
+  const title = episode.title.trim();
+  if (!title) return undefined;
+  // The player already shows the episode number separately.
+  const numberOnly = /^(?:第\s*(\d+)\s*集|(?:ep(?:isode)?\.?\s*)?(\d+))$/i.exec(title);
+  return numberOnly && Number(numberOnly[1] ?? numberOnly[2]) === episode.ep_num ? undefined : title;
+}
+
 /** 统一视图模型：视频与图文帖子共用同一套播放界面 */
-export function buildFeedMeta(kind: "video" | "post", detail: Detail | undefined, post: Post | undefined): FeedMeta {
+export function buildFeedMeta(kind: "video" | "post", detail: Detail | undefined, post: Post | undefined, currentEpisode: Episode | undefined): FeedMeta {
   return kind === "post"
     ? {
         title: post?.title || "",
@@ -47,6 +58,7 @@ export function buildFeedMeta(kind: "video" | "post", detail: Detail | undefined
       }
     : {
         title: detail?.title || "",
+        episodeTitle: (detail?.episodes?.length ?? 0) > 1 ? episodeDisplayTitle(currentEpisode) : undefined,
         cover: detail?.cover?.trim() || "", cover_fallbacks: detail?.cover_fallbacks,
         desc: detail?.description || "",
         author: detail?.author?.name || "",
@@ -156,6 +168,7 @@ export function useFeedMediaLoader({
   const [playQualities, setPlayQualities] = useState<Record<string, PlayQuality[]>>({});
   const playQualitiesRef = useRef(playQualities);
   playQualitiesRef.current = playQualities;
+  const [playDanmaku, setPlayDanmaku] = useState<Record<string, PlayDanmakuSource>>({});
   const resolvedQualitiesRef = useRef(new Map<string, PlayQuality[]>());
   const activePlayKeyRef = useRef(playKey);
   activePlayKeyRef.current = playKey;
@@ -461,6 +474,9 @@ export function useFeedMediaLoader({
         if (hevcStream) putHevcUrl(playKey, hevcStream);
         if (qualities.length) putPlayQualities(playKey, qualities);
         else clearPlayQualities(playKey);
+        if (info?.danmaku) {
+          setPlayDanmaku((prev) => ({ ...prev, [playKey]: info.danmaku! }));
+        }
         recordPlayStart(curId, curEp, info?.duration);
       })
       .catch((e) => {
@@ -475,6 +491,7 @@ export function useFeedMediaLoader({
 
   /* 当前集起播后按 episodes 数组顺序与有效片尾窗口预取下一集，进入预热窗口再预热下一集媒体与（含跳过片头时的）目标分片。 */
   const curEpIndex = episodes.findIndex((e) => e.ep_num === curEp);
+  const currentEpisode = curEpIndex >= 0 ? episodes[curEpIndex] : undefined;
   const nextEpisodeNum = curEpIndex >= 0 ? episodes[curEpIndex + 1]?.ep_num : undefined;
   const nextEpKey = nextEpisodeNum !== undefined ? `${accountScope}:${curId}:${nextEpisodeNum}` : "";
   const nextFeedEp = nextVideoId ? resolvePrefetchEp(nextVideoId, details[nextVideoId]) : 1;
@@ -525,5 +542,20 @@ export function useFeedMediaLoader({
     resolvePrefetchEp, idsRef, detailsRef, playGuard, putDetail: putBoundedDetail, markChecked, putPlayUrl: putPrefetchPlayUrl, putHevcUrl, hasPlayUrl,
   });
 
-  return { nextEpisodeNum, retryStream, retryStreamInteractive, allowInteractivePlayback, handleStreamError, markStreamHealthy, playQualities };
+  const { capabilities: activeCaps } = useSourceState();
+  const danmaku = useDanmakuSession({
+    active: active && kind === "video" && allowed,
+    sourceId: activeSourceRev ? activeSourceRev.split("@")[0] : "",
+    videoId: curId,
+    episodeNum: curEp,
+    episodes,
+    videoTitle: (curId && details[curId]?.title) || "",
+    playKey,
+    playingKey,
+    paused,
+    hasNativeCap: Boolean(activeCaps.playback.danmaku),
+    playDanmaku: playDanmaku[playKey],
+  });
+
+  return { currentEpisode, nextEpisodeNum, retryStream, retryStreamInteractive, allowInteractivePlayback, handleStreamError, markStreamHealthy, playQualities, danmaku };
 }

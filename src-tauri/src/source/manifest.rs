@@ -116,6 +116,8 @@ pub struct PlaybackCapabilities {
     pub subtitles: bool,
     #[serde(default)]
     pub qualities: bool,
+    #[serde(default)]
+    pub danmaku: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1596,7 +1598,8 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
     let offline_demo = pkg.manifest.network.origins.is_empty()
         && pkg.manifest.network.media_origins.is_empty()
         && pkg.manifest.network.publish_origins.is_empty();
-    if !caps.search || !caps.detail.episodes || (!has_playback && !offline_demo) {
+    let has_video_core = caps.detail.episodes && (has_playback || offline_demo);
+    if !caps.search || (!has_video_core && !caps.posts) {
         return Err(crate::i18n_err::key("error.sourceMissingCoreCapabilities"));
     }
     if pkg.code.trim().is_empty() {

@@ -4,6 +4,8 @@ mod authors;
 mod cache;
 mod categories;
 mod cover_cdn;
+mod danmaku;
+mod desktop_mini_pip;
 mod desktop_portrait;
 mod env;
 pub(crate) mod i18n_err;
@@ -205,6 +207,13 @@ fn set_windows_main_visibility(window: &tauri::Window, visible: bool) {
 static OHOS_BACK_INTERCEPT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
+#[tauri::command]
+fn notify_app_foreground(hidden_ms: u64) {
+    if hidden_ms >= 5_000 {
+        let _ = net_pool::evict_pools_on_resume();
+    }
+}
+
 /// 鸿蒙系统边缘返回拦截开关：前端存在子页/弹层/全屏/非首页时拦截并派发 `hg:ohos-back`，
 /// 位于首页根层级且无覆层时置 false，交回鸿蒙系统执行默认退后台。
 #[tauri::command]
@@ -229,12 +238,18 @@ fn system_theme() -> Option<String> {
     }
 }
 
-/// 同步 HarmonyOS 原生状态栏/导航栏图标色与窗口底色，避免深色主题下系统栏图标发黑。
+/// 同步 iOS 状态栏图标色，以及 HarmonyOS 系统栏图标色与窗口底色。
 #[tauri::command]
-async fn set_system_bar_theme(dark: bool) -> Result<(), String> {
+async fn set_system_bar_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    if let Some(window) = app.get_webview_window("main") {
+        ios_layout::set_status_bar_theme(window.as_ref(), dark);
+    }
     #[cfg(target_env = "ohos")]
     ohos_window::set_system_bar_theme(dark).await;
-    #[cfg(not(target_env = "ohos"))]
+    #[cfg(not(target_os = "ios"))]
+    let _ = &app;
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
     let _ = dark;
     Ok(())
 }
@@ -432,6 +447,9 @@ pub(crate) struct NativeMediaSessionPayload {
     #[serde(default)]
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) buffering: bool,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) pip_active: bool,
     pub(crate) artwork_key: String,
     pub(crate) artwork_base64: Option<String>,
 }
@@ -450,8 +468,9 @@ async fn sync_native_media_session(
         let background_play = state.background_play;
         let muted = state.muted;
         let buffering = state.buffering;
+        let pip_active = state.pip_active;
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            ios_media_session::sync(playing, background_play, muted, buffering);
+            ios_media_session::sync(playing, background_play, muted, buffering, pip_active);
         })
         .await;
         Ok(())
@@ -1021,9 +1040,13 @@ pub fn run() {
             api::platform::set_orientation,
             set_immersive,
             sync_ios_layout,
+            notify_app_foreground,
             desktop_portrait::desktop_portrait_enter,
             desktop_portrait::desktop_portrait_capture_dock,
             desktop_portrait::desktop_portrait_exit,
+            desktop_mini_pip::desktop_mini_pip_enter,
+            desktop_mini_pip::desktop_mini_pip_capture,
+            desktop_mini_pip::desktop_mini_pip_exit,
             api::platform::set_text_interaction,
             api::platform::hls_ad_filter_set,
             api::account::api_login,
@@ -1069,6 +1092,13 @@ pub fn run() {
             api::video::api_play,
             api::video::api_comments,
             api::video::api_comment_send,
+            danmaku::danmaku_test_server,
+            danmaku::danmaku_search,
+            danmaku::danmaku_bangumi,
+            danmaku::danmaku_match,
+            danmaku::danmaku_fetch_comments,
+            danmaku::danmaku_fetch_url,
+            danmaku::danmaku_source_fetch,
             api::interact::api_like,
             api::interact::api_collect,
             api::interact::api_follow,
@@ -1095,6 +1125,10 @@ pub fn run() {
             source::commands::source_clear_cookies,
             source::commands::source_clear_all_cookies,
             source::commands::source_verify_site,
+            source::commands::source_sessions,
+            source::commands::source_video_detail,
+            source::commands::source_post_detail,
+            source::commands::source_search,
             source::commands::source_take_deep_link,
             source::browser_fetch::source_browser_fetch_complete,
             source::file_import::source_peek_file_import,

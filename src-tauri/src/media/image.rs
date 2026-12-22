@@ -5,8 +5,7 @@
 //! XOR, prefix-stripping, or bounded magic scanning to `media_unwrap`. Plain
 //! JPEG/PNG/GIF/WebP/AVIF/HEIF pass through.
 
-use crate::media_unwrap::{decode_image_response, image_kind};
-use crate::net::fetch_image_bytes;
+use crate::media_unwrap::image_kind;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Weak};
@@ -82,10 +81,11 @@ impl LifoGate {
 static IMG_FETCH_GATE: LifoGate = LifoGate::new(IMG_FETCH_CONCURRENCY);
 
 /// 取封面：命中缓存直接返回；同地址的进行中请求共享下载和解密结果。
-pub async fn load_image(url: &str, prefer_webp: bool) -> ImageResult {
-    let req_scope = crate::net::request_scope();
+pub async fn load_image(url: &str, source_id: Option<String>, prefer_webp: bool) -> ImageResult {
+    let scope = (crate::network_policy::strict_security(), crate::net::transport_scope());
     let generation = IMG_GENERATION.load(Ordering::Acquire);
-    let cache_key = format!("{}:{}:{generation}:{prefer_webp}:{url}", u8::from(req_scope.strict), req_scope.generation);
+    let source_id = source_id.unwrap_or_else(crate::source::active_source_id);
+    let cache_key = format!("{}:{}:{generation}:{source_id}:{prefer_webp}:{url}", u8::from(scope.0), scope.1);
     if let Some(hit) = super::lock(&IMG_CACHE).get(&cache_key) {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
@@ -102,7 +102,7 @@ pub async fn load_image(url: &str, prefer_webp: bool) -> ImageResult {
             request
         }
     };
-    let result = loading.get_or_init(|| download_image(url, &cache_key, req_scope, generation, prefer_webp)).await.clone();
+    let result = loading.get_or_init(|| download_image(url, &source_id, &cache_key, scope, generation, prefer_webp)).await.clone();
     if result.is_err() {
         let mut requests = super::lock(&IMG_LOADING);
         if requests.get(&flight_key).and_then(Weak::upgrade).is_some_and(|r| Arc::ptr_eq(&r, &loading)) {
@@ -112,31 +112,30 @@ pub async fn load_image(url: &str, prefer_webp: bool) -> ImageResult {
     result
 }
 
-async fn download_image(url: &str, cache_key: &str, req_scope: crate::net::RequestScope, generation: u64, prefer_webp: bool) -> ImageResult {
+async fn download_image(
+    url: &str, source_id: &str, cache_key: &str, scope: (bool, u64), generation: u64, prefer_webp: bool,
+) -> ImageResult {
     // 缓存检查与领取任务之间，另一请求可能已完成。
     if let Some(hit) = super::lock(&IMG_CACHE).get(cache_key) {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
     let _permit = IMG_FETCH_GATE.acquire().await?;
-    let webp = if prefer_webp { crate::cover_cdn::candidate(url, req_scope).await } else { None };
-    let spec = crate::source::active_image_decrypt();
-    let (kind, plain) = crate::cover_cdn::load_with_fallback(url, webp, |source| {
-        let spec = spec.clone();
-        async move {
-            let (_, bytes) = fetch_image_bytes(&source).await?;
-            decode_image_response(bytes, spec).await
-        }
+    // Only the active plugin can publish a WebP rule. Other sources use their own media policy.
+    let webp = if prefer_webp && source_id == crate::source::active_source_id() {
+        crate::cover_cdn::candidate(url, crate::net::request_scope(), source_id).await
+    } else { None };
+    let (kind, plain) = crate::cover_cdn::load_with_fallback(url, webp, |source| async move {
+        crate::media_fetch::fetch_and_decode_image(&source, Some(source_id)).await
     }).await?;
     let arc = Arc::new(plain);
     let mut cache = super::lock(&IMG_CACHE);
     // 清缓存或切换配置代次后，旧下载可完成当前显示，但不再把结果写回新一代缓存。
-    if IMG_GENERATION.load(Ordering::Acquire) == generation && crate::net::request_scope() == req_scope {
+    if IMG_GENERATION.load(Ordering::Acquire) == generation && (crate::network_policy::strict_security(), crate::net::transport_scope()) == scope {
         cache.insert(cache_key.to_string(), arc.clone(), arc.len());
     }
     Ok((kind, arc))
 }
-
 
 pub(super) fn clear_cache() {
     if let Ok(mut g) = IMG_CACHE.lock() { IMG_GENERATION.fetch_add(1, Ordering::AcqRel); g.clear(); }
@@ -197,7 +196,7 @@ mod tests {
     async fn cover_decrypt_works() {
         let url = crate::env::var("TEST_COVER_URL")
             .expect("需要设置 HGHUBX_TEST_COVER_URL 为当前有效的封面地址");
-        match load_image(&url, true).await {
+        match load_image(&url, None, true).await {
             Ok((kind, bytes)) => {
                 println!("kind={kind} len={}", bytes.len());
                 assert!(kind.starts_with("image/"));

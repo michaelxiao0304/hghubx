@@ -1,7 +1,12 @@
 export type Author = { id: number; name: string; avatar?: string; followers?: number };
 
 export type VideoCard = {
+  /** Stable series identifier within this source; preserve large IDs as strings. */
+  series_id?: string;
+  season?: number;
   id: number;
+  /** Optional content kind: defaults to `"video"`; `"post"` renders as a post card and opens PostDetail. */
+  kind?: "video" | "post";
   title: string;
   cover: string;
   cover_fallbacks?: string[];
@@ -30,6 +35,10 @@ export type Paged<T> = { items: T[]; pagination: Pagination };
 export type Episode = { ep_num: number; title: string; duration: number; status: number };
 
 export type Detail = {
+  /** Stable series identifier within this source; preserve large IDs as strings. */
+  series_id?: string;
+  season?: number;
+  seasons?: VideoCard[];
   id: number;
   title: string;
   description: string;
@@ -80,6 +89,64 @@ export type SourcePlaybackCapabilities = {
   mp4: boolean;
   subtitles: boolean;
   qualities?: boolean;
+  danmaku?: boolean;
+};
+
+export type DanmakuItem = {
+  /** Timestamp in seconds (`>= 0`). */
+  t: number;
+  /** Display mode: `1` = scroll, `4` = bottom fixed, `5` = top fixed. */
+  m: 1 | 4 | 5;
+  /** 24-bit RGB color (`0x000000..=0xFFFFFF`). */
+  c: number;
+  text: string;
+};
+
+export type PlayDanmakuSource =
+  | string
+  | DanmakuItem[]
+  | { url?: string; headers?: PlayHeaders; items?: DanmakuItem[] };
+
+export type DanmakuServer = {
+  id: string;
+  name: string;
+  url: string;
+  token?: string;
+  allowLocalHttp: boolean;
+  enabled: boolean;
+};
+
+export type DanmakuServerTestResult = {
+  ok: boolean;
+  latencyMs: number;
+  message?: string | null;
+};
+
+export type DanmakuAnimeOption = {
+  animeId: string;
+  animeTitle: string;
+  episodeCount: number;
+  typeDescription?: string | null;
+};
+
+export type DanmakuEpisodeOption = {
+  episodeId: string;
+  episodeTitle: string;
+  episodeNumber?: number | null;
+};
+
+export type DanmakuMatchResult = {
+  matched: boolean;
+  animeId?: string | null;
+  animeTitle?: string | null;
+  episodeId?: string | null;
+  episodeTitle?: string | null;
+  episodes: DanmakuEpisodeOption[];
+};
+
+export type DanmakuFetchResult = {
+  items: DanmakuItem[];
+  totalRaw: number;
 };
 
 export type PlayInfo = {
@@ -94,6 +161,7 @@ export type PlayInfo = {
   streams?: { main?: string; hevc?: string; preview?: string };
   qualities?: PlayQuality[];
   headers?: PlayHeaders;
+  danmaku?: PlayDanmakuSource;
 };
 
 export type RankItem = {

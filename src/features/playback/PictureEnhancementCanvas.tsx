@@ -1,7 +1,8 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { isMobile } from "../../shared/api/api";
 import type { EnhanceStrength } from "../../shared/model/store";
-import { isNativePipActive, subscribeNativePip } from "./nativePip";
+import { isAnyPipActive, subscribeAnyPip } from "./pip";
+import type { VideoFit } from "./videoFit";
 import "../../styles/super-resolution.css";
 
 type GL = WebGLRenderingContext | WebGL2RenderingContext;
@@ -197,7 +198,7 @@ function createRenderer(canvas: HTMLCanvasElement) {
 
 type Props = {
   videoRef: RefObject<HTMLVideoElement | null>;
-  fit: "contain" | "cover";
+  fit: VideoFit;
   strength: EnhanceStrength;
   active?: boolean;
   session: PictureEnhancementSession;
@@ -282,7 +283,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       let displayPhysicalScale = 1.5;
       if (displayWidth > 0 && displayHeight > 0) {
-        const ratio = options.current.fit === "cover"
+        const ratio = options.current.fit !== "contain"
           ? Math.max(displayWidth / w, displayHeight / h)
           : Math.min(displayWidth / w, displayHeight / h);
         displayPhysicalScale = ratio * dpr;
@@ -293,7 +294,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
         height: Math.max(1, Math.round(h * scale)),
       };
     };
-    const isPausedByHost = () => !options.current.active || document.hidden || isNativePipActive();
+    const isPausedByHost = () => !options.current.active || document.hidden || isAnyPipActive(video);
     const canRun = () =>
       !stopped && !isPausedByHost() && !video.paused && !video.ended && !video.seeking
       && video.readyState >= 3 && video.videoWidth > 0 && video.videoHeight > 0 && !isZeroSized();
@@ -755,7 +756,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
     video.addEventListener("loadeddata", onMediaReady);
     video.addEventListener("resize", onVideoResize);
     document.addEventListener("visibilitychange", onVisibilityChange);
-    unsubNativePip = subscribeNativePip(onVisibilityChange);
+    unsubNativePip = subscribeAnyPip(onVisibilityChange);
     syncHostActivityRef.current = onVisibilityChange;
     listenersAttached = true;
     syncTimers();

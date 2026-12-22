@@ -7,7 +7,7 @@ import type { Detail } from "../../shared/api/types";
 import { tr } from "../../shared/i18n";
 import { getHistorySnapshot, hasHistoryStore } from "../../shared/model/accountData";
 import { resolveResumeTarget } from "../../shared/model/favoriteProgress";
-import type { WatchProgress } from "../../shared/model/store";
+import type { showToast, WatchProgress } from "../../shared/model/store";
 import type { PlaybackClock, VideoHandle } from "../playback";
 import { addBoundedSet, MAX_RESUME_CACHE, setBoundedNumericRecord } from "./feedCache";
 import type { FeedPanel } from "./useFeedViewport";
@@ -410,7 +410,7 @@ export function useFeedResume({
 /** Emit the deduplicated auto-resume hint once playback URL resolves without error. */
 export function useFeedResumeToast(
   episodeState: FeedEpisodeState,
-  { active, allowed, kind, curId, curEp, accountScope, playUrl, err, showEpisodeToast }: {
+  { active, allowed, kind, curId, curEp, accountScope, playUrl, err, fs, isDesktop, toast, videoSize }: {
     active: boolean;
     allowed: boolean;
     kind: "video" | "post";
@@ -419,9 +419,31 @@ export function useFeedResumeToast(
     accountScope: string;
     playUrl: string;
     err: string;
-    showEpisodeToast: (msg: string, immediate?: boolean) => void;
+    fs: boolean;
+    isDesktop: boolean;
+    toast: typeof showToast;
+    videoSize: { w: number; h: number };
   },
 ) {
+  /* Keep playback hints in one slot ("playback-hint"), and in fullscreen wait when the
+     current series has no confirmed aspect ratio yet so landscape rotation settles first. */
+  const [pendingEpisodeToast, setPendingEpisodeToast] = useState<string | null>(null);
+  const showEpisodeToast = useCallback((msg: string, immediate = false) => {
+    if (immediate || isDesktop || !fs) { toast(msg, "info", "playback-hint"); return; }
+    setPendingEpisodeToast(msg);
+  }, [fs, isDesktop, toast]);
+  useEffect(() => {
+    if (!pendingEpisodeToast) return;
+    if (err) { setPendingEpisodeToast(null); return; }
+    if (!fs || isDesktop) {
+      setPendingEpisodeToast(null);
+      toast(pendingEpisodeToast, "info", "playback-hint");
+      return;
+    }
+    if (videoSize.h <= 0 || videoSize.w <= 0) return;
+    setPendingEpisodeToast(null);
+    toast(pendingEpisodeToast, "info", "playback-hint");
+  }, [err, fs, isDesktop, pendingEpisodeToast, toast, videoSize]);
   const { refs } = episodeState;
   useEffect(() => {
     if (!active || !allowed || kind !== "video" || curId === undefined || !playUrl || err) return;
@@ -433,4 +455,5 @@ export function useFeedResumeToast(
     addBoundedSet(refs.current.toasted, key);
     showEpisodeToast(pending.msg);
   }, [active, allowed, kind, curId, curEp, accountScope, playUrl, err, showEpisodeToast, refs]);
+  return showEpisodeToast;
 }

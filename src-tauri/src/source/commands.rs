@@ -318,7 +318,7 @@ pub(crate) async fn import_source_raw(
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     super::browser_fetch::clear_for_source(None, &summary.id);
-    sync_active_source_side_effects().await;
+    sync_active_source_side_effects(true).await;
     Ok(summary)
 }
 
@@ -333,7 +333,7 @@ pub async fn source_state(prepare_default: Option<bool>) -> Result<SourceStateSn
                 let result = prepare_package(DEFAULT_PACKAGE.to_owned()).await
                     .and_then(|(pkg, sig)| store.install_default(pkg, sig));
                 match result {
-                    Ok(true) => sync_active_source_side_effects().await,
+                    Ok(true) => sync_active_source_side_effects(true).await,
                     Err(_) => eprintln!("默认视频源导入失败，可在设置中手动导入"),
                     Ok(false) => {}
                 }
@@ -515,7 +515,7 @@ async fn import_arc_packages(
         .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
         emit_transfer_progress(app, "import", "installing", 1, 1, Some(100));
         super::browser_fetch::clear_for_source(Some(app), &summary.id);
-        sync_active_source_side_effects().await;
+        sync_active_source_side_effects(true).await;
         return Ok(SourceResolveResult::Imported {
             summary: Box::new(summary),
         });
@@ -608,7 +608,7 @@ async fn import_arc_packages(
         for summary in &imported {
             super::browser_fetch::clear_for_source(Some(app), &summary.id);
         }
-        sync_active_source_side_effects().await;
+        sync_active_source_side_effects(true).await;
     }
     emit_transfer_progress(app, "import", "installing", total, total, Some(100));
     let active_source_id = store.snapshot().active_source_id;
@@ -758,7 +758,7 @@ async fn resolve_import_raw(
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     emit_transfer_progress(app, "import", "installing", 1, 1, Some(100));
     super::browser_fetch::clear_for_source(Some(app), &summary.id);
-    sync_active_source_side_effects().await;
+    sync_active_source_side_effects(true).await;
     Ok(SourceResolveResult::Imported { summary: Box::new(summary) })
 }
 
@@ -1117,7 +1117,7 @@ pub async fn source_import_subscription(
         return Err(first_err);
     }
 
-    sync_active_source_side_effects().await;
+    sync_active_source_side_effects(true).await;
     let active_source_id = store.snapshot().active_source_id;
     Ok(SubscriptionImportOutcome {
         imported,
@@ -1126,9 +1126,13 @@ pub async fn source_import_subscription(
     })
 }
 
-async fn sync_active_source_side_effects() {
+async fn sync_active_source_side_effects(clear_images: bool) {
     super::runtime::cancel_active_source_calls();
-    crate::media::clear_caches();
+    if clear_images {
+        crate::media::clear_caches();
+    } else {
+        crate::media::clear_stream_caches();
+    }
     let origin = active_default_origin();
     let _ = tokio::task::spawn_blocking(move || {
         crate::net::sync_base_for_source(&origin, false);
@@ -1142,14 +1146,21 @@ pub async fn source_activate(
     id: Option<String>,
 ) -> Result<SourceStateSnapshot, String> {
     let started = Instant::now();
+    let prev_active = active_source_id();
     let store = store_arc();
     let snap = tokio::task::spawn_blocking(move || store.activate(id))
         .await
         .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     let stored = Instant::now();
-    super::browser_fetch::clear_all(Some(&app));
-    let browser_clear_returned = Instant::now();
-    sync_active_source_side_effects().await;
+    let changed = snap.active_source_id.as_deref().unwrap_or("") != prev_active.as_str();
+    let browser_clear_returned = if changed {
+        super::browser_fetch::clear_all(Some(&app));
+        let ts = Instant::now();
+        sync_active_source_side_effects(false).await;
+        ts
+    } else {
+        stored
+    };
     if crate::playback_log::enabled() {
         crate::playback_log::record(
             "source.activate",
@@ -1171,7 +1182,7 @@ pub async fn source_rollback(id: String) -> Result<InstalledSourceSummary, Strin
         .await
         .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     super::browser_fetch::clear_for_source(None, &res.id);
-    sync_active_source_side_effects().await;
+    sync_active_source_side_effects(true).await;
     Ok(res)
 }
 
@@ -1200,7 +1211,7 @@ pub async fn source_remove(app: tauri::AppHandle, id: String) -> Result<SourceSt
         let _ = super::clearance::clear_all_for_source(&removed_id);
         emit_source_cookies_updated(&app, Some(&removed_id), false, 0, 0);
     }
-    sync_active_source_side_effects().await;
+    sync_active_source_side_effects(true).await;
     Ok(snap)
 }
 
@@ -1242,7 +1253,7 @@ pub async fn source_remove_many(
     if !removed_ids.is_empty() {
         emit_source_cookies_updated(&app, None, false, 0, 0);
     }
-    sync_active_source_side_effects().await;
+    sync_active_source_side_effects(true).await;
     Ok(snap)
 }
 
@@ -1403,18 +1414,25 @@ pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTest
     };
     let started = Instant::now();
     let q = query.unwrap_or_default().trim().to_string();
+    let caps = &pkg.manifest.capabilities;
+    let is_posts_only = caps.posts
+        && !caps.home
+        && !caps.detail.episodes
+        && !caps.playback.hls
+        && !caps.playback.mp4;
+    let search_kind = if is_posts_only { "post" } else { "video" };
     let (method, input) = if !q.is_empty() {
-        ("search", json!({ "q": q, "page": 1, "size": 5, "kind": "video" }))
-    } else if pkg.manifest.capabilities.home {
+        ("search", json!({ "q": q, "page": 1, "size": 5, "kind": search_kind }))
+    } else if caps.home {
         ("home", json!({ "page": 1, "size": 5 }))
-    } else if pkg.manifest.capabilities.posts {
+    } else if caps.posts {
         ("posts", json!({ "page": 1, "size": 5 }))
-    } else if pkg.manifest.capabilities.catalog.tags {
+    } else if caps.catalog.tags {
         ("hotTags", json!({}))
-    } else if pkg.manifest.capabilities.catalog.rankings {
+    } else if caps.catalog.rankings {
         ("rank", json!({ "kind": "hot" }))
     } else {
-        ("search", json!({ "q": "", "page": 1, "size": 5, "kind": "video" }))
+        ("search", json!({ "q": "", "page": 1, "size": 5, "kind": search_kind }))
     };
     let result = invoke_source_for_check(store, pkg, method, input).await.and_then(|val| {
         let items = val.get("items").and_then(Value::as_array)
@@ -2031,6 +2049,156 @@ pub(crate) fn active_hls_unwrap() -> Option<super::manifest::HlsUnwrapSpec> {
     store_arc().active_snapshot()?.hls_unwrap
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSessionSummary {
+    pub user_id: i64,
+    pub origin: String,
+}
+
+#[tauri::command]
+pub fn source_sessions(
+    session: tauri::State<'_, Arc<crate::session::SessionStore>>,
+) -> HashMap<String, SourceSessionSummary> {
+    session
+        .session_summaries()
+        .into_iter()
+        .map(|(sid, (user_id, origin))| (sid, SourceSessionSummary { user_id, origin }))
+        .collect()
+}
+
+fn is_origin_in_fixed(pkg: &super::manifest::SourcePackage, origin: &str) -> bool {
+    let norm = crate::net::normalize_base(origin)
+        .unwrap_or_else(|| origin.trim_end_matches('/').to_string());
+    if norm.is_empty() {
+        return false;
+    }
+    pkg.manifest.network.origins.iter().any(|entry| {
+        !super::manifest::is_wildcard_origin(entry) && {
+            let candidate = crate::net::normalize_base(entry)
+                .unwrap_or_else(|| entry.trim_end_matches('/').to_string());
+            !candidate.is_empty() && candidate.eq_ignore_ascii_case(&norm)
+        }
+    })
+}
+
+async fn invoke_source_read(
+    session: &Arc<crate::session::SessionStore>,
+    source_id: &str,
+    method: &str,
+    input: Value,
+    require_search_cap: bool,
+) -> Result<Value, String> {
+    let sid = source_id.trim();
+    if sid.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceNotFound"));
+    }
+    let sid_owned = sid.to_string();
+    let pkg = tokio::task::spawn_blocking(move || store_arc().get_package(&sid_owned))
+        .await
+        .map_err(|_| crate::i18n_err::key("error.sourceNotFound"))?
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
+    if require_search_cap && !pkg.manifest.capabilities.search {
+        return Err("SRC_UNSUPPORTED".to_string());
+    }
+    if sid == active_source_id().as_str() {
+        let origin = crate::net::base();
+        let token = if !origin.is_empty() {
+            session.token(sid, &origin).filter(|_| {
+                !crate::network_policy::strict_security() || crate::net::trusted_auth_origin(&origin)
+            })
+        } else {
+            None
+        };
+        return invoke_active_with_interaction(method, input, token, None, false).await;
+    }
+    let stored_origin = pkg
+        .manifest
+        .capabilities
+        .account
+        .then(|| session.stored_origin(sid))
+        .flatten();
+    let fixed_origin = pkg
+        .manifest
+        .network
+        .origins
+        .iter()
+        .find(|entry| !super::manifest::is_wildcard_origin(entry))
+        .map(|entry| {
+            crate::net::normalize_base(entry)
+                .unwrap_or_else(|| entry.trim_end_matches('/').to_string())
+        });
+    let base_override = stored_origin.clone().or(fixed_origin);
+    let auth_token = if pkg.manifest.capabilities.account {
+        base_override.as_ref().and_then(|origin| {
+            let trusted = !crate::network_policy::strict_security()
+                || is_origin_in_fixed(&pkg, origin);
+            trusted.then(|| session.token(sid, origin)).flatten()
+        })
+    } else {
+        None
+    };
+    super::runtime::invoke_source_with_ctx(
+        store_arc(),
+        pkg,
+        method,
+        input,
+        auth_token,
+        base_override,
+        Some(12),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn source_video_detail(
+    session: tauri::State<'_, Arc<crate::session::SessionStore>>,
+    source_id: String,
+    id: i64,
+) -> Result<Value, String> {
+    if id <= 0 {
+        return Err(crate::i18n_err::key("error.sourceNotFound"));
+    }
+    invoke_source_read(&session, &source_id, "detail", json!({ "id": id }), false).await
+}
+
+#[tauri::command]
+pub async fn source_post_detail(
+    session: tauri::State<'_, Arc<crate::session::SessionStore>>,
+    source_id: String,
+    id: i64,
+) -> Result<Value, String> {
+    if id <= 0 {
+        return Err(crate::i18n_err::key("error.sourceNotFound"));
+    }
+    invoke_source_read(&session, &source_id, "postDetail", json!({ "id": id }), false).await
+}
+
+#[tauri::command]
+pub async fn source_search(
+    session: tauri::State<'_, Arc<crate::session::SessionStore>>,
+    source_id: String,
+    q: String,
+    page: u32,
+    size: u32,
+    kind: Option<String>,
+) -> Result<Value, String> {
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({ "items": [], "pagination": { "page": 1, "pages": 1, "total": 0 } }));
+    }
+    let page = page.max(1);
+    let size = size.clamp(1, 50);
+    invoke_source_read(
+        &session,
+        &source_id,
+        "search",
+        json!({ "q": trimmed, "page": page, "size": size, "kind": kind }),
+        true,
+    )
+    .await
+}
+
 pub(crate) async fn invoke_active(
     method: &str,
     input: Value,
@@ -2390,6 +2558,49 @@ pub(crate) fn normalize_play_info(info: &mut Value) {
         .and_then(|raw| crate::media_referer::sanitize_play_headers_json(&raw))
     {
         obj.insert("headers".into(), clean_headers);
+    }
+    if let Some(raw_danmaku) = obj.remove("danmaku") {
+        let sanitized = match raw_danmaku {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.starts_with("https://") {
+                    Some(Value::String(trimmed.to_string()))
+                } else {
+                    None
+                }
+            }
+            Value::Array(items) if !items.is_empty() => Some(Value::Array(items)),
+            Value::Object(mut dmap) => {
+                let valid_url = dmap
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("https://"))
+                    .map(|u| Value::String(u.to_string()));
+                if let Some(u) = valid_url {
+                    dmap.insert("url".into(), u);
+                    if let Some(h) = dmap
+                        .remove("headers")
+                        .and_then(|raw| crate::media_referer::sanitize_play_headers_json(&raw))
+                    {
+                        dmap.insert("headers".into(), h);
+                    }
+                    Some(Value::Object(dmap))
+                } else if dmap
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    Some(Value::Object(dmap))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(clean) = sanitized {
+            obj.insert("danmaku".into(), clean);
+        }
     }
 }
 

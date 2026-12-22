@@ -2,7 +2,7 @@ import { invoke, type Channel } from "@tauri-apps/api/core";
 import { tracePlayback } from "../diagnostics/playbackDiagnostics";
 import { AUTH_EXPIRED_MESSAGE, captureAuthFailure } from "./authFailure";
 import type {
-  AccountHistoryPage, AccountIdentity, AccountSnapshot, CommentPage, Detail, HotSearchVideo, HotTagItem, Paged, PlayInfo, Post, PostCategory, RankItem, SourceCategory, SourcePlaybackCapabilities, TagGroup, TopicCard, TopicDetail, User, UserDirectory, UserProfile, VideoCard,
+  AccountHistoryPage, AccountIdentity, AccountSnapshot, CommentPage, DanmakuAnimeOption, DanmakuEpisodeOption, DanmakuFetchResult, DanmakuMatchResult, DanmakuServerTestResult, Detail, HotSearchVideo, HotTagItem, Paged, PlayInfo, Post, PostCategory, RankItem, SourceCategory, SourcePlaybackCapabilities, TagGroup, TopicCard, TopicDetail, User, UserDirectory, UserProfile, VideoCard,
 } from "./types";
 import type {
   LanConnectResult,
@@ -67,18 +67,22 @@ export const LOCAL =
 
 const SAFE_INLINE_IMAGE = /^data:image\/(?:svg\+xml|png|jpeg|webp|gif)(?:;charset=[^;,]+)?(?:;base64)?,/i;
 
-/** 封面：经本地协议加载或解码（离线示例的静态 data:image 内联图直接透传）。 */
-export const cover = (url?: string, _w = 480) =>
-  !url ? "" : SAFE_INLINE_IMAGE.test(url) ? url : `${LOCAL}/img?u=${encodeURIComponent(url)}`;
+/** 封面：经本地协议加载或解码（离线示例的静态 data:image 内联图直接透传）；可选附带源 ID 供跨源收藏应用对应解密与防盗链策略。 */
+export const cover = (url?: string, _w = 480, sourceId?: string | null) => {
+  if (!url) return "";
+  if (SAFE_INLINE_IMAGE.test(url)) return url;
+  const sid = typeof sourceId === "string" ? sourceId.trim() : "";
+  return `${LOCAL}/img?u=${encodeURIComponent(url)}${sid ? `&sid=${encodeURIComponent(sid)}` : ""}`;
+};
 
 /** 按优先顺序生成去重后的封面候选 URL 列表，主地址失败时依次尝试备选地址。 */
-export function coverCandidates(src?: string, fallbacks?: readonly string[], raw = false): string[] {
+export function coverCandidates(src?: string, fallbacks?: readonly string[], raw = false, sourceId?: string | null): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of [src, ...(fallbacks ?? [])]) {
     const trimmed = typeof item === "string" ? item.trim() : "";
     if (!trimmed) continue;
-    const resolved = raw ? trimmed : cover(trimmed);
+    const resolved = raw ? trimmed : cover(trimmed, 480, sourceId);
     if (resolved && !seen.has(resolved)) {
       seen.add(resolved);
       out.push(resolved);
@@ -450,8 +454,9 @@ export const api = {
     call<Paged<Post>>("api_post_category", { route, page, size, sort: sort ?? null }),
   related: (id: number) => call<{ items: VideoCard[] }>("api_related", { id }),
   following: (page = 1, size = 20) => call<Paged<VideoCard>>("api_following", { page, size }),
-  popularAuthors: (page = 1, size = 100) =>
-    call<UserDirectory>("api_popular_authors", { page, size }),
+  /** `sort` is the declared `catalog.authorSorts` default key; omitted when the source declares none. */
+  popularAuthors: (page = 1, size = 100, sort?: string) =>
+    call<UserDirectory>("api_popular_authors", { page, size, ...(sort ? { sort } : {}) }),
   user: (id: number) => call<UserProfile>("api_user", { id }),
   userStats: (id: number) => call<{ user_id: number; like_count: number; following: number; followers: number; video_count: number; post_count: number }>("api_user_stats", { id }),
   /** `sort` is the optional list sort key (`catalog.sorts`); omitted when the source declares none. */
@@ -527,6 +532,14 @@ export const api = {
     call<void>("source_clear_all_cookies"),
   sourceVerifySite: (id: string) =>
     call<SourceSiteVerifyResult>("source_verify_site", { id }),
+  sourceSessions: (): Promise<Record<string, SourceSessionSummary>> =>
+    invoke<Record<string, SourceSessionSummary>>("source_sessions").catch(() => ({})),
+  sourceVideoDetail: (sourceId: string, id: number): Promise<Detail> =>
+    invoke<Detail>("source_video_detail", { sourceId, id }),
+  sourcePostDetail: (sourceId: string, id: number): Promise<Post> =>
+    invoke<Post>("source_post_detail", { sourceId, id }),
+  sourceSearch: <T = VideoCard>(sourceId: string, q: string, page = 1, size = 20, kind?: "video" | "post"): Promise<Paged<T>> =>
+    invoke<Paged<T>>("source_search", { sourceId, q, page, size, kind: kind ?? null }),
   browserVerifyFocus: () => invoke<void>("browser_verify_focus"),
   browserVerifyCancel: () => invoke<void>("browser_verify_cancel"),
   browserVerifyConfirm: () => invoke<boolean>("browser_verify_confirm"),
@@ -686,6 +699,66 @@ export const api = {
   i18nListInstalled: () => call<I18nInstalledPack[]>("i18n_list_installed"),
   i18nReadPack: (locale: string) => call<I18nLoadedPack>("i18n_read_pack", { locale }),
   i18nRemovePack: (locale: string) => call<I18nInstalledPack[]>("i18n_remove_pack", { locale }),
+  danmakuTestServer: (opts: { serverUrl: string; token?: string | null; allowLocalHttp?: boolean }) =>
+    invoke<DanmakuServerTestResult>("danmaku_test_server", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+    }),
+  danmakuSearch: (opts: { serverUrl: string; token?: string | null; allowLocalHttp?: boolean; keyword: string }) =>
+    invoke<DanmakuAnimeOption[]>("danmaku_search", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      keyword: opts.keyword,
+    }),
+  danmakuBangumi: (opts: { serverUrl: string; token?: string | null; allowLocalHttp?: boolean; animeId: string }) =>
+    invoke<DanmakuEpisodeOption[]>("danmaku_bangumi", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      animeId: opts.animeId,
+    }),
+  danmakuMatch: (opts: {
+    serverUrl: string;
+    token?: string | null;
+    allowLocalHttp?: boolean;
+    title: string;
+    episode?: number | null;
+    episodeTitle?: string | null;
+    totalEpisodes?: number | null;
+  }) =>
+    invoke<DanmakuMatchResult>("danmaku_match", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      title: opts.title,
+      episode: opts.episode ?? null,
+      episodeTitle: opts.episodeTitle ?? null,
+      totalEpisodes: opts.totalEpisodes ?? null,
+    }),
+  danmakuFetchComments: (opts: {
+    serverUrl: string;
+    token?: string | null;
+    allowLocalHttp?: boolean;
+    episodeId: string;
+    chConvert?: number;
+  }) =>
+    invoke<DanmakuFetchResult>("danmaku_fetch_comments", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      episodeId: opts.episodeId,
+      chConvert: opts.chConvert ?? 0,
+    }),
+  danmakuFetchUrl: (opts: { url: string; headers?: Record<string, string> | null; allowLocalHttp?: boolean }) =>
+    invoke<DanmakuFetchResult>("danmaku_fetch_url", {
+      url: opts.url,
+      headers: opts.headers ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+    }),
+  danmakuSourceFetch: (id: number, ep: number) =>
+    invoke<DanmakuFetchResult | null>("danmaku_source_fetch", { id, ep }),
 };
 
 export type NativeQrScanResult = {
@@ -819,7 +892,7 @@ export type SourceCatalogConfig = {
   channels?: CatalogChannel[];
   /** List sort options shown in the channel/tag/author-profile/topic sort menus; undeclared sources keep the local metric menu. */
   sorts?: CatalogSort[];
-  /** @deprecated Parsed for compatibility only; the authors directory no longer renders server sorts. */
+  /** Declaring author sorts keeps the directory in the source's returned order (default key is passed as `sort`); no sort menu is rendered. */
   authorSorts?: CatalogSort[];
 };
 
@@ -1339,6 +1412,11 @@ export type I18nDownloadProgress = {
   downloaded: number;
   total: number | null;
   percent: number | null;
+};
+
+export type SourceSessionSummary = {
+  userId: number;
+  origin: string;
 };
 
 /** `https://a.b/c` → `a.b`（线路展示用） */

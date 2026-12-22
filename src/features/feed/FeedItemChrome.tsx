@@ -35,6 +35,12 @@ function MobileTagHint() {
   </div>;
 }
 
+export function FeedSkippingBlocked({ active }: { active: boolean }) {
+  return <div className="absolute inset-0 bg-black flex items-center justify-center" inert={!active || undefined} aria-hidden={!active || undefined}>
+    {active && <Loader className="w-9 h-9 spinner" label={tr("feed.skippingBlockedItem")} />}
+  </div>;
+}
+
 export function FeedEmpty({ active, onBack }: { active: boolean; onBack?: () => void }) {
   return <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-3" inert={!active || undefined} aria-hidden={!active || undefined}>
     <span className="text-[14px] text-white/70">{tr("feed.noPlayableItemsInCurrentList")}</span>
@@ -332,7 +338,7 @@ const FeedItemChrome = memo(function FeedItemChrome({
               )}
             </div>
 
-            <p className="mt-1 text-[14px] leading-snug hg-ink-2 hg-ov-shadow clamp-2">{meta.title}</p>
+            <p className="mt-1 text-[14px] leading-snug hg-ink-2 hg-ov-shadow clamp-2">{meta.episodeTitle || meta.title}</p>
 
             {meta.desc && <p className="mt-1 text-[12px] leading-relaxed hg-ink-4 clamp-1">{meta.desc}</p>}
             <div className="mt-2 flex flex-wrap gap-2">
@@ -373,7 +379,7 @@ const FeedItemChrome = memo(function FeedItemChrome({
                 ) : (
                   <div className="mobile-video-author truncate">@{meta.author}</div>
                 ))}
-                <p className="text-[15px] font-semibold leading-snug hg-ink-2 hg-ov-shadow-strong clamp-2">{meta.title}</p>
+                <p className="text-[15px] font-semibold leading-snug hg-ink-2 hg-ov-shadow-strong clamp-2">{meta.episodeTitle || meta.title}</p>
                 {kind === "video" && (capabilities.detail.episodes ? (
                   <div className="min-w-0">
                     <Button type="button" onClick={() => setPanel("episodes")}

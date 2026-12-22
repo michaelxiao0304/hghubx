@@ -256,8 +256,13 @@ def describe_asset(filename: str) -> tuple[str, int, str]:
     if low.endswith("_portable.zip"):
         return ("desktop", 20, "Windows 便携版（x64）")
     if low.endswith(".dmg"):
-        label = "macOS 通用版（Apple Silicon / Intel）" if "universal" in low else "macOS 安装包"
-        return ("desktop", 30, label)
+        if "_arm64.dmg" in low or "_aarch64.dmg" in low:
+            return ("desktop", 30, "macOS Apple Silicon（M 系列芯片）")
+        if "_x86_64.dmg" in low or "_x64.dmg" in low:
+            return ("desktop", 35, "macOS Intel（x86_64）")
+        if "universal" in low:
+            return ("desktop", 30, "macOS 通用版（Apple Silicon / Intel）")
+        return ("desktop", 36, "macOS 安装包")
     if low.endswith(".deb"):
         return ("desktop", 40, "Linux DEB（Debian / Ubuntu）")
     if low.endswith(".rpm"):
@@ -392,6 +397,16 @@ def tg_post_json(token: str, method: str, payload: dict[str, Any]) -> dict[str, 
         desc = redact_secret(str(parsed.get("description") or parsed), token)
         raise RuntimeError(f"Telegram {method} failed (code={parsed.get('error_code')}): {desc}")
     raise RuntimeError(f"Telegram {method} failed after retries")
+
+
+def verify_destination(token: str, chat_id: str) -> None:
+    """Use only read-only Bot API methods; the doorkeeper owns getUpdates."""
+    me = tg_post_json(token, "getMe", {})["result"]
+    if not me.get("is_bot") or me.get("username", "").lower() != "hghubxbot":
+        raise RuntimeError("Telegram sender is not the HGhubX doorkeeper")
+    chat = tg_post_json(token, "getChat", {"chat_id": chat_id})["result"]
+    if chat.get("type") != "supergroup" or str(chat.get("id")) != chat_id or chat.get("title") != "HGhubX 交流群":
+        raise RuntimeError("Expected the HGhubX discussion group, not a channel")
 
 
 def tg_upload_batch(token: str, chat_id: str, batch: dict[str, Any]) -> dict[str, Any]:
@@ -530,6 +545,9 @@ def main() -> int:
         print("Error: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set", file=sys.stderr)
         return 1
 
+    if not any(b["group"] in {"mobile", "desktop", "tv"} for b in batches):
+        raise RuntimeError("No installable release assets; refusing a text-only announcement")
+    verify_destination(token, chat_id)
     for s in skipped:
         print(f"skipped: {s}", flush=True)
 

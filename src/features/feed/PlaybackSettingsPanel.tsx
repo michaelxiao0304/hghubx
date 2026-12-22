@@ -2,11 +2,12 @@ import type { ReactNode } from "react";
 import { Button, SegmentedControl, Surface } from "../../shared/ui/ios/controls";
 import { Toggle } from "../../shared/ui/ui";
 import {
-  IBoltF, IClock, IClose, IComment, ICompress, IExpand, IGlobe, IHeart, IHeartF,
-  IList, ILockF, IRefresh, IStar, IStarF, IVertSwap, IVol, IVolMute,
+  IBoltF, IClock, IClose, IComment, ICompress, IDanmaku, IExpand, IGlobe, IHeart, IHeartF,
+  IList, ILockF, IPip, IRefresh, IStar, IStarF, IVertSwap, IVol, IVolMute,
 } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 import { triggerHaptic } from "../../shared/lib/haptics";
+import { VIDEO_FITS, videoFitLabel, type VideoFit } from "../playback/videoFit";
 import type { ResolvedQualityOption } from "../playback/qualityPolicy";
 import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
@@ -33,9 +34,8 @@ export type PlaybackSettingsPanelProps = {
   qualityOptions?: readonly ResolvedQualityOption[];
   activeQualityId?: string | null;
   onSelectQuality?: (option: ResolvedQualityOption) => void;
-  portraitFit: "contain" | "cover";
-  onPortraitFit: (fit: "contain" | "cover") => void;
-  showPortraitFit?: boolean;
+  videoFit: VideoFit;
+  onVideoFit: (fit: VideoFit) => void;
   hasMedia?: boolean;
   playbackDisabled?: boolean;
   muted?: boolean;
@@ -57,16 +57,19 @@ export type PlaybackSettingsPanelProps = {
   canLines?: boolean;
   onOpenLines?: () => void;
   onReplay?: () => void;
+  onEnterPip?: () => void;
   fs?: boolean;
   fullscreenHidden?: boolean;
   onToggleFullscreen?: () => void;
   onOpenHandoff?: () => void;
+  danmakuOn?: boolean;
+  onOpenDanmaku?: () => void;
   onClose: () => void;
 };
 
 export function PlaybackSettingsPanel({
-  rate, onRate, preferHevc, onPreferHevc, qualityOptions, activeQualityId = null, onSelectQuality, portraitFit, onPortraitFit,
-  showPortraitFit = true, hasMedia = true, playbackDisabled = false,
+  rate, onRate, preferHevc, onPreferHevc, qualityOptions, activeQualityId = null, onSelectQuality, videoFit, onVideoFit,
+  hasMedia = true, playbackDisabled = false,
   muted = false, onToggleMuted, onLock,
   collected = false, collectPending = false, onFav,
   liked = false, likePending = false, onLike,
@@ -74,10 +77,38 @@ export function PlaybackSettingsPanel({
   canSwipeEpisode = false, swipeEp = false, onToggleSwipe,
   canEpisodes = false, onOpenEpisodes,
   canLines = false, onOpenLines,
-  onReplay, fs = false, fullscreenHidden = false, onToggleFullscreen,
-  onOpenHandoff, onClose,
+  onReplay, onEnterPip, fs = false, fullscreenHidden = false, onToggleFullscreen,
+  onOpenHandoff, danmakuOn = false, onOpenDanmaku, onClose,
 }: PlaybackSettingsPanelProps) {
   const tiles: QuickTile[] = [];
+  if (canEpisodes && onOpenEpisodes) {
+    tiles.push({
+      id: "episodePicker",
+      label: tr("common.episodes"),
+      icon: <IList size={18} />,
+      onClick: onOpenEpisodes,
+    });
+  }
+  if (canSwipeEpisode && onToggleSwipe) {
+    tiles.push({
+      id: "swipeEpisode",
+      label: tr("feed.swipeEp"),
+      ariaLabel: swipeEp ? tr("feed.disableEpisodeSwipe") : tr("feed.enableEpisodeSwipe"),
+      icon: <IVertSwap size={18} />,
+      active: swipeEp,
+      toggle: true,
+      disabled: playbackDisabled,
+      onClick: onToggleSwipe,
+    });
+  }
+  if (hasMedia && !playbackDisabled && onReplay) {
+    tiles.push({
+      id: "replay",
+      label: tr("feed.replayEpisode"),
+      icon: <IRefresh size={18} />,
+      onClick: onReplay,
+    });
+  }
   if (hasMedia && onToggleMuted) {
     tiles.push({
       id: "mute",
@@ -89,6 +120,32 @@ export function PlaybackSettingsPanel({
       onClick: onToggleMuted,
     });
   }
+  if (canLines && onOpenLines) {
+    tiles.push({
+      id: "lines",
+      label: tr("common.switchLine"),
+      icon: <IGlobe size={18} />,
+      onClick: onOpenLines,
+    });
+  }
+  if (hasMedia && !playbackDisabled && onOpenDanmaku) {
+    tiles.push({
+      id: "danmaku",
+      label: tr("danmaku.title"),
+      icon: <IDanmaku size={18} />,
+      active: danmakuOn,
+      toggle: true,
+      onClick: onOpenDanmaku,
+    });
+  }
+  if (hasMedia && !playbackDisabled && onEnterPip) {
+    tiles.push({
+      id: "pip",
+      label: tr("player.pip"),
+      icon: <IPip size={18} />,
+      onClick: onEnterPip,
+    });
+  }
   if (hasMedia && !playbackDisabled && onLock) {
     tiles.push({
       id: "lockControls",
@@ -97,17 +154,12 @@ export function PlaybackSettingsPanel({
       onClick: onLock,
     });
   }
-  if (onFav) {
+  if (fullscreenHidden && hasMedia && !playbackDisabled && onToggleFullscreen) {
     tiles.push({
-      id: "favorite",
-      label: collected ? tr("feed.savedToFavorites") : tr("common.favorites"),
-      icon: collected ? <IStarF size={18} /> : <IStar size={18} />,
-      active: collected,
-      tone: "gold",
-      toggle: true,
-      disabled: collectPending,
-      busy: collectPending,
-      onClick: () => { void onFav(); },
+      id: "fullscreen",
+      label: fs ? tr("feed.exitFullscreen") : tr("common.fullscreen"),
+      icon: fs ? <ICompress size={18} /> : <IExpand size={18} />,
+      onClick: onToggleFullscreen,
     });
   }
   if (onLike) {
@@ -124,56 +176,25 @@ export function PlaybackSettingsPanel({
       onClick: () => { void onLike(); },
     });
   }
+  if (onFav) {
+    tiles.push({
+      id: "favorite",
+      label: collected ? tr("feed.savedToFavorites") : tr("common.favorites"),
+      icon: collected ? <IStarF size={18} /> : <IStar size={18} />,
+      active: collected,
+      tone: "gold",
+      toggle: true,
+      disabled: collectPending,
+      busy: collectPending,
+      onClick: () => { void onFav(); },
+    });
+  }
   if (canComments && onOpenComments) {
     tiles.push({
       id: "comments",
       label: tr("common.comments"),
       icon: <IComment size={18} />,
       onClick: onOpenComments,
-    });
-  }
-  if (canSwipeEpisode && onToggleSwipe) {
-    tiles.push({
-      id: "swipeEpisode",
-      label: tr("feed.swipeEp"),
-      ariaLabel: swipeEp ? tr("feed.disableEpisodeSwipe") : tr("feed.enableEpisodeSwipe"),
-      icon: <IVertSwap size={18} />,
-      active: swipeEp,
-      toggle: true,
-      disabled: playbackDisabled,
-      onClick: onToggleSwipe,
-    });
-  }
-  if (canEpisodes && onOpenEpisodes) {
-    tiles.push({
-      id: "episodePicker",
-      label: tr("common.episodes"),
-      icon: <IList size={18} />,
-      onClick: onOpenEpisodes,
-    });
-  }
-  if (canLines && onOpenLines) {
-    tiles.push({
-      id: "lines",
-      label: tr("common.switchLine"),
-      icon: <IGlobe size={18} />,
-      onClick: onOpenLines,
-    });
-  }
-  if (hasMedia && !playbackDisabled && onReplay) {
-    tiles.push({
-      id: "replay",
-      label: tr("feed.replayEpisode"),
-      icon: <IRefresh size={18} />,
-      onClick: onReplay,
-    });
-  }
-  if (fullscreenHidden && hasMedia && !playbackDisabled && onToggleFullscreen) {
-    tiles.push({
-      id: "fullscreen",
-      label: fs ? tr("feed.exitFullscreen") : tr("common.fullscreen"),
-      icon: fs ? <ICompress size={18} /> : <IExpand size={18} />,
-      onClick: onToggleFullscreen,
     });
   }
 
@@ -245,19 +266,15 @@ export function PlaybackSettingsPanel({
             </div>
             <Toggle desktop on={preferHevc} onChange={onPreferHevc} label={tr("feed.preferHd")} />
           </div>
-          {showPortraitFit && (
-            <div className="ios-settings-row playback-setting-row playback-setting-fit-row">
-              <span className="ios-setting-icon"><IExpand size={16} /></span>
-              <div className="playback-setting-copy flex-1 min-w-0">
-                <div className="playback-setting-title text-[14px] text-on">{tr("feed.aspectFit")}</div>
-                <div className="playback-setting-desc text-[12px] text-mut">{tr("feed.appliesToLandscapeVideosViewedIn")}</div>
-              </div>
-              <SegmentedControl className="playback-setting-size" aria-label={tr("feed.aspectFit")} activeIndex={portraitFit === "contain" ? 0 : 1}>
-                <Button aria-pressed={portraitFit === "contain"} onClick={() => onPortraitFit("contain")}>{tr("feed.fit")}</Button>
-                <Button aria-pressed={portraitFit === "cover"} onClick={() => onPortraitFit("cover")}>{tr("feed.fill")}</Button>
-              </SegmentedControl>
-            </div>
-          )}
+          <div className="ios-settings-row playback-setting-row playback-setting-fit-row">
+            <span className="ios-setting-icon"><IExpand size={16} /></span>
+            <div className="playback-setting-title text-[14px] text-on">{tr("feed.aspectFit")}</div>
+            <SegmentedControl className="playback-setting-size" aria-label={tr("feed.aspectFit")} activeIndex={VIDEO_FITS.indexOf(videoFit)}>
+              {VIDEO_FITS.map(value => (
+                <Button key={value} aria-pressed={videoFit === value} onClick={() => onVideoFit(value)}>{videoFitLabel(value)}</Button>
+              ))}
+            </SegmentedControl>
+          </div>
           <div className="ios-settings-row playback-setting-row playback-setting-rate-row">
             <span className="ios-setting-icon"><IClock size={16} /></span>
             <div className="playback-setting-copy flex-1 min-w-0">
