@@ -24,6 +24,7 @@ import { clearPlaybackLog, exportPlaybackLog, formatLogSize, initPlaybackLog, LO
 import { formatNetDiag, shortVerdict } from "../../shared/diagnostics/netDiagReport";
 import { copyText } from "../../shared/lib/clipboard";
 import { HAPTIC_LEVELS, setHapticLevel, triggerHaptic, useHapticLevel, type HapticLevel } from "../../shared/lib/haptics";
+import { BOLD_TEXT_PREFERENCES, useBoldText } from "../../shared/lib/boldText";
 import {
   DYNAMIC_COLOR_SPECS,
   DYNAMIC_COLOR_STYLES,
@@ -34,17 +35,20 @@ import { isAmbientGlowSupported } from "../playback/AmbientGlow";
 import { isBalanceVolumeSupported } from "../playback/balanceVolume";
 import { requestAndroidNotificationPermission } from "../playback/mediaSession";
 import { isNativePipSupported } from "../playback/nativePip";
+import { PLAYBACK_RATES } from "../playback/playbackRates";
 import { PictureEnhanceSetting } from "../playback/PictureEnhanceSetting";
 import SkipIntroOutroSetting from "./SkipIntroOutroSetting";
+import SleepTimerSetting from "./SleepTimerSetting";
 import DanmakuSettings from "../danmaku/DanmakuSettings";
+import { formatSleepRemaining, useSleepTimer } from "../../shared/model/sleepTimer";
 import IdleControlsSetting from "./IdleControlsSetting";
 import PlaybackControlSettings from "./PlaybackControlSettings";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
-import { IBack, IBoltF, IBroom, IChevR, ICompress, IDesignSpec, IFileText, IFilm, IFilter, IGlobe, IHeadphones, IHeart, IHome, IInfo, ILayers, ILink, ILockF, IMoon, IPalette, IPip, IRefresh, ISearch, ISettings, IShare, ISpark, ISun, ISwatchBook, IVol, IVolMute } from "../../shared/ui/icons";
+import { IBack, IBold, IBoltF, IBroom, IChevR, IClock, ICompress, IDesignSpec, IFileText, IFilm, IFilter, IGlobe, IHeadphones, IHeart, IHome, IInfo, ILayers, ILink, ILockF, IMoon, IPalette, IPip, IRefresh, ISearch, ISettings, IShare, ISpark, ISun, ISwatchBook, IVol, IVolMute } from "../../shared/ui/icons";
 import { formatLocaleOptionSummary, getLocaleMeta, N_, tr, trDynamic, useLocale } from "../../shared/i18n";
 import LanguageSettings from "./LanguageSettings";
 import { SourceSelect } from "../../shared/ui/SourceSelect";
-import { matchSettingGroups, SETTING_GROUP_TITLES, type SettingGroup } from "./settingsSearch";
+import { matchSettingGroups, SETTING_CLUSTERS, SETTING_GROUP_TITLES, type SettingGroup } from "./settingsSearch";
 
 const LinePicker = lazy(() => import("./LinePicker"));
 const ProxySettings = lazy(() => import("./ProxySettings"));
@@ -69,6 +73,9 @@ const DYNAMIC_COLOR_STYLE_GROUPS = [{
 }] as const;
 const DYNAMIC_COLOR_SPEC_GROUPS = [{
   options: DYNAMIC_COLOR_SPECS.map((spec) => ({ value: spec, label: spec })),
+}] as const;
+const FIXED_PLAYBACK_RATE_GROUPS = [{
+  options: PLAYBACK_RATES.map((rate) => ({ value: String(rate), label: `${rate}×` })),
 }] as const;
 
 function useDelayedUnmount(open: boolean): boolean {
@@ -139,13 +146,15 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
   const covered = useContext(PageCoveredContext);
   const locale = useLocale();
   const hapticLevel = useHapticLevel();
+  const sleepTimer = useSleepTimer();
+  const boldText = useBoldText();
   const {
     theme, themePreference, setTheme,
     androidUiStyle, androidUiStyleSupported, setAndroidUiStyle,
     dynamicColor, dynamicColorSupported, setDynamicColor,
     dynamicColorStyle, setDynamicColorStyle,
     dynamicColorSpec, setDynamicColorSpec,
-    muteOnStartup, setMuteOnStartup, preferHevc, setPreferHevc, balanceVolume, setBalanceVolume,
+    muteOnStartup, setMuteOnStartup, playbackRate, setPlaybackRate, preferHevc, setPreferHevc, balanceVolume, setBalanceVolume,
     startupTab, setStartupTab, ambientGlow, setAmbientGlow, skipIntroSecs, skipOutroSecs,
     hlsAdFilter, setHlsAdFilter,
     hiddenPlaybackButtons, oledGuard, setOledGuard, backgroundPlay, setBackgroundPlay, autoPip, setAutoPip,
@@ -400,17 +409,24 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
 
   const showBack = Boolean(onBack) || isMobile || stack.length > 1;
   const themeSummary = themePreference === "system" ? tr("settings.auto") : theme === "dark" ? tr("settings.dark") : tr("settings.light");
+  const boldTextSummary = boldText.resolved ? tr("settings.boldText") : undefined;
   const uiStyleSummary = androidUiStyleSupported
     ? (androidUiStyle === "classic" ? tr("settings.uiStyleClassic") : tr("settings.uiStyleMd3"))
     : undefined;
   const startupTabLabel = startupTabs.find(([value]) => value === startupTab)?.[1];
   const languageSummaryText = formatLocaleOptionSummary(getLocaleMeta(locale));
-  const generalSummary = [themeSummary, languageSummaryText, uiStyleSummary, startupTabLabel].filter(Boolean).join(" · ");
+  const generalSummary = [themeSummary, boldTextSummary, languageSummaryText, uiStyleSummary, startupTabLabel].filter(Boolean).join(" · ");
   const hasPictureEnhance = isPictureEnhanceSupported();
   const hasAmbientGlow = isAmbientGlowSupported();
   const hasBalanceVolume = isBalanceVolumeSupported();
   const hasAutoPip = isNativePipSupported();
   const playbackSummary = [
+    sleepTimer.mode === "countdown"
+      ? `${tr("sleepTimer.title")} ${formatSleepRemaining(sleepTimer.remainingMs)}`
+      : sleepTimer.mode === "episode"
+        ? `${tr("sleepTimer.title")} · ${tr("sleepTimer.afterEpisodeShort")}`
+        : false,
+    playbackRate !== 1 && tr("feed.speedXWithValue", playbackRate),
     preferHevc && tr("feed.preferHd"),
     backgroundPlay && tr("settings.backgroundPlay"),
     autoPip && hasAutoPip && tr("settings.autoPip"),
@@ -476,6 +492,49 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
       setActiveGroup(visibleGroups[0]);
     }
   }, [activeGroup, visibleGroups]);
+
+  useEffect(() => {
+    const root = contentRef.current;
+    if (!root) return;
+    for (const prev of root.querySelectorAll<HTMLElement>('[data-search-match="true"]')) {
+      prev.removeAttribute("data-search-match");
+    }
+    if (!normalizedSearch) return;
+    const tokens = normalizedSearch.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return;
+    const frame = requestAnimationFrame(() => {
+      const container = contentRef.current;
+      if (!container) return;
+      const rows = [
+        ...container.querySelectorAll<HTMLElement>(
+          ".ios-settings-panel:not([hidden]) .ios-settings-row, .ios-settings-panel:not([hidden]) .ios-appearance-row, .ios-settings-panel:not([hidden]) .ios-settings-disclosure",
+        ),
+      ];
+      const exact = rows.filter((el) => {
+        const text = (el.textContent ?? "").toLowerCase();
+        return tokens.every((token) => text.includes(token));
+      });
+      const matched = exact.length > 0
+        ? exact
+        : rows.filter((el) => {
+          const text = (el.textContent ?? "").toLowerCase();
+          return tokens.some((token) => text.includes(token));
+        });
+      for (const el of matched) el.setAttribute("data-search-match", "true");
+      const first = matched[0];
+      const scroller = scrollRef.current;
+      if (!first || !scroller) return;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const firstRect = first.getBoundingClientRect();
+      if (firstRect.top < scrollerRect.top + 12 || firstRect.bottom > scrollerRect.bottom - 12) {
+        const reduced = typeof window !== "undefined"
+          && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        const nextTop = Math.max(0, scroller.scrollTop + (firstRect.top - scrollerRect.top) - 72);
+        scroller.scrollTo({ top: nextTop, behavior: reduced ? "instant" : "smooth" });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [normalizedSearch, visibleGroups]);
 
   const showRail = masterDetail;
   const groupIcons: Record<SettingGroup, ReactNode> = {
@@ -589,9 +648,10 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
     });
   };
 
-  const section = (group: SettingGroup, summary: ReactNode, renderBody: () => ReactNode) => {
+  const section = (group: SettingGroup, summary: ReactNode, renderBody: () => ReactNode, clustered = false) => {
     if (searchActive && !visibleGroupSet.has(group)) return null;
-    const isOpen = isGroupVisible(group);
+    const directAction = !wideDesktop && !searchActive && (group === "lan" || (group === "sources" && !capabilities.lines));
+    const isOpen = directAction ? false : isGroupVisible(group);
     return (
       <SettingsSection
         key={group}
@@ -602,8 +662,19 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
         open={isOpen}
         pane={masterDetail}
         active={masterDetail ? activeGroup === group : isOpen}
+        clustered={clustered}
+        directAction={directAction}
         eagerMount={group === "storage"}
         onToggle={() => {
+          if (directAction) {
+            if (group === "lan") {
+              refreshPeers();
+              setLanOpen(true);
+            } else if (group === "sources") {
+              setSourceOpen(true);
+            }
+            return;
+          }
           const opening = !isOpen;
           if (opening) {
             if (group === "storage") {
@@ -635,68 +706,10 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
     );
   };
 
-  const columnClass = wideDesktop ? "ios-settings-column is-wide-rail" : "ios-settings-column";
-
-  return (
-    <div ref={pageRef} className="ios-page ios-settings-page absolute inset-0 bg-bg flex flex-col">
-      {showBack ? (
-        <div data-settings-header className="ios-subpage-header shrink-0" style={{ paddingTop: isMobile ? "var(--sat, 0px)" : 0 }}>
-          <div className={`ios-subpage-bar ${columnClass}`}>
-            <Button onClick={() => onBack?.()} aria-label={tr("common.back")} className="ios-nav-btn"><IBack size={20} /></Button>
-            <h1 className="text-[17px] font-bold text-on">{tr("nav.settings")}</h1>
-          </div>
-        </div>
-      ) : (
-        <div data-settings-header className={`ios-page-heading shrink-0 ${scrolled ? "is-scrolled" : ""}`}>
-          <div className={columnClass}>
-            <h1 className="ios-page-title text-on">{tr("nav.settings")}</h1>
-          </div>
-        </div>
-      )}
-      <div ref={scrollRef} data-settings-scroll className="ios-page-body flex-1 min-h-0 scroll-y pt-3" onScroll={handleScroll}>
-        <div ref={contentRef} className={`${columnClass} ios-settings-content`}>
-          <div className="ios-settings-search">
-            <LocalSearchInput
-              ref={searchInputRef}
-              value={searchQuery}
-              onChange={setSearchQuery}
-              placeholder={tr("settings.searchSettingsPending")}
-              ariaLabel={tr("settings.searchSettings")}
-              clearLabel={tr("common.clearSearch")}
-              data-settings-search=""
-            />
-          </div>
-          <div className={`ios-settings-layout ${masterDetail ? "is-master-detail" : ""}`}>
-            {showRail && (
-              <nav aria-label={tr("settings.settingsSections")} data-settings-rail="" className="ios-settings-rail">
-                {visibleGroups.map((group) => (
-                  <Button
-                    key={group}
-                    id={`settings-title-${group}`}
-                    type="button"
-                    data-settings-rail-item={group}
-                    aria-current={activeGroup === group ? "location" : undefined}
-                    aria-controls={`settings-panel-${group}`}
-                    onClick={() => selectGroup(group)}
-                    className="ios-settings-rail-item"
-                  >
-                    <span className="shrink-0 flex items-center" aria-hidden="true">{groupIcons[group]}</span>
-                    <span className="ios-settings-rail-label">{tr(SETTING_GROUP_TITLES[group])}</span>
-                    {group === "about" && appUpdate?.has_update && <span aria-hidden="true" className="ios-settings-rail-dot" />}
-                  </Button>
-                ))}
-              </nav>
-            )}
-            <div className="ios-settings-sections">
-              {searchActive && visibleGroups.length === 0 ? (
-                <Empty
-                  icon={<ISearch size={24} />}
-                  title={tr("settings.noMatchingSettingsFound")}
-                  action={tr("common.clearSearch")}
-                  onAction={() => { setSearchQuery(""); searchInputRef.current?.focus(); }}
-                />
-              ) : <>
-          {section("general", generalSummary, () => <>
+  const renderGroup = (group: SettingGroup, clustered: boolean): ReactNode => {
+    switch (group) {
+      case "general":
+        return section("general", generalSummary, () => <>
             <div className="ios-appearance-row items-center">
               <span className="ios-setting-icon">{themePreference === "system" ? <IRefresh size={16} /> : theme === "dark" ? <IMoon size={16} /> : <ISun size={16} />}</span>
               <div className="flex-1">
@@ -714,6 +727,37 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
                 ))}
               </SegmentedControl>
             </div>
+            <div className="ios-appearance-row items-center">
+              <span className="ios-setting-icon"><IBold size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("settings.boldText")}</div>
+                {boldText.preference === "system" && boldText.systemBold !== null && (
+                  <div className="text-[12px] text-mut">
+                    {tr("settings.systemCurrently", boldText.resolved ? tr("settings.boldTextOn") : tr("settings.boldTextOff"))}
+                  </div>
+                )}
+              </div>
+              <SegmentedControl
+                className="ios-appearance-picker"
+                aria-label={tr("settings.boldText")}
+                activeIndex={BOLD_TEXT_PREFERENCES.indexOf(boldText.preference)}
+              >
+                {([
+                  ["system", tr("settings.auto")],
+                  ["on", tr("settings.boldTextOn")],
+                  ["off", tr("settings.boldTextOff")],
+                ] as const).map(([value, label]) => (
+                  <Button
+                    key={value}
+                    type="button"
+                    aria-pressed={boldText.preference === value}
+                    onClick={() => boldText.setPreference(value)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </SegmentedControl>
+            </div>
             {androidUiStyleSupported && (
               <div className="ios-appearance-row items-center">
                 <span className="ios-setting-icon"><ILayers size={16} /></span>
@@ -723,11 +767,11 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
                 <SegmentedControl
                   className="ios-appearance-picker"
                   aria-label={tr("settings.uiStyle")}
-                  activeIndex={(["md3", "classic"] as const).indexOf(androidUiStyle)}
+                  activeIndex={(["classic", "md3"] as const).indexOf(androidUiStyle)}
                 >
                   {([
-                    ["md3", tr("settings.uiStyleMd3")],
                     ["classic", tr("settings.uiStyleClassic")],
+                    ["md3", tr("settings.uiStyleMd3")],
                   ] as const).map(([value, label]) => (
                     <Button
                       key={value}
@@ -817,13 +861,32 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               />
             </div>
             <div className="ios-settings-subhead">
-              <IGlobe size={14} aria-hidden="true" />
+              <span className="ios-setting-icon" aria-hidden="true"><IGlobe size={16} /></span>
               <span>{tr("settings.language.title")}</span>
             </div>
             <LanguageSettings open={isGroupVisible("general")} />
-          </>)}
-
-          {section("playback", playbackSummary, () => <>
+          </>, clustered);
+      case "playback":
+        return section("playback", playbackSummary, () => <>
+            <div className="ios-settings-subhead">
+              <span className="ios-setting-icon" aria-hidden="true"><IClock size={16} /></span>
+              <span>{tr("settings.subhead.playbackCore")}</span>
+            </div>
+            <div className="ios-settings-row">
+              <span className="ios-setting-icon"><IClock size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("settings.fixedPlaybackSpeed")}</div>
+                <div className="text-[12px] text-mut">{tr("settings.fixedPlaybackSpeedDesc")}</div>
+              </div>
+              <SourceSelect
+                inline
+                align="end"
+                label={tr("settings.fixedPlaybackSpeed")}
+                value={String(playbackRate)}
+                groups={FIXED_PLAYBACK_RATE_GROUPS}
+                onChange={(next) => setPlaybackRate(Number(next))}
+              />
+            </div>
             <div className="ios-settings-row">
               <span className="ios-setting-icon"><IVolMute size={16} /></span>
               <div className="flex-1 min-w-0">
@@ -864,6 +927,13 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               </div>
               <Toggle desktop on={autoPip} onChange={setAutoPip} label={tr("settings.autoPip")} />
             </div>}
+            <SleepTimerSetting />
+            {(hasPictureEnhance || hasAmbientGlow || hasBalanceVolume) && (
+              <div className="ios-settings-subhead">
+                <span className="ios-setting-icon" aria-hidden="true"><ISpark size={16} /></span>
+                <span>{tr("settings.subhead.playbackMedia")}</span>
+              </div>
+            )}
             {isPictureEnhanceSupported() && <PictureEnhanceSetting />}
             {isAmbientGlowSupported() && <div className="ios-settings-row">
               <span className="ios-setting-icon"><ISun size={16} /></span>
@@ -881,6 +951,10 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               </div>
               <Toggle desktop on={balanceVolume} onChange={setBalanceVolume} label={tr("settings.balanceVolume")} />
             </div>}
+            <div className="ios-settings-subhead">
+              <span className="ios-setting-icon" aria-hidden="true"><IFilter size={16} /></span>
+              <span>{tr("settings.subhead.playbackAssist")}</span>
+            </div>
             <SkipIntroOutroSetting />
             <DanmakuSettings />
             <div className="ios-settings-row">
@@ -890,6 +964,10 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
                 <div className="text-[12px] text-mut">{tr("settings.filterHlsAdsDesc")}</div>
               </div>
               <Toggle desktop on={hlsAdFilter} onChange={setHlsAdFilter} label={tr("settings.filterHlsAds")} />
+            </div>
+            <div className="ios-settings-subhead">
+              <span className="ios-setting-icon" aria-hidden="true"><ISettings size={16} /></span>
+              <span>{tr("settings.subhead.playbackControls")}</span>
             </div>
             {isMobile && (
               <div className="ios-settings-row">
@@ -901,18 +979,12 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               </div>
             )}
             <IdleControlsSetting />
-            {isMobile && <>
-              <div className="ios-settings-subhead">
-                <ISettings size={14} aria-hidden="true" />
-                <span>{tr("settings.group.controls")}</span>
-              </div>
-              <PlaybackControlSettings />
-            </>}
-          </>)}
-
-          {section("content", contentSummary, () => <ContentPreferencesSettings />)}
-
-          {section("sources", sourceSummary, () => (wideDesktop ? (
+            {isMobile && <PlaybackControlSettings />}
+          </>, clustered);
+      case "content":
+        return section("content", contentSummary, () => <ContentPreferencesSettings />, clustered);
+      case "sources":
+        return section("sources", sourceSummary, () => (wideDesktop ? (
             (sourcesGroupVisited || sourcesVisible) ? (
               <Suspense fallback={<div className="flex justify-center py-8"><Loader className="w-6 h-6" /></div>}>
                 <SourceManager
@@ -957,9 +1029,9 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
                 <Toggle desktop label={tr("settings.autoLineSelection")} on={autoLineOn} onChange={handleToggleAutoLine} />
               </div>
             )}
-          </>))}
-
-          {section("lan", lanSummary, () => (wideDesktop ? (
+          </>), clustered);
+      case "lan":
+        return section("lan", lanSummary, () => (wideDesktop ? (
             (lanGroupVisited || lanVisible) ? (
               <Suspense fallback={<div className="flex justify-center py-8"><Loader className="w-6 h-6" /></div>}>
                 <LanInterconnect
@@ -979,9 +1051,9 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               </div>
               <IChevR size={15} className="text-mut" />
             </Button>
-          )))}
-
-          {section("network", networkSummary, () => <>
+          )), clustered);
+      case "network":
+        return section("network", networkSummary, () => <>
             {(networkGroupVisited || networkVisible) && (
               <Suspense fallback={null}>
                 <ProxySettings />
@@ -1011,9 +1083,13 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
                 label={tr("settings.strictSecurityMode")}
               />
             </div>
-          </>)}
-
-          {section("storage", storageSummary, () => <>
+          </>, clustered);
+      case "storage":
+        return section("storage", storageSummary, () => <>
+            <div className="ios-settings-subhead">
+              <span className="ios-setting-icon" aria-hidden="true"><IBroom size={16} /></span>
+              <span>{tr("settings.subhead.storageCache")}</span>
+            </div>
             <div className="ios-settings-row bg-s2/60 cursor-default" data-readonly="true">
               <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-(--r-sm) bg-s3 text-mut" aria-hidden="true">
                 <IHeart size={16} />
@@ -1087,7 +1163,7 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               <IChevR size={15} className="text-mut" />
             </Button>
             <div className="ios-settings-subhead">
-              <IFileText size={14} aria-hidden="true" />
+              <span className="ios-setting-icon" aria-hidden="true"><IFileText size={16} /></span>
               <span>{tr("settings.group.diagnostics")}</span>
             </div>
             {/* 打不开时先点这里：把 DNS / 代理 / HTTP 结果复制给维护者 */}
@@ -1215,8 +1291,9 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
             {playbackLog.path && <SettingsDisclosure title={tr("settings.logStorageLocation")} icon={<IFileText size={16} />}>
               {playbackLog.path}
             </SettingsDisclosure>}
-          </>)}
-          {section("about", aboutSummary, () => <>
+          </>, clustered);
+      case "about":
+        return section("about", aboutSummary, () => <>
             <AppUpdateSettings available={appUpdate} />
             <Button onClick={() => setAbout(true)} className="ios-settings-row text-left pressable">
               <span className="ios-setting-icon"><IInfo size={16} /></span>
@@ -1234,8 +1311,96 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               </div>
               <IChevR size={15} className="text-mut" />
             </Button>
-          </>)}
-              </>}
+          </>, clustered);
+    }
+  };
+
+  const mobileClustered = !masterDetail && !searchActive;
+  const columnClass = wideDesktop ? "ios-settings-column is-wide-rail" : "ios-settings-column";
+
+  return (
+    <div ref={pageRef} className={`ios-page ios-settings-page ${showBack ? "has-glass-header" : ""} absolute inset-0 bg-bg flex flex-col`}>
+      {showBack ? (
+        <div data-settings-header className="ios-subpage-header shrink-0" style={{ paddingTop: isMobile ? "var(--sat, 0px)" : 0 }}>
+          <div className={`ios-subpage-bar ${columnClass}`}>
+            <Button onClick={() => onBack?.()} aria-label={tr("common.back")} className="ios-nav-btn"><IBack size={20} /></Button>
+            <h1 className="text-[17px] font-bold text-on">{tr("nav.settings")}</h1>
+          </div>
+        </div>
+      ) : (
+        <div data-settings-header className={`ios-page-heading shrink-0 ${scrolled ? "is-scrolled" : ""}`}>
+          <div className={columnClass}>
+            <h1 className="ios-page-title text-on">{tr("nav.settings")}</h1>
+          </div>
+        </div>
+      )}
+      <div ref={scrollRef} data-settings-scroll className="ios-page-body ios-settings-body flex-1 min-h-0 scroll-y" onScroll={handleScroll}>
+        <div ref={contentRef} className={`${columnClass} ios-settings-content`}>
+          <div className="ios-settings-search">
+            <LocalSearchInput
+              ref={searchInputRef}
+              value={searchQuery}
+              onChange={setSearchQuery}
+              placeholder={tr("settings.searchSettingsPending")}
+              ariaLabel={tr("settings.searchSettings")}
+              clearLabel={tr("common.clearSearch")}
+              data-settings-search=""
+            />
+          </div>
+          <div className={`ios-settings-layout ${masterDetail ? "is-master-detail" : ""}`}>
+            {showRail && (
+              <nav aria-label={tr("settings.settingsSections")} data-settings-rail="" className="ios-settings-rail">
+                {SETTING_CLUSTERS.map((cluster) => {
+                  const groupsInCluster = cluster.groups.filter((g) => visibleGroupSet.has(g));
+                  if (!groupsInCluster.length) return null;
+                  return (
+                    <div key={cluster.id} className="ios-settings-rail-cluster" data-settings-rail-cluster={cluster.id}>
+                      <div className="ios-settings-rail-cluster-label" aria-hidden="true">{tr(cluster.label)}</div>
+                      {groupsInCluster.map((group) => (
+                        <Button
+                          key={group}
+                          id={`settings-title-${group}`}
+                          type="button"
+                          data-settings-rail-item={group}
+                          aria-current={activeGroup === group ? "location" : undefined}
+                          aria-controls={`settings-panel-${group}`}
+                          onClick={() => selectGroup(group)}
+                          className="ios-settings-rail-item"
+                        >
+                          <span className="shrink-0 flex items-center" aria-hidden="true">{groupIcons[group]}</span>
+                          <span className="ios-settings-rail-label">{tr(SETTING_GROUP_TITLES[group])}</span>
+                          {group === "about" && appUpdate?.has_update && <span aria-hidden="true" className="ios-settings-rail-dot" />}
+                        </Button>
+                      ))}
+                    </div>
+                  );
+                })}
+              </nav>
+            )}
+            <div className="ios-settings-sections">
+              {searchActive && visibleGroups.length === 0 ? (
+                <Empty
+                  icon={<ISearch size={24} />}
+                  title={tr("settings.noMatchingSettingsFound")}
+                  action={tr("common.clearSearch")}
+                  onAction={() => { setSearchQuery(""); searchInputRef.current?.focus(); }}
+                />
+              ) : mobileClustered ? (
+                SETTING_CLUSTERS.map((cluster) => {
+                  const items = cluster.groups
+                    .map((group) => renderGroup(group, true))
+                    .filter(Boolean);
+                  if (!items.length) return null;
+                  return (
+                    <div key={cluster.id} className="ios-settings-cluster" data-settings-cluster={cluster.id}>
+                      <div className="ios-section-label ios-settings-cluster-label">{tr(cluster.label)}</div>
+                      <div className="ios-settings-cluster-card">{items}</div>
+                    </div>
+                  );
+                })
+              ) : (
+                SETTING_CLUSTERS.flatMap((cluster) => cluster.groups.map((group) => renderGroup(group, false)))
+              )}
             </div>
           </div>
 

@@ -9,8 +9,10 @@
 
 use crate::media::{
     apply_byte_range, get_cached_segment, load_segment, load_segment_raw_with_unwrap,
-    proxy_err_status, rewrite_playlist, segment_response, PROXIED_MEDIA_CACHE_CONTROL,
+    proxy_err_status, segment_response, PROXIED_MEDIA_CACHE_CONTROL,
 };
+#[cfg(test)]
+use crate::media::rewrite_playlist;
 use crate::net::{
     base, client_for_dns, err_text, heal_client, mark_public_dns, prefers_public_dns,
 };
@@ -876,6 +878,7 @@ fn rewrite_playlist_core_inner(
     use std::fmt::Write as _;
 
     let parsed_base = url::Url::parse(base_url).ok();
+    let session = crate::media_session::Playlist::new(request_url, parsed_base.as_ref());
     let mut propagator = if index_prefetch {
         crate::media_referer::HlsHeaderPropagator::for_playlist(request_url, parsed_base.as_ref())
             .or_else(|| {
@@ -1048,6 +1051,7 @@ fn rewrite_playlist_core_inner(
                                             }
                                         }
                                     }
+                                    crate::media_session::Playlist::inherit(session.as_ref(), &mut abs);
                                     // Never let untrusted playlists reference arbitrary `hg-inline://` tokens;
                                     // only a trusted registered inline master playlist may reference its
                                     // registered inline child playlists on `#EXT-X-MEDIA:...,URI="..."`.
@@ -1163,6 +1167,7 @@ fn rewrite_playlist_core_inner(
             }
         } else {
             let mut absolute = absolutize_parsed(parsed_base.as_ref(), line);
+            crate::media_session::Playlist::inherit(session.as_ref(), &mut absolute);
             let allowed_inline_child = trusted_inline_parent
                 && (is_master || after_stream_inf)
                 && crate::media_referer::is_registered_inline_playlist(&absolute);
@@ -2776,6 +2781,10 @@ fn looks_like_playlist_prefix(bytes: &[u8]) -> bool {
     bytes.len() < BOM.len() && (PLAIN.starts_with(bytes) || BOM.starts_with(bytes))
 }
 
+pub(crate) fn is_nested_playlist(ctype: Option<&str>, bytes: &[u8]) -> bool {
+    is_playlist_mime(ctype) || bytes.starts_with(b"#EXTM3U") || bytes.starts_with(b"\xef\xbb\xbf#EXTM3U")
+}
+
 fn is_playlist_mime(ctype: Option<&str>) -> bool {
     ctype.is_some_and(|v| crate::media_prefetch::contains_ascii_icase(v, b"mpegurl"))
 }
@@ -2939,6 +2948,7 @@ async fn send_upstream_attempt(
     let (connect_timeout, body_timeout) = timeouts;
     let inner = tokio::time::timeout(connect_timeout, async {
         let mut next = network_policy::parse_target(raw).map_err(RangeError::Fatal)?;
+        let mut headers = std::borrow::Cow::Borrowed(headers);
         for hop in 0..=5 {
             let (target, http) = client_for_dns(next.as_str(), public_dns)
                 .await
@@ -2977,6 +2987,7 @@ async fn send_upstream_attempt(
                 .and_then(|h| h.to_str().ok())
                 .ok_or_else(|| RangeError::Fatal("NET_REDIRECT_MISSING_LOCATION".into()))?;
             next = network_policy::redirect_target(&target, location).map_err(RangeError::Fatal)?;
+            crate::media_referer::ResolvedMediaHeaders::redirect(&mut headers, &target, &next);
         }
         Err(RangeError::Fatal("NET_REDIRECT_LIMIT".into()))
     })
@@ -4048,7 +4059,7 @@ pub(crate) async fn prefetch_variant_playlist(
     if get_cached_playlist(&pl_key).is_some() {
         return;
     }
-    let Ok((ctype, bytes)) = load_segment_raw_with_unwrap(url, pl_scope.hls_unwrap, false).await else {
+    let Ok((ctype, bytes, base)) = load_segment_raw_with_unwrap(url, pl_scope.hls_unwrap, false).await else {
         return;
     };
     if playlist_cache_scope() != pl_scope
@@ -4056,9 +4067,7 @@ pub(crate) async fn prefetch_variant_playlist(
     {
         return;
     }
-    let is_playlist = is_playlist_mime(ctype.as_deref())
-        || bytes.starts_with(b"#EXTM3U")
-        || bytes.starts_with(b"\xef\xbb\xbf#EXTM3U");
+    let is_playlist = is_nested_playlist(ctype.as_deref(), &bytes);
     if !is_playlist {
         return;
     }
@@ -4067,7 +4076,7 @@ pub(crate) async fn prefetch_variant_playlist(
     };
     let rewritten = rewrite_playlist_core_inner(
         url,
-        url,
+        base.as_deref().unwrap_or(url),
         text,
         prefix,
         true,
@@ -4145,7 +4154,7 @@ pub(crate) async fn serve_segment(
         if !preheat {
             crate::media_prefetch::on_segment_access(url);
         }
-        Ok((Some(ctype), bytes))
+        Ok((Some(ctype), bytes, None))
     } else {
         if let Some(resp) = try_range(url, range, origin, hls_unwrap, preheat, refresh).await {
             return resp;
@@ -4160,21 +4169,20 @@ pub(crate) async fn serve_segment(
         }
     };
     match loaded {
-        Ok((ctype, bytes)) => {
-            let is_playlist = is_playlist_mime(ctype.as_deref())
-                || bytes.starts_with(b"#EXTM3U")
-                || bytes.starts_with(b"\xef\xbb\xbf#EXTM3U");
+        Ok((ctype, bytes, base)) => {
+            let is_playlist = is_nested_playlist(ctype.as_deref(), &bytes);
             if is_playlist {
                 return finish(match std::str::from_utf8(&bytes) {
                     Ok(text) => {
                         let still_current = playlist_cache_scope() == pl_scope;
                         let pl_key = pl_key.unwrap_or_else(|| playlist_cache_key(pl_scope, origin, url));
+                        let base = base.as_deref().unwrap_or(url);
                         let canonical = Arc::new(rewrite_playlist_core(
-                            url, url, text, origin, still_current, preheat, false,
+                            url, base, text, origin, still_current, preheat, false,
                         ));
                         store_cached_playlist(pl_scope, pl_key, url, canonical.clone());
                         let arc = if refresh {
-                            Arc::new(rewrite_playlist_core(url, url, text, origin, false, preheat, true))
+                            Arc::new(rewrite_playlist_core(url, base, text, origin, false, preheat, true))
                         } else {
                             canonical
                         };
